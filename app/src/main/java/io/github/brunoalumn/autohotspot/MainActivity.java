@@ -13,6 +13,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -26,9 +27,6 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -51,13 +49,19 @@ import com.google.android.material.textfield.TextInputLayout;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Clean, fast, human-friendly Material 3 screen for AutoHotspot.
- * Install the same APK across your OPPO Find N5, Galaxy S24 Ultra, and Galaxy Z Flip5.
+ * Adaptive Material 3 screen for AutoHotspot.
+ * Scales seamlessly across:
+ *  - Compact / Flip cover screens (< 360dp wide)
+ *  - Tall candybar & folded screens (S24 Ultra, Z Flip5 inner, Find N5 cover)
+ *  - Wide / unfolded foldable & tablet screens (>= 620dp wide -> 2-column Bento layout)
  */
 public final class MainActivity extends Activity {
     private static final int REQ_PERMS = 2001;
@@ -100,15 +104,23 @@ public final class MainActivity extends Activity {
     private final Map<String, HotspotProtocol.HostStatus> peerStatuses = new HashMap<>();
     private final Set<String> livePeerAddresses = new HashSet<>();
 
+    private boolean isCompactWidth;
+    private boolean isWideLayout;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setDecorFitsSystemWindows(false);
         guideExpanded = isSamsungRoutinesInstalled() && !HotspotPeerStore.isHostEnabled(this);
         requestMissingPermissions();
-        setContentView(buildUi());
-        refreshUi();
+        mountAdaptiveUi();
         checkForUpdates(false);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        mountAdaptiveUi();
     }
 
     @Override
@@ -122,6 +134,17 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         if (clearBannerRunnable != null) mainHandler.removeCallbacks(clearBannerRunnable);
         super.onDestroy();
+    }
+
+    private void mountAdaptiveUi() {
+        int widthDp = getResources().getConfiguration().screenWidthDp;
+        isCompactWidth = widthDp < 360;
+        isWideLayout = widthDp >= 620;
+        setContentView(buildUi());
+        refreshUi();
+        if (pendingRelease != null) {
+            bindUpdateBanner(pendingRelease);
+        }
     }
 
     private void requestMissingPermissions() {
@@ -169,82 +192,107 @@ public final class MainActivity extends Activity {
         int primaryContainer = c(R.color.primary_container);
         int onPrimaryContainer = c(R.color.on_primary_container);
 
+        int horizontalPad = isCompactWidth ? 14 : (isWideLayout ? 28 : 20);
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
         scroll.setBackgroundColor(surface);
 
+        FrameLayout outer = new FrameLayout(this);
+        outer.setBackgroundColor(surface);
+
         rootContent = col();
-        rootContent.setPadding(dp(20), dp(20), dp(20), dp(32));
+        rootContent.setPadding(dp(horizontalPad), dp(18), dp(horizontalPad), dp(28));
+
+        FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
+                isWideLayout ? Math.min(dp(920), getResources().getDisplayMetrics().widthPixels)
+                        : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL);
+        outer.addView(rootContent, centerLp);
+
         scroll.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            rootContent.setPadding(dp(20), bars.top + dp(18), dp(20), bars.bottom + dp(28));
+            rootContent.setPadding(
+                    dp(horizontalPad) + bars.left,
+                    bars.top + dp(isCompactWidth ? 12 : 18),
+                    dp(horizontalPad) + bars.right,
+                    bars.bottom + dp(24));
             return insets;
         });
 
-        // ── Top Header ──
+        // ── Hero Header ──
         LinearLayout header = row(Gravity.CENTER_VERTICAL);
-        FrameLayout brandBadge = iconCircle(R.drawable.ic_hotspot_tile, 44, 22, primary, onPrimary, 14);
-        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        brandLp.setMarginEnd(dp(14));
+        int badgeSize = isCompactWidth ? 38 : 44;
+        FrameLayout brandBadge = iconCircle(R.drawable.ic_hotspot_tile, badgeSize,
+                isCompactWidth ? 19 : 22, primary, onPrimary, isCompactWidth ? 12 : 14);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(dp(badgeSize), dp(badgeSize));
+        brandLp.setMarginEnd(dp(isCompactWidth ? 10 : 14));
         header.addView(brandBadge, brandLp);
 
         LinearLayout titleCol = col();
-        TextView title = txt("AutoHotspot", 24, onSurface, Typeface.BOLD);
+        TextView title = txt("AutoHotspot", isCompactWidth ? 20.5f : 24.5f, onSurface, Typeface.BOLD);
         title.setLetterSpacing(-0.025f);
+        title.setSingleLine(true);
         titleCol.addView(title);
-        TextView subtitle = txt("Instant hotspot across your phones", 13.5f, onSurfaceVariant, Typeface.NORMAL);
-        titleCol.addView(subtitle, margins(0, 1, 0, 0));
+        TextView subtitle = txt("Instant hotspot across your phones",
+                isCompactWidth ? 12f : 13.5f, onSurfaceVariant, Typeface.NORMAL);
+        subtitle.setSingleLine(true);
+        subtitle.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(subtitle, margins(0, 1, 8, 0));
         header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         FrameLayout btIconBtn = circleActionButton(R.drawable.ic_bluetooth, c(R.color.surface_high), onSurfaceVariant,
                 "Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
         header.addView(btIconBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        rootContent.addView(header, margins(0, 0, 0, 20));
+        rootContent.addView(header, margins(0, 0, 0, isCompactWidth ? 14 : 20));
 
-        // ── Contextual Readiness Banner (hidden when everything is ready) ──
+        // ── Contextual Readiness Banner (hidden when ready) ──
         alertBanner = row(Gravity.CENTER_VERTICAL);
-        alertBanner.setPadding(dp(16), dp(12), dp(12), dp(12));
+        alertBanner.setPadding(dp(14), dp(11), dp(10), dp(11));
         alertBanner.setBackground(pillBg(c(R.color.warning_container), 18));
         alertBanner.setVisibility(View.GONE);
         LinearLayout alertCopy = col();
-        alertTitle = txt("", 14, c(R.color.warning), Typeface.BOLD);
-        alertSubtitle = txt("", 12.5f, onSurfaceVariant, Typeface.NORMAL);
+        alertTitle = txt("", 13.5f, c(R.color.warning), Typeface.BOLD);
+        alertSubtitle = txt("", 12f, onSurfaceVariant, Typeface.NORMAL);
         alertCopy.addView(alertTitle);
-        alertCopy.addView(alertSubtitle, margins(0, 1, 0, 0));
+        alertCopy.addView(alertSubtitle, margins(0, 1, 8, 0));
         alertBanner.addView(alertCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         alertAction = btn("Fix", c(R.color.warning), Color.WHITE);
-        alertAction.setTextSize(13f);
-        alertAction.setPadding(dp(14), 0, dp(14), 0);
-        alertBanner.addView(alertAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        rootContent.addView(alertBanner, margins(0, 0, 0, 14));
+        alertAction.setTextSize(12.5f);
+        alertAction.setSingleLine(true);
+        alertAction.setPadding(dp(12), 0, dp(12), 0);
+        alertBanner.addView(alertAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        rootContent.addView(alertBanner, margins(0, 0, 0, 12));
 
         // ── Live Feedback Pill (only shown during / after actions) ──
         feedbackPill = row(Gravity.CENTER_VERTICAL);
-        feedbackPill.setPadding(dp(16), dp(12), dp(16), dp(12));
+        feedbackPill.setPadding(dp(15), dp(11), dp(15), dp(11));
         feedbackPill.setVisibility(View.GONE);
         feedbackPill.setOnClickListener(v -> hideFeedback());
-        feedbackText = txt("", 13.5f, onPrimaryContainer, Typeface.BOLD);
+        feedbackText = txt("", 13f, onPrimaryContainer, Typeface.BOLD);
         feedbackText.setLineSpacing(dp(1.5f), 1.15f);
         feedbackPill.addView(feedbackText, matchWrap());
-        rootContent.addView(feedbackPill, margins(0, 0, 0, 14));
+        rootContent.addView(feedbackPill, margins(0, 0, 0, 12));
 
-        // ── Update Available Card (only shown when a newer GitHub release exists) ──
+        // ── Update Available Card ──
         updateBanner = row(Gravity.CENTER_VERTICAL);
-        updateBanner.setPadding(dp(16), dp(13), dp(12), dp(13));
+        updateBanner.setPadding(dp(15), dp(12), dp(11), dp(12));
         updateBanner.setBackground(pillBg(primaryContainer, 20));
         updateBanner.setVisibility(View.GONE);
         LinearLayout updateCopy = col();
-        updateTitle = txt("", 14.5f, onPrimaryContainer, Typeface.BOLD);
+        updateTitle = txt("", 14f, onPrimaryContainer, Typeface.BOLD);
         updateSubtitle = txt("", 12.5f, onPrimaryContainer, Typeface.NORMAL);
-        updateSubtitle.setAlpha(0.82f);
+        updateSubtitle.setAlpha(0.84f);
         updateSubtitle.setMaxLines(2);
         updateSubtitle.setEllipsize(TextUtils.TruncateAt.END);
         updateCopy.addView(updateTitle);
         updateCopy.addView(updateSubtitle, margins(0, 2, 10, 0));
         updateBanner.addView(updateCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         updateAction = btn("Update", primary, onPrimary);
-        updateAction.setTextSize(13f);
+        updateAction.setTextSize(12.5f);
+        updateAction.setSingleLine(true);
         updateAction.setCornerRadius(dp(18));
         updateAction.setPadding(dp(14), 0, dp(14), 0);
         updateAction.setOnClickListener(v -> {
@@ -254,7 +302,58 @@ public final class MainActivity extends Activity {
         updateBanner.addView(updateAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
         rootContent.addView(updateBanner, margins(0, 0, 0, 14));
 
-        // ── Section 1: Your phones ──
+        // ── Adaptive Main Body: 2-column Bento on unfolded Find N5 / tablet, 1-column on phones ──
+        View clientColumn = buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer);
+        View hostColumn = buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer);
+
+        if (isWideLayout) {
+            LinearLayout bento = row(Gravity.TOP);
+            LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f);
+            leftLp.setMarginEnd(dp(18));
+            LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
+            bento.addView(clientColumn, leftLp);
+            bento.addView(hostColumn, rightLp);
+            rootContent.addView(bento, matchWrap());
+        } else {
+            rootContent.addView(clientColumn, margins(0, 0, 0, isCompactWidth ? 16 : 22));
+            rootContent.addView(hostColumn, matchWrap());
+        }
+
+        // ── Calm Footer with Version & Update Check ──
+        TextView footer = txt("Direct encrypted Bluetooth between your paired phones.",
+                12, onSurfaceVariant, Typeface.NORMAL);
+        footer.setGravity(Gravity.CENTER);
+        footer.setAlpha(0.72f);
+        rootContent.addView(footer, margins(8, isWideLayout ? 20 : 12, 8, 6));
+
+        LinearLayout versionRow = row(Gravity.CENTER);
+        TextView verLabel = txt("v" + AppUpdater.installedVersionName(this),
+                12, onSurfaceVariant, Typeface.NORMAL);
+        verLabel.setAlpha(0.75f);
+        versionRow.addView(verLabel);
+
+        TextView dot = txt("  ·  ", 12, onSurfaceVariant, Typeface.NORMAL);
+        dot.setAlpha(0.55f);
+        versionRow.addView(dot);
+
+        checkUpdateBtn = txt("Check for updates", 12.5f, primary, Typeface.BOLD);
+        checkUpdateBtn.setPadding(dp(8), dp(6), dp(8), dp(6));
+        checkUpdateBtn.setBackground(rippleBg(Color.TRANSPARENT, primaryContainer, 12));
+        checkUpdateBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            checkForUpdates(true);
+        });
+        versionRow.addView(checkUpdateBtn);
+        rootContent.addView(versionRow, margins(0, 0, 0, 4));
+
+        scroll.addView(outer);
+        return scroll;
+    }
+
+    private View buildClientSection(int onSurface, int onSurfaceVariant, int primary,
+                                    int primaryContainer, int onPrimaryContainer) {
+        LinearLayout section = col();
+
         LinearLayout phonesHeader = row(Gravity.CENTER_VERTICAL);
         TextView phonesTitle = txt("Your phones", 15, onSurface, Typeface.BOLD);
         phonesHeader.addView(phonesTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -268,26 +367,28 @@ public final class MainActivity extends Activity {
         rfLp.setMarginEnd(dp(4));
         phonesHeader.addView(refreshBtn, rfLp);
 
-        MaterialButton addPhoneMini = btn("+ Add phone", primaryContainer, onPrimaryContainer);
-        addPhoneMini.setTextSize(13f);
+        MaterialButton addPhoneMini = btn(isCompactWidth ? "+ Add" : "+ Add phone",
+                primaryContainer, onPrimaryContainer);
+        addPhoneMini.setTextSize(12.5f);
+        addPhoneMini.setSingleLine(true);
         addPhoneMini.setCornerRadius(dp(18));
-        addPhoneMini.setPadding(dp(14), 0, dp(14), 0);
+        addPhoneMini.setPadding(dp(13), 0, dp(13), 0);
         addPhoneMini.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             showPairedBluetoothPicker();
         });
         phonesHeader.addView(addPhoneMini, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        rootContent.addView(phonesHeader, margins(4, 2, 2, 10));
+        section.addView(phonesHeader, margins(4, 2, 2, 10));
 
         MaterialCardView peersCard = card();
         peerListContainer = col();
         peersCard.addView(peerListContainer, matchWrap());
-        rootContent.addView(peersCard, margins(0, 0, 0, 12));
+        section.addView(peersCard, margins(0, 0, 0, 12));
 
-        // ── Compact Quick Settings Tile Card ──
+        // Compact Quick Settings Tile Card
         MaterialCardView tileCard = card();
         LinearLayout tileRow = row(Gravity.CENTER_VERTICAL);
-        tileRow.setPadding(dp(16), dp(13), dp(14), dp(13));
+        tileRow.setPadding(dp(isCompactWidth ? 12 : 16), dp(12), dp(12), dp(12));
         tileRow.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), 24));
         tileRow.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
@@ -301,18 +402,26 @@ public final class MainActivity extends Activity {
 
         LinearLayout tileCopy = col();
         tileCopy.addView(txt("Quick Settings tile", 14.5f, onSurface, Typeface.BOLD));
-        tileCopy.addView(txt("Wake a phone right from your shade", 12.5f, onSurfaceVariant, Typeface.NORMAL),
-                margins(0, 1, 0, 0));
+        TextView tileSub = txt("Wake a phone right from your shade", 12.5f, onSurfaceVariant, Typeface.NORMAL);
+        tileSub.setSingleLine(true);
+        tileSub.setEllipsize(TextUtils.TruncateAt.END);
+        tileCopy.addView(tileSub, margins(0, 1, 8, 0));
         tileRow.addView(tileCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView addTag = txt("Add", 13, primary, Typeface.BOLD);
+        TextView addTag = txt("Add", 12.5f, primary, Typeface.BOLD);
         addTag.setPadding(dp(12), dp(6), dp(12), dp(6));
         addTag.setBackground(pillBg(primaryContainer, 14));
         tileRow.addView(addTag);
         tileCard.addView(tileRow);
-        rootContent.addView(tileCard, margins(0, 0, 0, 24));
+        section.addView(tileCard, matchWrap());
 
-        // ── Section 2: Share this phone (Host Mode) ──
+        return section;
+    }
+
+    private View buildHostSection(int onSurface, int onSurfaceVariant,
+                                  int primaryContainer, int onPrimaryContainer) {
+        LinearLayout section = col();
+
         LinearLayout shareHeader = row(Gravity.CENTER_VERTICAL);
         shareHeader.addView(txt("Share this phone", 15, onSurface, Typeface.BOLD),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -320,26 +429,26 @@ public final class MainActivity extends Activity {
         hostBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
         hostBadge.setBackground(pillBg(c(R.color.surface_high), 12));
         shareHeader.addView(hostBadge);
-        rootContent.addView(shareHeader, margins(4, 0, 2, 10));
+        section.addView(shareHeader, margins(4, 2, 2, 10));
 
         MaterialCardView hostCard = card();
         LinearLayout hostBody = col();
-        hostBody.setPadding(dp(16), dp(16), dp(16), dp(16));
+        int pad = isCompactWidth ? 13 : 16;
+        hostBody.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
 
         LinearLayout hostRow = row(Gravity.CENTER_VERTICAL);
         hostIconBg = new FrameLayout(this);
-        hostIconBg.setBackground(pillBg(c(R.color.surface_high), 22));
+        hostIconBg.setBackground(pillBg(c(R.color.surface_high), 21));
         hostIcon = new ImageView(this);
         hostIcon.setImageResource(R.drawable.ic_bolt);
         hostIcon.setColorFilter(onSurfaceVariant);
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER);
-        hostIconBg.addView(hostIcon, iconLp);
-        LinearLayout.LayoutParams hIconLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-        hIconLp.setMarginEnd(dp(13));
+        hostIconBg.addView(hostIcon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        LinearLayout.LayoutParams hIconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        hIconLp.setMarginEnd(dp(12));
         hostRow.addView(hostIconBg, hIconLp);
 
         LinearLayout hostCopy = col();
-        hostCopy.addView(txt("Allow remote wake", 15.5f, onSurface, Typeface.BOLD));
+        hostCopy.addView(txt("Allow remote wake", 15f, onSurface, Typeface.BOLD));
         hostStatus = txt("Turn on for phones that share mobile data", 12.5f, onSurfaceVariant, Typeface.NORMAL);
         hostStatus.setLineSpacing(dp(1), 1.15f);
         hostCopy.addView(hostStatus, margins(0, 2, 8, 0));
@@ -368,15 +477,13 @@ public final class MainActivity extends Activity {
         hostRow.addView(hostSwitch);
         hostBody.addView(hostRow, matchWrap());
 
-        // ── Host Mobile Data Plan (Vodafone Prepago 28-day tracker) ──
+        // Host Mobile Data Plan
         hostBody.addView(hairline(), margins(0, 14, 0, 12));
         hostPlanContainer = col();
         hostBody.addView(hostPlanContainer, matchWrap());
 
-        // ── Divider ──
+        // Collapsible Samsung Routine Guide
         hostBody.addView(hairline(), margins(0, 14, 0, 10));
-
-        // ── Collapsible Samsung Routine Guide ──
         LinearLayout guideToggle = row(Gravity.CENTER_VERTICAL);
         guideToggle.setPadding(dp(4), dp(4), dp(4), dp(4));
         guideToggle.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), 12));
@@ -399,97 +506,69 @@ public final class MainActivity extends Activity {
         guideContent.setBackground(pillBg(c(R.color.surface_high), 16));
         guideContent.setVisibility(guideExpanded ? View.VISIBLE : View.GONE);
 
-        guideContent.addView(stepRow("1", "Open Modes & Routines → Routines → +"), margins(0, 0, 0, 10));
-        guideContent.addView(stepRow("2", "If: Notification received from AutoHotspot with keyword below"), margins(0, 0, 0, 10));
+        guideContent.addView(stepRow("1", "Open Modes & Routines → Routines → +"), margins(0, 0, 0, 9));
+        guideContent.addView(stepRow("2", "If: Notification received from AutoHotspot with keyword below"), margins(0, 0, 0, 9));
         guideContent.addView(stepRow("3", "Then: Connections → Mobile Hotspot → Turn on"), margins(0, 0, 0, 12));
 
-        // Tap-to-copy keyword chips
-        LinearLayout chipsRow = row(Gravity.CENTER_VERTICAL);
-        chipsRow.addView(copyChip(HotspotProtocol.CMD_ON, "Turn on"), wrapMargins(0, 0, 8, 0));
-        chipsRow.addView(copyChip(HotspotProtocol.CMD_OFF, "Turn off (optional)"), wrapMargins(0, 0, 0, 0));
-        guideContent.addView(chipsRow, matchWrap());
+        // Responsive copy chips (stack vertically on ultra-compact Flip cover screen)
+        LinearLayout chipsContainer = isCompactWidth ? col() : row(Gravity.CENTER_VERTICAL);
+        chipsContainer.addView(copyChip(HotspotProtocol.CMD_ON, "Turn on"),
+                isCompactWidth ? wrapMargins(0, 0, 0, 6) : wrapMargins(0, 0, 8, 0));
+        chipsContainer.addView(copyChip(HotspotProtocol.CMD_OFF, "Turn off (optional)"),
+                wrapMargins(0, 0, 0, 0));
+        guideContent.addView(chipsContainer, matchWrap());
 
         hostBody.addView(guideContent, margins(0, 8, 0, 0));
 
-        // ── Host Action Buttons ──
-        LinearLayout hostActions = row(Gravity.CENTER_VERTICAL);
+        // Host Action Buttons
         boolean hasRoutines = isSamsungRoutinesInstalled();
+        LinearLayout hostActions = isCompactWidth && hasRoutines ? col() : row(Gravity.CENTER_VERTICAL);
         if (hasRoutines) {
             MaterialButton openRoutines = btn("Open Routines", primaryContainer, onPrimaryContainer);
+            openRoutines.setSingleLine(true);
             openRoutines.setOnClickListener(v -> {
                 v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
                 openSamsungRoutines();
             });
-            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(42), 1.1f);
-            lp1.setMarginEnd(dp(8));
-            hostActions.addView(openRoutines, lp1);
+            if (isCompactWidth) {
+                hostActions.addView(openRoutines, margins(0, 0, 0, 8));
+            } else {
+                LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(42), 1.1f);
+                lp1.setMarginEnd(dp(8));
+                hostActions.addView(openRoutines, lp1);
+            }
         }
 
         MaterialButton testTrigger = btn("Test hotspot",
                 hasRoutines ? c(R.color.surface_high) : primaryContainer,
                 hasRoutines ? onSurface : onPrimaryContainer);
+        testTrigger.setSingleLine(true);
         testTrigger.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             HotspotHostService.postTriggerNotification(this, HotspotProtocol.CMD_ON, "Test");
             showFeedback("Test signal sent — your Mobile Hotspot should switch on now.", true, false);
         });
-        hostActions.addView(testTrigger, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        hostActions.addView(testTrigger, isCompactWidth && hasRoutines
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+                : new LinearLayout.LayoutParams(0, dp(42), 1f));
         hostBody.addView(hostActions, margins(0, 14, 0, 0));
 
         hostCard.addView(hostBody);
-        rootContent.addView(hostCard, margins(0, 0, 0, 12));
-
-        // Subtle calm footer with version & manual update check
-        TextView footer = txt("Works over direct encrypted Bluetooth between your paired phones.",
-                12, onSurfaceVariant, Typeface.NORMAL);
-        footer.setGravity(Gravity.CENTER);
-        footer.setAlpha(0.75f);
-        rootContent.addView(footer, margins(8, 6, 8, 8));
-
-        LinearLayout versionRow = row(Gravity.CENTER);
-        TextView verLabel = txt("v" + AppUpdater.installedVersionName(this),
-                12, onSurfaceVariant, Typeface.NORMAL);
-        verLabel.setAlpha(0.75f);
-        versionRow.addView(verLabel);
-
-        TextView dot = txt("  ·  ", 12, onSurfaceVariant, Typeface.NORMAL);
-        dot.setAlpha(0.55f);
-        versionRow.addView(dot);
-
-        checkUpdateBtn = txt("Check for updates", 12.5f, primary, Typeface.BOLD);
-        checkUpdateBtn.setPadding(dp(8), dp(6), dp(8), dp(6));
-        checkUpdateBtn.setBackground(rippleBg(Color.TRANSPARENT, primaryContainer, 12));
-        checkUpdateBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            checkForUpdates(true);
-        });
-        versionRow.addView(checkUpdateBtn);
-        rootContent.addView(versionRow, margins(0, 0, 0, 4));
-
-        scroll.addView(rootContent);
-        return scroll;
+        section.addView(hostCard, matchWrap());
+        return section;
     }
 
     private void checkForUpdates(boolean manual) {
-        if (manual) {
-            if (checkUpdateBtn != null) {
-                checkUpdateBtn.setText("Checking…");
-                checkUpdateBtn.setEnabled(false);
-            }
+        if (manual && checkUpdateBtn != null) {
+            checkUpdateBtn.setText("Checking…");
+            checkUpdateBtn.setEnabled(false);
         }
         AppUpdater.checkForUpdate(this, manual, new AppUpdater.CheckCallback() {
             @Override
             public void onUpdateAvailable(AppUpdater.ReleaseInfo release) {
                 resetCheckButton();
                 pendingRelease = release;
-                if (updateBanner != null && updateTitle != null && updateSubtitle != null) {
-                    updateTitle.setText("Update available · " + release.tagName);
-                    String firstNote = firstLine(release.releaseNotes);
-                    updateSubtitle.setText(firstNote.isEmpty()
-                            ? "Download and install the latest release from GitHub."
-                            : firstNote);
-                    updateBanner.setVisibility(View.VISIBLE);
-                }
+                bindUpdateBanner(release);
                 if (manual) {
                     showFeedback("Found " + release.tagName + " — tap Update above.", true, false);
                 }
@@ -513,6 +592,16 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void bindUpdateBanner(AppUpdater.ReleaseInfo release) {
+        if (updateBanner == null || updateTitle == null || updateSubtitle == null) return;
+        updateTitle.setText("Update available · " + release.tagName);
+        String firstNote = firstLine(release.releaseNotes);
+        updateSubtitle.setText(firstNote.isEmpty()
+                ? "Download and install the latest release from GitHub."
+                : firstNote);
+        updateBanner.setVisibility(View.VISIBLE);
+    }
+
     private void resetCheckButton() {
         if (checkUpdateBtn != null) {
             checkUpdateBtn.setText("Check for updates");
@@ -530,9 +619,7 @@ public final class MainActivity extends Activity {
         AppUpdater.downloadAndInstall(this, pendingRelease, new AppUpdater.DownloadCallback() {
             @Override
             public void onProgress(int percent) {
-                if (updateAction != null) {
-                    updateAction.setText(percent + "%");
-                }
+                if (updateAction != null) updateAction.setText(percent + "%");
             }
 
             @Override
@@ -618,7 +705,7 @@ public final class MainActivity extends Activity {
             hostBadge.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 12));
         }
         if (hostIconBg != null && hostIcon != null) {
-            hostIconBg.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 22));
+            hostIconBg.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 21));
             hostIcon.setColorFilter(c(hostOn ? R.color.success : R.color.on_surface_variant));
         }
         refreshHostPlanUi();
@@ -640,7 +727,8 @@ public final class MainActivity extends Activity {
             setupRow.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             MaterialButton setupBtn = btn("Set up", c(R.color.surface_high), c(R.color.on_surface));
-            setupBtn.setTextSize(13f);
+            setupBtn.setTextSize(12.5f);
+            setupBtn.setSingleLine(true);
             setupBtn.setCornerRadius(dp(18));
             setupBtn.setPadding(dp(14), 0, dp(14), 0);
             setupBtn.setOnClickListener(v -> {
@@ -655,27 +743,35 @@ public final class MainActivity extends Activity {
         HotspotProtocol.HostStatus live = DataPlanTracker.buildLiveStatus(this, "");
         int tone = dataToneColor(live);
 
+        // Sleek recessed telemetry card for instant readability
+        LinearLayout planBox = col();
+        planBox.setPadding(dp(14), dp(13), dp(14), dp(13));
+        planBox.setBackground(pillBg(c(R.color.surface_high), 18));
+
         LinearLayout top = row(Gravity.CENTER_VERTICAL);
         LinearLayout info = col();
-        String headline = live.formattedGbLeft() + " left";
-        info.addView(txt(headline, 15.5f, tone, Typeface.BOLD));
+        TextView bigGb = txt(live.formattedGbLeft() + " left", isCompactWidth ? 18f : 20f, tone, Typeface.BOLD);
+        bigGb.setLetterSpacing(-0.02f);
+        info.addView(bigGb);
         String meta = String.format(Locale.US, "of %.0f GB · %dd left · %d-day cycle",
                 cfg.totalGb, live.daysLeft, cfg.cycleDays);
-        info.addView(txt(meta, 12.5f, c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 1, 8, 0));
+        info.addView(txt(meta, 12f, c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 2, 8, 0));
         top.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         MaterialButton syncBtn = btn("Sync GB", c(R.color.primary_container), c(R.color.on_primary_container));
         syncBtn.setTextSize(12.5f);
-        syncBtn.setCornerRadius(dp(18));
-        syncBtn.setPadding(dp(13), 0, dp(13), 0);
+        syncBtn.setSingleLine(true);
+        syncBtn.setCornerRadius(dp(17));
+        syncBtn.setPadding(dp(12), 0, dp(12), 0);
         syncBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             showDataPlanDialog();
         });
         top.addView(syncBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        hostPlanContainer.addView(top, matchWrap());
+        planBox.addView(top, matchWrap());
 
-        hostPlanContainer.addView(progressBar(live.remainingFraction(), tone, 5), margins(0, 10, 0, 0));
+        planBox.addView(progressBar(live.remainingFraction(), tone, 6), margins(0, 10, 0, 0));
+        hostPlanContainer.addView(planBox, matchWrap());
 
         if (!usageOk) {
             LinearLayout permRow = row(Gravity.CENTER_VERTICAL);
@@ -687,6 +783,7 @@ public final class MainActivity extends Activity {
             permRow.addView(warn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             MaterialButton grant = btn("Allow", c(R.color.warning), Color.WHITE);
             grant.setTextSize(12f);
+            grant.setSingleLine(true);
             grant.setCornerRadius(dp(16));
             grant.setPadding(dp(12), 0, dp(12), 0);
             grant.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
@@ -708,6 +805,7 @@ public final class MainActivity extends Activity {
                 : String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
         String defaultCycle = String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
 
+        ScrollView scroller = new ScrollView(this);
         LinearLayout form = col();
         form.setPadding(dp(22), dp(12), dp(22), dp(4));
 
@@ -724,10 +822,11 @@ public final class MainActivity extends Activity {
         form.addView(remField, margins(0, 0, 0, 10));
         form.addView(daysField, margins(0, 0, 0, 10));
         form.addView(cycleField, matchWrap());
+        scroller.addView(form);
 
         MaterialAlertDialogBuilder dlg = new MaterialAlertDialogBuilder(this)
                 .setTitle(cur.enabled ? "Sync mobile data plan" : "Set up mobile data plan")
-                .setView(form)
+                .setView(scroller)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save", (d, w) -> {
                     double total = parseDoubleOr(fieldText(totalField), 150.0);
@@ -772,14 +871,9 @@ public final class MainActivity extends Activity {
                 peerStatuses.put(key, cached);
             }
             HotspotClient.queryStatus(this, p, (status, live) -> {
-                if (status != null) {
-                    peerStatuses.put(key, status);
-                }
-                if (live) {
-                    livePeerAddresses.add(key);
-                } else {
-                    livePeerAddresses.remove(key);
-                }
+                if (status != null) peerStatuses.put(key, status);
+                if (live) livePeerAddresses.add(key);
+                else livePeerAddresses.remove(key);
                 refreshPeersUi();
             });
         }
@@ -804,24 +898,25 @@ public final class MainActivity extends Activity {
         if (peers.isEmpty()) {
             LinearLayout empty = col();
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
-            empty.setPadding(dp(24), dp(28), dp(24), dp(26));
+            empty.setPadding(dp(20), dp(isCompactWidth ? 20 : 28), dp(20), dp(isCompactWidth ? 18 : 26));
 
-            FrameLayout emptyIcon = iconCircle(R.drawable.ic_phone, 52, 24,
-                    c(R.color.primary_container), c(R.color.primary), 26);
-            empty.addView(emptyIcon, new LinearLayout.LayoutParams(dp(52), dp(52)));
+            FrameLayout emptyIcon = iconCircle(R.drawable.ic_phone, 50, 23,
+                    c(R.color.primary_container), c(R.color.primary), 25);
+            empty.addView(emptyIcon, new LinearLayout.LayoutParams(dp(50), dp(50)));
 
             TextView emptyTitle = txt("No phones added yet", 16, c(R.color.on_surface), Typeface.BOLD);
             emptyTitle.setGravity(Gravity.CENTER);
-            empty.addView(emptyTitle, wrapMargins(0, 14, 0, 4));
+            empty.addView(emptyTitle, wrapMargins(0, 13, 0, 4));
 
             TextView emptyBody = txt(
                     "Pair another phone in Bluetooth, then add it here for one-tap hotspot.",
                     13.5f, c(R.color.on_surface_variant), Typeface.NORMAL);
             emptyBody.setGravity(Gravity.CENTER);
             emptyBody.setLineSpacing(dp(2), 1.18f);
-            empty.addView(emptyBody, margins(8, 0, 8, 16));
+            empty.addView(emptyBody, margins(6, 0, 6, 15));
 
             MaterialButton addBtn = btn("Add paired phone", c(R.color.primary), c(R.color.on_primary));
+            addBtn.setSingleLine(true);
             addBtn.setPadding(dp(22), 0, dp(22), 0);
             addBtn.setOnClickListener(v -> {
                 v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
@@ -835,7 +930,7 @@ public final class MainActivity extends Activity {
 
         for (int i = 0; i < peers.size(); i++) {
             if (i > 0) {
-                peerListContainer.addView(hairline(), margins(72, 0, 16, 0));
+                peerListContainer.addView(hairline(), margins(isCompactWidth ? 16 : 70, 0, 16, 0));
             }
             peerListContainer.addView(buildPeerRow(peers.get(i)), matchWrap());
         }
@@ -845,22 +940,6 @@ public final class MainActivity extends Activity {
         boolean isBusy = peer.btAddress.equalsIgnoreCase(busyPeerAddress);
         boolean isWoken = peer.btAddress.equalsIgnoreCase(lastAwakenedAddress);
 
-        LinearLayout row = row(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(14), dp(10), dp(14));
-
-        int badgeBg = c(isWoken ? R.color.success_container : R.color.primary_container);
-        int badgeFg = c(isWoken ? R.color.success : R.color.primary);
-        FrameLayout avatar = iconCircle(R.drawable.ic_hotspot_tile, 44, 21, badgeBg, badgeFg, 22);
-        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        avLp.setMarginEnd(dp(13));
-        row.addView(avatar, avLp);
-
-        LinearLayout info = col();
-        TextView nameTv = txt(peer.name, 15.5f, c(R.color.on_surface), Typeface.BOLD);
-        nameTv.setSingleLine(true);
-        nameTv.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(nameTv);
-
         String key = peer.btAddress.toUpperCase(Locale.US);
         HotspotProtocol.HostStatus status = peerStatuses.get(key);
         if (status == null) {
@@ -868,6 +947,24 @@ public final class MainActivity extends Activity {
             if (status != null) peerStatuses.put(key, status);
         }
         boolean isLive = livePeerAddresses.contains(key);
+
+        LinearLayout row = row(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(isCompactWidth ? 12 : 16), dp(13), dp(8), dp(13));
+
+        if (!isCompactWidth) {
+            int badgeBg = c(isWoken ? R.color.success_container : R.color.primary_container);
+            int badgeFg = c(isWoken ? R.color.success : R.color.primary);
+            FrameLayout avatar = iconCircle(R.drawable.ic_hotspot_tile, 42, 20, badgeBg, badgeFg, 21);
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(42), dp(42));
+            avLp.setMarginEnd(dp(12));
+            row.addView(avatar, avLp);
+        }
+
+        LinearLayout info = col();
+        TextView nameTv = txt(peer.name, isCompactWidth ? 14.5f : 15.5f, c(R.color.on_surface), Typeface.BOLD);
+        nameTv.setSingleLine(true);
+        nameTv.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(nameTv);
 
         String sub;
         int subColor;
@@ -883,11 +980,21 @@ public final class MainActivity extends Activity {
             sub = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
             subColor = c(isWoken ? R.color.success : R.color.on_surface_variant);
         }
-        TextView subTv = txt(sub, 12.5f, subColor,
+
+        LinearLayout subRow = row(Gravity.CENTER_VERTICAL);
+        if (isLive && !isBusy) {
+            View liveDot = new View(this);
+            liveDot.setBackground(pillBg(c(R.color.success), 3));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(6), dp(6));
+            dlp.setMarginEnd(dp(6));
+            subRow.addView(liveDot, dlp);
+        }
+        TextView subTv = txt(sub, 12.2f, subColor,
                 status != null && status.hasLivePlanData() && isLive ? Typeface.BOLD : Typeface.NORMAL);
         subTv.setSingleLine(true);
         subTv.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(subTv, margins(0, 2, 8, 0));
+        subRow.addView(subTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        info.addView(subRow, margins(0, 2, 8, 0));
 
         if (!isBusy && status != null && status.hasLivePlanData()) {
             int barColor = isLive ? dataToneColor(status) : c(R.color.outline);
@@ -900,21 +1007,23 @@ public final class MainActivity extends Activity {
                 c(isBusy ? R.color.primary_container : R.color.primary),
                 c(isBusy ? R.color.on_primary_container : R.color.on_primary));
         connectBtn.setEnabled(!isBusy);
-        connectBtn.setTextSize(13f);
+        connectBtn.setSingleLine(true);
+        connectBtn.setTextSize(isCompactWidth ? 12f : 13f);
         connectBtn.setCornerRadius(dp(19));
-        connectBtn.setMinWidth(dp(84));
-        connectBtn.setPadding(dp(14), 0, dp(14), 0);
+        connectBtn.setMinWidth(dp(isCompactWidth ? 72 : 84));
+        connectBtn.setPadding(dp(isCompactWidth ? 11 : 14), 0, dp(isCompactWidth ? 11 : 14), 0);
         connectBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             sendPeerCmd(peer, HotspotProtocol.CMD_ON);
         });
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        cLp.setMarginEnd(dp(4));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(isCompactWidth ? 36 : 38));
+        cLp.setMarginEnd(dp(2));
         row.addView(connectBtn, cLp);
 
         FrameLayout moreBtn = circleActionButton(R.drawable.ic_more_vert, Color.TRANSPARENT,
                 c(R.color.on_surface_variant), "More options", v -> showPeerMenu(v, peer));
-        row.addView(moreBtn, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        row.addView(moreBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
         return row;
     }
@@ -1035,13 +1144,13 @@ public final class MainActivity extends Activity {
 
         Set<String> alreadySaved = new HashSet<>();
         for (HotspotPeerStore.Peer p : HotspotPeerStore.loadPeers(this)) {
-            alreadySaved.add(p.btAddress.toUpperCase());
+            alreadySaved.add(p.btAddress.toUpperCase(Locale.US));
         }
 
         List<BluetoothDevice> devices = new ArrayList<>(bonded);
         Collections.sort(devices, Comparator.comparing(d -> {
             String n = d.getName();
-            return n == null ? "" : n.toLowerCase();
+            return n == null ? "" : n.toLowerCase(Locale.US);
         }));
 
         String[] labels = new String[devices.size()];
@@ -1049,7 +1158,7 @@ public final class MainActivity extends Activity {
             BluetoothDevice d = devices.get(i);
             String n = d.getName();
             String display = (n == null || n.isEmpty()) ? d.getAddress() : n;
-            labels[i] = alreadySaved.contains(d.getAddress().toUpperCase())
+            labels[i] = alreadySaved.contains(d.getAddress().toUpperCase(Locale.US))
                     ? display + "  (Added)"
                     : display;
         }
@@ -1068,6 +1177,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showEditPeerDialog(HotspotPeerStore.Peer initial) {
+        ScrollView scroller = new ScrollView(this);
         LinearLayout form = col();
         form.setPadding(dp(22), dp(12), dp(22), dp(4));
 
@@ -1080,10 +1190,11 @@ public final class MainActivity extends Activity {
         form.addView(nameLayout, margins(0, 0, 0, 10));
         form.addView(ssidLayout, margins(0, 0, 0, 10));
         form.addView(passLayout, matchWrap());
+        scroller.addView(form);
 
         new MaterialAlertDialogBuilder(this)
                 .setTitle(initial.name.isEmpty() ? "Phone details" : initial.name)
-                .setView(form)
+                .setView(scroller)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save", (d, w) -> {
                     String n = fieldText(nameLayout);
@@ -1094,6 +1205,7 @@ public final class MainActivity extends Activity {
                             fieldText(ssidLayout),
                             fieldText(passLayout)));
                     refreshPeersUi();
+                    pollAllPeerStatuses(false);
                     showFeedback("Saved " + n + ".", true, false);
                 })
                 .show();
@@ -1223,10 +1335,10 @@ public final class MainActivity extends Activity {
     private MaterialCardView card() {
         MaterialCardView cv = new MaterialCardView(this);
         cv.setCardBackgroundColor(c(R.color.surface_card));
-        cv.setRadius(dp(24));
+        cv.setRadius(dp(isCompactWidth ? 20 : 26));
         cv.setCardElevation(0f);
         int outline = c(R.color.outline);
-        cv.setStrokeColor(Color.argb(64, Color.red(outline), Color.green(outline), Color.blue(outline)));
+        cv.setStrokeColor(Color.argb(60, Color.red(outline), Color.green(outline), Color.blue(outline)));
         cv.setStrokeWidth(Math.max(1, dp(0.75f)));
         return cv;
     }
@@ -1234,7 +1346,7 @@ public final class MainActivity extends Activity {
     private View hairline() {
         View v = new View(this);
         int outline = c(R.color.outline);
-        v.setBackgroundColor(Color.argb(60, Color.red(outline), Color.green(outline), Color.blue(outline)));
+        v.setBackgroundColor(Color.argb(56, Color.red(outline), Color.green(outline), Color.blue(outline)));
         v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.75f))));
         return v;
     }

@@ -4,6 +4,7 @@ package io.github.brunoalumn.autohotspot;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -22,6 +23,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import androidx.core.content.ContextCompat;
 import com.google.android.material.button.MaterialButton;
@@ -34,8 +36,10 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Compact, native-feeling floating sheet launched from the Quick Settings tile.
- * Pick the exact phone whose hotspot you want to wake without touching any other device.
+ * Adaptive floating sheet launched from the Quick Settings tile.
+ *  - Compact cover / split screens (< 360dp wide or short height): scrollable & tight padding
+ *  - Standard phones (S24 Ultra, Z Flip5 inner, Find N5 cover): native edge-inset bottom sheet
+ *  - Unfolded foldables & tablets (>= 520dp wide): centered 440dp floating card
  */
 public final class HotspotPickerActivity extends Activity {
     private TextView statusLine;
@@ -43,22 +47,40 @@ public final class HotspotPickerActivity extends Activity {
     private MaterialCardView sheet;
     private String busyAddress;
     private String wokenAddress;
+    private String lastStatusMessage;
+    private int lastStatusColor;
     private final Map<String, HotspotProtocol.HostStatus> peerStatuses = new HashMap<>();
     private final Set<String> liveAddresses = new HashSet<>();
+    private boolean isCompact;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setDecorFitsSystemWindows(false);
+        mountSheet(true);
+        pollStatuses();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        mountSheet(false);
+    }
+
+    private void mountSheet(boolean animate) {
+        Configuration cfg = getResources().getConfiguration();
+        int widthDp = cfg.screenWidthDp;
+        int heightDp = cfg.screenHeightDp;
+        isCompact = widthDp < 360 || heightDp < 480;
+        boolean isWide = widthDp >= 520;
 
         int surfaceCard = c(R.color.surface_card);
         int surfaceHigh = c(R.color.surface_high);
-        int primary = c(R.color.primary);
-        int onPrimary = c(R.color.on_primary);
         int primaryContainer = c(R.color.primary_container);
         int onPrimaryContainer = c(R.color.on_primary_container);
         int onSurface = c(R.color.on_surface);
         int onSurfaceVariant = c(R.color.on_surface_variant);
+        int outline = c(R.color.outline);
 
         FrameLayout backdrop = new FrameLayout(this);
         backdrop.setBackgroundColor(Color.TRANSPARENT);
@@ -66,45 +88,72 @@ public final class HotspotPickerActivity extends Activity {
 
         sheet = new MaterialCardView(this);
         sheet.setCardBackgroundColor(surfaceCard);
-        sheet.setRadius(dp(28));
+        sheet.setRadius(dp(isCompact ? 22 : 28));
         sheet.setCardElevation(dp(10));
-        int outline = c(R.color.outline);
         sheet.setStrokeColor(Color.argb(56, Color.red(outline), Color.green(outline), Color.blue(outline)));
         sheet.setStrokeWidth(Math.max(1, dp(0.75f)));
         sheet.setClickable(true);
 
+        ScrollView sheetScroll = new ScrollView(this);
+        sheetScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
         LinearLayout body = col();
-        body.setPadding(dp(20), dp(12), dp(20), dp(18));
+        int padH = isCompact ? 14 : 20;
+        body.setPadding(dp(padH), dp(12), dp(padH), dp(isCompact ? 14 : 18));
 
         // Drag handle pill
         View handle = new View(this);
         handle.setBackground(pillBg(Color.argb(120, Color.red(outline), Color.green(outline), Color.blue(outline)), 3));
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(4));
         hlp.gravity = Gravity.CENTER_HORIZONTAL;
-        hlp.bottomMargin = dp(14);
+        hlp.bottomMargin = dp(isCompact ? 10 : 14);
         body.addView(handle, hlp);
 
-        // Header
-        TextView title = txt("Auto Hotspot", 20, onSurface, Typeface.BOLD);
-        title.setLetterSpacing(-0.02f);
-        body.addView(title);
+        // Header row with inline refresh button
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        statusLine = txt("Choose a phone to wake its hotspot", 13.5f, onSurfaceVariant, Typeface.NORMAL);
+        LinearLayout titleGroup = col();
+        TextView title = txt("Auto Hotspot", isCompact ? 18f : 20f, onSurface, Typeface.BOLD);
+        title.setLetterSpacing(-0.02f);
+        titleGroup.addView(title);
+
+        statusLine = txt(
+                lastStatusMessage != null ? lastStatusMessage : "Choose a phone to wake its hotspot",
+                isCompact ? 12.5f : 13.5f,
+                lastStatusMessage != null ? lastStatusColor : onSurfaceVariant,
+                Typeface.NORMAL);
         statusLine.setLineSpacing(dp(1), 1.15f);
-        body.addView(statusLine, margins(0, 3, 0, 14));
+        titleGroup.addView(statusLine, margins(0, 2, 8, 0));
+        headerRow.addView(titleGroup, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout refreshBtn = new FrameLayout(this);
+        refreshBtn.setBackground(rippleBg(surfaceHigh, c(R.color.surface_subtle), 18));
+        refreshBtn.setContentDescription("Refresh phone status");
+        refreshBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            setStatus("Refreshing nearby phones…", c(R.color.primary));
+            pollStatuses();
+        });
+        ImageView rfIcon = new ImageView(this);
+        rfIcon.setImageResource(R.drawable.ic_refresh);
+        rfIcon.setColorFilter(onSurfaceVariant);
+        refreshBtn.addView(rfIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        headerRow.addView(refreshBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        body.addView(headerRow, margins(0, 0, 0, isCompact ? 10 : 14));
 
         peersContainer = col();
         body.addView(peersContainer, matchWrap());
         renderPeers();
-        pollStatuses();
 
         // Subtle divider + footer
         View divider = new View(this);
         divider.setBackgroundColor(Color.argb(56, Color.red(outline), Color.green(outline), Color.blue(outline)));
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.75f)));
-        dlp.topMargin = dp(14);
-        dlp.bottomMargin = dp(12);
+        dlp.topMargin = dp(isCompact ? 10 : 14);
+        dlp.bottomMargin = dp(isCompact ? 10 : 12);
         body.addView(divider, dlp);
 
         LinearLayout footer = new LinearLayout(this);
@@ -112,71 +161,82 @@ public final class HotspotPickerActivity extends Activity {
         footer.setGravity(Gravity.CENTER_VERTICAL);
 
         MaterialButton wifiBtn = btn("Wi-Fi", primaryContainer, onPrimaryContainer);
+        wifiBtn.setSingleLine(true);
         wifiBtn.setIconResource(R.drawable.ic_wifi);
-        wifiBtn.setIconSize(dp(17));
+        wifiBtn.setIconSize(dp(16));
         wifiBtn.setIconTint(ColorStateList.valueOf(onPrimaryContainer));
         wifiBtn.setIconPadding(dp(6));
         wifiBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             openWifiPanel();
         });
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(0, dp(isCompact ? 38 : 40), 1f);
         wlp.setMarginEnd(dp(8));
         footer.addView(wifiBtn, wlp);
 
         MaterialButton manageBtn = btn("Settings", surfaceHigh, onSurface);
+        manageBtn.setSingleLine(true);
         manageBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             startActivity(new Intent(this, MainActivity.class));
             finish();
         });
-        footer.addView(manageBtn, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        footer.addView(manageBtn, new LinearLayout.LayoutParams(0, dp(isCompact ? 38 : 40), 1f));
         body.addView(footer, matchWrap());
 
-        sheet.addView(body);
+        sheetScroll.addView(body);
+        sheet.addView(sheetScroll);
+
+        int sheetWidth = isWide ? dp(440) : ViewGroup.LayoutParams.MATCH_PARENT;
+        int sheetGravity = isWide ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL) : Gravity.BOTTOM;
         FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        sheetLp.setMargins(dp(12), dp(12), dp(12), dp(16));
+                sheetWidth, ViewGroup.LayoutParams.WRAP_CONTENT, sheetGravity);
+        int sideMargin = isCompact ? dp(8) : dp(12);
+        sheetLp.setMargins(sideMargin, dp(12), sideMargin, dp(14));
         backdrop.addView(sheet, sheetLp);
 
         backdrop.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            sheetLp.bottomMargin = bars.bottom + dp(12);
+            sheetLp.topMargin = bars.top + dp(12);
+            sheetLp.bottomMargin = bars.bottom + dp(isCompact ? 8 : 14);
             sheet.setLayoutParams(sheetLp);
             return insets;
         });
 
         setContentView(backdrop);
 
-        // Smooth entrance animation
-        sheet.setAlpha(0f);
-        sheet.setTranslationY(dp(36));
-        sheet.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setDuration(210)
-                .setInterpolator(new DecelerateInterpolator())
-                .start();
+        if (animate) {
+            sheet.setAlpha(0f);
+            sheet.setTranslationY(dp(32));
+            sheet.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(200)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+        }
     }
 
     private void renderPeers() {
+        if (peersContainer == null) return;
         peersContainer.removeAllViews();
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
 
         if (peers.isEmpty()) {
             LinearLayout empty = col();
             empty.setGravity(Gravity.CENTER_HORIZONTAL);
-            empty.setPadding(dp(16), dp(18), dp(16), dp(14));
+            empty.setPadding(dp(16), dp(16), dp(16), dp(14));
             empty.setBackground(pillBg(c(R.color.surface_high), 18));
 
             TextView msg = txt("No phones added yet", 15, c(R.color.on_surface), Typeface.BOLD);
             empty.addView(msg);
             TextView sub = txt("Open AutoHotspot to add your paired phone.",
                     13, c(R.color.on_surface_variant), Typeface.NORMAL);
+            sub.setGravity(Gravity.CENTER);
             empty.addView(sub, wrapMargins(0, 3, 0, 12));
 
             MaterialButton openApp = btn("Set up now", c(R.color.primary), c(R.color.on_primary));
+            openApp.setSingleLine(true);
             openApp.setPadding(dp(20), 0, dp(20), 0);
             openApp.setOnClickListener(v -> {
                 startActivity(new Intent(this, MainActivity.class));
@@ -195,22 +255,24 @@ public final class HotspotPickerActivity extends Activity {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(12), dp(11), dp(10), dp(11));
+            row.setPadding(dp(isCompact ? 10 : 12), dp(10), dp(8), dp(10));
             row.setBackground(pillBg(c(R.color.surface_high), 18));
 
-            FrameLayout avatar = new FrameLayout(this);
-            avatar.setBackground(pillBg(
-                    c(isWoken ? R.color.success_container : R.color.primary_container), 20));
-            ImageView icon = new ImageView(this);
-            icon.setImageResource(R.drawable.ic_hotspot_tile);
-            icon.setColorFilter(c(isWoken ? R.color.success : R.color.primary));
-            avatar.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(40), dp(40));
-            avLp.setMarginEnd(dp(12));
-            row.addView(avatar, avLp);
+            if (!isCompact) {
+                FrameLayout avatar = new FrameLayout(this);
+                avatar.setBackground(pillBg(
+                        c(isWoken ? R.color.success_container : R.color.primary_container), 20));
+                ImageView icon = new ImageView(this);
+                icon.setImageResource(R.drawable.ic_hotspot_tile);
+                icon.setColorFilter(c(isWoken ? R.color.success : R.color.primary));
+                avatar.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+                LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+                avLp.setMarginEnd(dp(12));
+                row.addView(avatar, avLp);
+            }
 
             LinearLayout info = col();
-            TextView nameTv = txt(peer.name, 15.5f, c(R.color.on_surface), Typeface.BOLD);
+            TextView nameTv = txt(peer.name, isCompact ? 14.5f : 15.5f, c(R.color.on_surface), Typeface.BOLD);
             nameTv.setSingleLine(true);
             nameTv.setEllipsize(TextUtils.TruncateAt.END);
             info.addView(nameTv);
@@ -237,11 +299,23 @@ public final class HotspotPickerActivity extends Activity {
                 subText = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
                 subColor = c(isWoken ? R.color.success : R.color.on_surface_variant);
             }
-            TextView subTv = txt(subText, 12.5f, subColor,
+
+            LinearLayout subRow = new LinearLayout(this);
+            subRow.setOrientation(LinearLayout.HORIZONTAL);
+            subRow.setGravity(Gravity.CENTER_VERTICAL);
+            if (isLive && !isBusy) {
+                View liveDot = new View(this);
+                liveDot.setBackground(pillBg(c(R.color.success), 3));
+                LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+                dotLp.setMarginEnd(dp(5));
+                subRow.addView(liveDot, dotLp);
+            }
+            TextView subTv = txt(subText, 12.2f, subColor,
                     st != null && st.hasLivePlanData() && isLive ? Typeface.BOLD : Typeface.NORMAL);
             subTv.setSingleLine(true);
             subTv.setEllipsize(TextUtils.TruncateAt.END);
-            info.addView(subTv, margins(0, 1, 8, 0));
+            subRow.addView(subTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            info.addView(subRow, margins(0, 1, 8, 0));
 
             if (!isBusy && st != null && st.hasLivePlanData()) {
                 int barColor = isLive ? dataToneColor(st) : c(R.color.outline);
@@ -250,8 +324,9 @@ public final class HotspotPickerActivity extends Activity {
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             // Compact circular "Turn off" icon button
+            int btnH = isCompact ? 34 : 38;
             FrameLayout offBtn = new FrameLayout(this);
-            offBtn.setBackground(rippleBg(c(R.color.surface_card), c(R.color.surface_subtle), 19));
+            offBtn.setBackground(rippleBg(c(R.color.surface_card), c(R.color.surface_subtle), btnH / 2f));
             offBtn.setContentDescription("Turn off " + peer.name + " hotspot");
             offBtn.setEnabled(!isBusy);
             offBtn.setOnClickListener(v -> {
@@ -261,8 +336,8 @@ public final class HotspotPickerActivity extends Activity {
             ImageView offIcon = new ImageView(this);
             offIcon.setImageResource(R.drawable.ic_power);
             offIcon.setColorFilter(c(R.color.on_surface_variant));
-            offBtn.addView(offIcon, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
-            LinearLayout.LayoutParams offLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            offBtn.addView(offIcon, new FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER));
+            LinearLayout.LayoutParams offLp = new LinearLayout.LayoutParams(dp(btnH), dp(btnH));
             offLp.setMarginEnd(dp(6));
             row.addView(offBtn, offLp);
 
@@ -272,14 +347,15 @@ public final class HotspotPickerActivity extends Activity {
                     c(isBusy ? R.color.primary_container : R.color.primary),
                     c(isBusy ? R.color.on_primary_container : R.color.on_primary));
             startBtn.setEnabled(!isBusy);
-            startBtn.setTextSize(13f);
-            startBtn.setMinWidth(dp(84));
-            startBtn.setPadding(dp(14), 0, dp(14), 0);
+            startBtn.setSingleLine(true);
+            startBtn.setTextSize(isCompact ? 12f : 13f);
+            startBtn.setMinWidth(dp(isCompact ? 70 : 84));
+            startBtn.setPadding(dp(isCompact ? 11 : 14), 0, dp(isCompact ? 11 : 14), 0);
             startBtn.setOnClickListener(v -> {
                 v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
                 sendCommand(peer, HotspotProtocol.CMD_ON);
             });
-            row.addView(startBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+            row.addView(startBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(btnH)));
 
             peersContainer.addView(row, margins(0, i == 0 ? 0 : 8, 0, 0));
         }
@@ -294,8 +370,20 @@ public final class HotspotPickerActivity extends Activity {
                 if (status != null) peerStatuses.put(key, status);
                 if (live) liveAddresses.add(key);
                 else liveAddresses.remove(key);
+                if ("Refreshing nearby phones…".equals(lastStatusMessage)) {
+                    setStatus("Choose a phone to wake its hotspot", c(R.color.on_surface_variant));
+                }
                 renderPeers();
             });
+        }
+    }
+
+    private void setStatus(String message, int color) {
+        lastStatusMessage = message;
+        lastStatusColor = color;
+        if (statusLine != null) {
+            statusLine.setText(message);
+            statusLine.setTextColor(color);
         }
     }
 
@@ -353,10 +441,9 @@ public final class HotspotPickerActivity extends Activity {
     private void sendCommand(HotspotPeerStore.Peer peer, String cmd) {
         busyAddress = peer.btAddress;
         renderPeers();
-        statusLine.setText(HotspotProtocol.CMD_ON.equals(cmd)
+        setStatus(HotspotProtocol.CMD_ON.equals(cmd)
                 ? "Waking " + peer.name + "…"
-                : "Turning off " + peer.name + "'s hotspot…");
-        statusLine.setTextColor(c(R.color.primary));
+                : "Turning off " + peer.name + "'s hotspot…", c(R.color.primary));
 
         HotspotClient.sendCommand(this, peer, cmd, (ok, msg) -> {
             busyAddress = null;
@@ -367,8 +454,7 @@ public final class HotspotPickerActivity extends Activity {
                 wokenAddress = null;
             }
             renderPeers();
-            statusLine.setText(msg);
-            statusLine.setTextColor(c(ok ? R.color.success : R.color.error));
+            setStatus(msg, c(ok ? R.color.success : R.color.error));
         });
     }
 
