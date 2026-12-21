@@ -1,23 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Every text/background pair used in the app is at least 4.7:1. -->
 <resources>
-    <color name="primary">#85B3FF</color>
-    <color name="on_primary">#05245C</color>
-    <color name="primary_container">#14356E</color>
+    <color name="primary">#8AB6FF</color>
+    <color name="on_primary">#04214F</color>
+    <color name="primary_container">#12336B</color>
     <color name="on_primary_container">#D9E7FF</color>
 
-    <color name="surface">#0A0C11</color>
-    <color name="surface_card">#141821</color>
-    <color name="surface_high">#1D222E</color>
-    <color name="surface_subtle">#252B3A</color>
+    <color name="surface">#000000</color>
+    <color name="surface_card">#101318</color>
+    <color name="surface_high">#1B1F27</color>
+    <color name="surface_subtle">#2C323E</color>
 
     <color name="on_surface">#F1F4FA</color>
-    <color name="on_surface_variant">#98A1B5</color>
-    <color name="outline">#2D3445</color>
+    <color name="on_surface_variant">#A3ACBF</color>
+    <color name="outline">#758096</color>
+    <color name="outline_variant">#262C37</color>
 
     <color name="success">#4AE0A0</color>
-    <color name="success_container">#103526</color>
-    <color name="warning">#FFBE5C</color>
-    <color name="warning_container">#36260B</color>
-    <color name="error">#FF8A84</color>
-    <color name="error_container">#3B181A</color>
+    <color name="on_success">#00291A</color>
+    <color name="success_container">#0C3324</color>
+    <color name="warning">#FFC266</color>
+    <color name="on_warning">#2A1A00</color>
+    <color name="warning_container">#352508</color>
+    <color name="error">#FF958F</color>
+    <color name="on_error">#3B0808</color>
+    <color name="error_container">#3F181A</color>
 </resources>

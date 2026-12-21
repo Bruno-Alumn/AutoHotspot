@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.Manifest;
 import android.app.PendingIntent;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.service.quicksettings.Tile;
 import android.service.quicksettings.TileService;
@@ -19,19 +23,58 @@ public final class AutoHotspotTileService extends TileService {
         super.onStartListening();
         Tile tile = getQsTile();
         if (tile == null) return;
+        UiPrefs.setQsTileAdded(this, true);
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
-        tile.setLabel("Auto Hotspot");
-        if (Build.VERSION.SDK_INT >= 29) {
-            if (peers.isEmpty()) {
-                tile.setSubtitle("Add a phone");
-            } else if (peers.size() == 1) {
-                tile.setSubtitle(peers.get(0).name);
-            } else {
-                tile.setSubtitle(peers.size() + " phones");
-            }
+        HotspotPeerStore.Peer woken = recentlyWoken(peers);
+        String subtitle;
+        boolean active = false;
+        if (peers.isEmpty()) {
+            subtitle = "Add a phone";
+        } else if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) {
+            subtitle = "Permission needed";
+        } else if (!isBluetoothOn()) {
+            subtitle = "Bluetooth is off";
+        } else if (woken != null) {
+            subtitle = "Wake sent · " + PeerUiModel.compactName(woken.name);
+            active = true;
+        } else if (peers.size() == 1) {
+            subtitle = PeerUiModel.compactName(peers.get(0).name);
+        } else {
+            subtitle = peers.size() + " phones";
         }
-        tile.setState(peers.isEmpty() ? Tile.STATE_INACTIVE : Tile.STATE_ACTIVE);
+        tile.setLabel("Auto Hotspot");
+        tile.setSubtitle(subtitle);
+        // Lit only while a wake is recent. This phone can't see whether the hotspot is really on,
+        // so merely having phones saved must not look like an active connection.
+        tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         tile.updateTile();
+    }
+
+    @Override
+    public void onTileAdded() {
+        super.onTileAdded();
+        UiPrefs.setQsTileAdded(this, true);
+    }
+
+    @Override
+    public void onTileRemoved() {
+        super.onTileRemoved();
+        UiPrefs.setQsTileAdded(this, false);
+    }
+
+    private HotspotPeerStore.Peer recentlyWoken(List<HotspotPeerStore.Peer> peers) {
+        long now = System.currentTimeMillis();
+        for (HotspotPeerStore.Peer p : peers) {
+            if (UiPrefs.activeWakeMs(this, p.btAddress, now) > 0L) return p;
+        }
+        return null;
+    }
+
+    private boolean isBluetoothOn() {
+        BluetoothManager bm = getSystemService(BluetoothManager.class);
+        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+        return adapter != null && adapter.isEnabled();
     }
 
     @Override

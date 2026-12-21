@@ -2,815 +2,758 @@
 package io.github.brunoalumn.autohotspot;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.Dialog;
+import android.app.NotificationManager;
 import android.app.StatusBarManager;
 import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothClass;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
-import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.text.format.DateUtils;
+import android.text.method.DigitsKeyListener;
 import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
+import android.view.Menu;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.widget.PopupMenu;
 import androidx.core.content.ContextCompat;
+import androidx.core.widget.NestedScrollView;
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
-import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
- * Adaptive Material 3 screen for AutoHotspot.
- * Scales seamlessly across:
- *  - Compact / Flip cover screens (< 360dp wide)
- *  - Tall candybar & folded screens (S24 Ultra, Z Flip5 inner, Find N5 cover)
- *  - Wide / unfolded foldable & tablet screens (>= 620dp wide -> 2-column Bento layout)
+ * Main screen. The role decides the content: Receiver shows other phones' data and wakes them,
+ * Sender shares this phone's hotspot, Both shows the two side by side on wide displays.
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends Activity
+        implements PeerSession.Listener, PeerCardView.Actions {
     private static final int REQ_PERMS = 2001;
     private static final String SAMSUNG_ROUTINES_PKG = "com.samsung.android.app.routines";
+    private static final long TICK_MS = 30_000L;
+    private static final long NO_PROMPT_MS = 300L;
+    private static final long COPY_CONFIRM_MS = 1500L;
+    private static final long FEEDBACK_MS = 6_000L;
+    private static final long FEEDBACK_ACTION_MS = 10_000L;
 
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private Runnable clearBannerRunnable;
+    private static final String STATE_SCROLL = "scroll";
+    private static final String STATE_ROUTINE_OPEN = "routine_open";
+    private static final String STATE_OFF_KEYWORD_OPEN = "off_keyword_open";
+    private static final String STATE_AWAITING_VERIFY = "awaiting_verify";
+    private static final String STATE_TEST_FAILED = "test_failed";
+    private static final String STATE_USAGE_REQUESTED = "usage_requested";
+    private static final String STATE_PERMS_BLOCKED = "perms_blocked";
 
-    private LinearLayout rootContent;
-    private LinearLayout alertBanner;
-    private TextView alertTitle;
-    private TextView alertSubtitle;
-    private MaterialButton alertAction;
+    private enum HostState { OFF, PERMISSION_NEEDED, BLUETOOTH_OFF, READY }
 
-    private LinearLayout feedbackPill;
+    /** A download outlives the activity that started it, so its progress can't live in one. */
+    private static WeakReference<MainActivity> current = new WeakReference<>(null);
+    private static boolean downloading;
+    private static int downloadPercent;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable hideFeedback = this::hideFeedback;
+    private final Runnable tick = new Runnable() {
+        @Override
+        public void run() {
+            refreshAll();
+            handler.postDelayed(this, TICK_MS);
+        }
+    };
+    private final BroadcastReceiver bluetoothReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshAll();
+            if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) {
+                pollPeers();
+            }
+        }
+    };
+    private final List<Dialog> dialogs = new ArrayList<>();
+    private final Map<String, PeerCardView> peerCards = new LinkedHashMap<>();
+
+    private UiKit kit;
+    private ScrollView scroll;
+
+    private LinearLayout readinessBanner;
+    private TextView readinessTitle;
+    private TextView readinessBody;
+    private MaterialButton readinessAction;
+    private LinearLayout feedbackBanner;
     private TextView feedbackText;
-
-    private LinearLayout updateBanner;
+    private MaterialButton feedbackAction;
+    private LinearLayout updateCard;
     private TextView updateTitle;
-    private TextView updateSubtitle;
+    private TextView updateNotes;
+    private MaterialButton updateLater;
     private MaterialButton updateAction;
-    private AppUpdater.ReleaseInfo pendingRelease;
-    private boolean downloadingUpdate;
-    private TextView checkUpdateBtn;
+    private MaterialButton checkUpdateButton;
 
-    private LinearLayout peerListContainer;
-    private TextView hostBadge;
+    private LinearLayout peersContainer;
+    private View tileCard;
+    private boolean peersMounted;
+
+    private LinearLayout hostPanel;
     private ImageView hostIcon;
-    private FrameLayout hostIconBg;
     private TextView hostStatus;
     private MaterialSwitch hostSwitch;
-    private LinearLayout hostPlanContainer;
+    private MaterialButton hostFix;
+    private boolean bindingHost;
+    private LinearLayout planCard;
+    private DataGaugeView planGauge;
+    private String planShape = "";
+    private Consumer<HotspotProtocol.HostStatus> planBinder;
+    private LinearLayout routineCard;
 
-    private LinearLayout guideContent;
-    private ImageView guideChevron;
-    private boolean guideExpanded;
+    private int restoredScroll;
+    private boolean routineOpen;
+    private boolean offKeywordOpen;
+    private boolean awaitingVerify;
+    private boolean testFailed;
+    /** The user went to the Usage Access screen; if it is still off, explain why it may be greyed out. */
+    private boolean usageRequested;
+    /** Android stopped showing the permission prompt, so only App Info can grant it. */
+    private boolean permissionsBlocked;
+    private final Set<String> rationaleBefore = new HashSet<>();
+    private long permissionsAskedAt;
 
-    private String busyPeerAddress;
-    private String lastAwakenedAddress;
-    private final Map<String, HotspotProtocol.HostStatus> peerStatuses = new HashMap<>();
-    private final Set<String> livePeerAddresses = new HashSet<>();
-
-    private boolean isCompactWidth;
-    private boolean isWideLayout;
+    // ── Lifecycle ──
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
         getWindow().setDecorFitsSystemWindows(false);
-        guideExpanded = isSamsungRoutinesInstalled() && !HotspotPeerStore.isHostEnabled(this);
-        requestMissingPermissions();
-        mountAdaptiveUi();
+        current = new WeakReference<>(this);
+        if (state != null) {
+            restoredScroll = state.getInt(STATE_SCROLL);
+            routineOpen = state.getBoolean(STATE_ROUTINE_OPEN);
+            offKeywordOpen = state.getBoolean(STATE_OFF_KEYWORD_OPEN);
+            awaitingVerify = state.getBoolean(STATE_AWAITING_VERIFY);
+            testFailed = state.getBoolean(STATE_TEST_FAILED);
+            usageRequested = state.getBoolean(STATE_USAGE_REQUESTED);
+            permissionsBlocked = state.getBoolean(STATE_PERMS_BLOCKED);
+        } else {
+            routineOpen = !UiPrefs.isRoutineVerified(this);
+        }
+        PeerSession.addListener(this);
+        mount();
+        if (state == null && !HotspotPeerStore.ROLE_UNSET.equals(role())) {
+            requestMissingPermissions();
+        }
         checkForUpdates(false);
-    }
-
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        mountAdaptiveUi();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        refreshUi();
-        pollAllPeerStatuses(false);
+        ContextCompat.registerReceiver(this, bluetoothReceiver,
+                new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED);
+        if (missingPermissions().isEmpty()) permissionsBlocked = false;
+        if (DataPlanTracker.hasUsageAccess(this)) usageRequested = false;
+        startHostServiceIfAllowed();
+        refreshAll();
+        pollPeers();
+        handler.postDelayed(tick, TICK_MS);
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(tick);
+        unregisterReceiver(bluetoothReceiver);
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        if (clearBannerRunnable != null) mainHandler.removeCallbacks(clearBannerRunnable);
+        PeerSession.removeListener(this);
+        handler.removeCallbacksAndMessages(null);
+        for (Dialog d : new ArrayList<>(dialogs)) {
+            if (d.isShowing()) d.dismiss();
+        }
+        dialogs.clear();
+        if (current.get() == this) current.clear();
         super.onDestroy();
     }
 
-    private void mountAdaptiveUi() {
-        int widthDp = getResources().getConfiguration().screenWidthDp;
-        isCompactWidth = widthDp < 330;
-        isWideLayout = widthDp >= 600;
-        setContentView(buildUi());
-        refreshUi();
-        if (pendingRelease != null) {
-            bindUpdateBanner(pendingRelease);
-        }
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt(STATE_SCROLL, scroll == null ? 0 : scroll.getScrollY());
+        out.putBoolean(STATE_ROUTINE_OPEN, routineOpen);
+        out.putBoolean(STATE_OFF_KEYWORD_OPEN, offKeywordOpen);
+        out.putBoolean(STATE_AWAITING_VERIFY, awaitingVerify);
+        out.putBoolean(STATE_TEST_FAILED, testFailed);
+        out.putBoolean(STATE_USAGE_REQUESTED, usageRequested);
+        out.putBoolean(STATE_PERMS_BLOCKED, permissionsBlocked);
     }
 
-    private void selectRole(String role) {
-        HotspotPeerStore.setDeviceRole(this, role);
-        if (HotspotPeerStore.ROLE_CLIENT.equals(role) && HotspotPeerStore.isHostEnabled(this)) {
-            HotspotPeerStore.setHostEnabled(this, false);
-            HotspotHostService.stop(this);
-        }
-        mountAdaptiveUi();
-        if (!HotspotPeerStore.ROLE_HOST.equals(role)) {
-            pollAllPeerStatuses(false);
-        }
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        restoredScroll = scroll == null ? 0 : scroll.getScrollY();
+        mount();
     }
 
-    private void showRolePickerMenu(View anchor) {
-        String current = HotspotPeerStore.getDeviceRole(this);
-        PopupMenu menu = new PopupMenu(this, anchor, Gravity.END);
-        menu.getMenu().add(0, 1, 0,
-                (HotspotPeerStore.ROLE_CLIENT.equals(current) ? "✓ " : "") + "Receiver · Use hotspots");
-        menu.getMenu().add(0, 2, 1,
-                (HotspotPeerStore.ROLE_HOST.equals(current) ? "✓ " : "") + "Sender · Share hotspot");
-        menu.getMenu().add(0, 3, 2,
-                (HotspotPeerStore.ROLE_BOTH.equals(current) ? "✓ " : "") + "Both · Send & receive");
-        menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case 1:
-                    selectRole(HotspotPeerStore.ROLE_CLIENT);
-                    return true;
-                case 2:
-                    selectRole(HotspotPeerStore.ROLE_HOST);
-                    return true;
-                case 3:
-                    selectRole(HotspotPeerStore.ROLE_BOTH);
-                    return true;
-                default:
-                    return false;
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode != REQ_PERMS || results.length == 0) return;
+        for (int i = 0; i < permissions.length; i++) {
+            if (results[i] == PackageManager.PERMISSION_GRANTED
+                    || shouldShowRequestPermissionRationale(permissions[i])) continue;
+            // Dismissing the prompt looks the same as "Don't allow" for good, so only trust a
+            // rationale that just disappeared or an answer too quick to have shown a prompt.
+            if (rationaleBefore.contains(permissions[i])
+                    || (permissionsAskedAt > 0L
+                    && SystemClock.elapsedRealtime() - permissionsAskedAt < NO_PROMPT_MS)) {
+                permissionsBlocked = true;
             }
-        });
-        menu.show();
+        }
+        startHostServiceIfAllowed();
+        refreshAll();
+        pollPeers();
     }
 
-    private void requestMissingPermissions() {
-        List<String> needed = missingPermissions();
-        if (!needed.isEmpty()) {
-            requestPermissions(needed.toArray(new String[0]), REQ_PERMS);
-        }
+    // ── Device state ──
+
+    private String role() {
+        return HotspotPeerStore.getDeviceRole(this);
+    }
+
+    private boolean isReceiver() {
+        String role = role();
+        return HotspotPeerStore.ROLE_CLIENT.equals(role) || HotspotPeerStore.ROLE_BOTH.equals(role);
+    }
+
+    private boolean isSender() {
+        String role = role();
+        return HotspotPeerStore.ROLE_HOST.equals(role) || HotspotPeerStore.ROLE_BOTH.equals(role);
+    }
+
+    private boolean granted(String permission) {
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
     private List<String> missingPermissions() {
         List<String> needed = new ArrayList<>();
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+        if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             needed.add(Manifest.permission.BLUETOOTH_CONNECT);
         }
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+        if (!granted(Manifest.permission.BLUETOOTH_SCAN)) {
             needed.add(Manifest.permission.BLUETOOTH_SCAN);
         }
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        // Only a sender posts notifications: they are what triggers the Samsung Routine.
+        if (Build.VERSION.SDK_INT >= 33 && isSender()
+                && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         return needed;
     }
 
-    private boolean isBluetoothEnabled() {
+    private void requestMissingPermissions() {
+        List<String> needed = missingPermissions();
+        if (needed.isEmpty()) {
+            if (notificationsBlocked()) {
+                open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+            }
+            return;
+        }
+        if (permissionsBlocked) {
+            openAppInfo();
+        } else {
+            rationaleBefore.clear();
+            for (String p : needed) {
+                if (shouldShowRequestPermissionRationale(p)) rationaleBefore.add(p);
+            }
+            permissionsAskedAt = SystemClock.elapsedRealtime();
+            requestPermissions(needed.toArray(new String[0]), REQ_PERMS);
+        }
+    }
+
+    /** Android 12 has no notification permission, but notifications can still be switched off. */
+    private boolean notificationsBlocked() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        return isSender() && nm != null && !nm.areNotificationsEnabled();
+    }
+
+    private boolean needsPermission() {
+        return !missingPermissions().isEmpty() || notificationsBlocked();
+    }
+
+    private BluetoothAdapter bluetoothAdapter() {
         BluetoothManager bm = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+        return bm != null ? bm.getAdapter() : null;
+    }
+
+    private boolean isBluetoothOn() {
+        BluetoothAdapter adapter = bluetoothAdapter();
         return adapter != null && adapter.isEnabled();
     }
 
-    private boolean isSamsungRoutinesInstalled() {
+    private HostState hostState() {
+        if (!HotspotPeerStore.isHostEnabled(this)) return HostState.OFF;
+        if (needsPermission()) return HostState.PERMISSION_NEEDED;
+        return isBluetoothOn() ? HostState.READY : HostState.BLUETOOTH_OFF;
+    }
+
+    private void startHostServiceIfAllowed() {
+        if (!HotspotPeerStore.isHostEnabled(this)
+                || !granted(Manifest.permission.BLUETOOTH_CONNECT)) return;
         try {
-            return getPackageManager().getLaunchIntentForPackage(SAMSUNG_ROUTINES_PKG) != null;
-        } catch (Throwable ignored) {
+            HotspotHostService.start(this);
+        } catch (RuntimeException e) {
+            showFeedback("Android didn't let remote wake start. Turn it off and on again.", true);
+        }
+    }
+
+    private static boolean isSamsungDevice() {
+        return "samsung".equalsIgnoreCase(Build.MANUFACTURER);
+    }
+
+    private boolean isRoutinesInstalled() {
+        try {
+            getPackageManager().getPackageInfo(SAMSUNG_ROUTINES_PKG, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
             return false;
         }
     }
 
-    private View buildUi() {
-        int surface = c(R.color.surface);
-        int onSurface = c(R.color.on_surface);
-        int onSurfaceVariant = c(R.color.on_surface_variant);
-        int primary = c(R.color.primary);
-        int onPrimary = c(R.color.on_primary);
-        int primaryContainer = c(R.color.primary_container);
-        int onPrimaryContainer = c(R.color.on_primary_container);
+    private void open(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (RuntimeException e) {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        }
+    }
 
-        int horizontalPad = isCompactWidth ? 14 : (isWideLayout ? 28 : 20);
+    private void openBluetoothSettings() {
+        open(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+    }
 
-        ScrollView scroll = new ScrollView(this);
+    private void openAppInfo() {
+        open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", getPackageName(), null)));
+    }
+
+    // ── Shell ──
+
+    private void mount() {
+        kit = new UiKit(this, getResources().getConfiguration().screenWidthDp
+                < UiKit.COMPACT_WIDTH_DP);
+        peersContainer = null;
+        peersMounted = false;
+        peerCards.clear();
+        tileCard = null;
+        hostPanel = null;
+        planCard = null;
+        planGauge = null;
+        planShape = "";
+        planBinder = null;
+        routineCard = null;
+
+        String role = role();
+        boolean unset = HotspotPeerStore.ROLE_UNSET.equals(role);
+        boolean both = HotspotPeerStore.ROLE_BOTH.equals(role);
+        int maxDp = unset ? 760 : isReceiver() ? 920 : 560;
+        int pagePad = kit.wide ? 24 : kit.compact ? 12 : kit.widthDp >= 400 ? 20 : 16;
+
+        MaxWidthColumn content = new MaxWidthColumn(this, kit.dp(maxDp + 2 * pagePad));
+        if (!unset) content.addView(buildHeader(role), kit.fullWidth(0));
+        content.addView(buildReadinessBanner(), kit.fullWidth(8));
+        content.addView(buildFeedbackBanner(), kit.fullWidth(8));
+        content.addView(buildUpdateCard(), kit.fullWidth(8));
+
+        if (unset) {
+            content.addView(buildOnboarding(), kit.fullWidth(0));
+        } else if (both && kit.wide) {
+            LinearLayout bento = kit.row();
+            bento.setBaselineAligned(false);
+            bento.setGravity(Gravity.TOP);
+            bento.addView(buildReceiverSection(true), kit.weighted(1f, 0));
+            bento.addView(buildSenderSection(true), kit.weighted(1f, 16));
+            content.addView(bento, kit.fullWidth(8));
+        } else {
+            if (isReceiver()) content.addView(buildReceiverSection(both), kit.fullWidth(8));
+            if (isSender()) content.addView(buildSenderSection(both), kit.fullWidth(both ? 24 : 8));
+        }
+        content.addView(buildFooter(), kit.fullWidth(16));
+
+        scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
-        scroll.setBackgroundColor(surface);
-
-        FrameLayout outer = new FrameLayout(this);
-        outer.setBackgroundColor(surface);
-
-        rootContent = col();
-        rootContent.setPadding(dp(horizontalPad), dp(18), dp(horizontalPad), dp(28));
-
-        String role = HotspotPeerStore.getDeviceRole(this);
-        boolean isRoleChosen = !HotspotPeerStore.ROLE_UNSET.equals(role);
-        boolean useTwoColumn = isWideLayout && HotspotPeerStore.ROLE_BOTH.equals(role);
-        int maxContentWidthDp = useTwoColumn ? 920 : 560;
-
-        FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
-                isWideLayout ? Math.min(dp(maxContentWidthDp), getResources().getDisplayMetrics().widthPixels)
-                        : ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_HORIZONTAL);
-        outer.addView(rootContent, centerLp);
-
+        scroll.setBackgroundColor(kit.c(R.color.surface));
+        FrameLayout center = new FrameLayout(this);
+        center.addView(content, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        scroll.addView(center);
+        int topPad = unset ? 24 : kit.compact ? 4 : 8;
         scroll.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            rootContent.setPadding(
-                    dp(horizontalPad) + bars.left,
-                    bars.top + dp(isCompactWidth ? 12 : 18),
-                    dp(horizontalPad) + bars.right,
-                    bars.bottom + dp(24));
+            android.graphics.Insets safe = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            center.setPadding(safe.left, safe.top, safe.right, safe.bottom);
             return insets;
         });
+        content.setPadding(kit.dp(pagePad), kit.dp(topPad), kit.dp(pagePad), kit.dp(16));
+        setContentView(scroll);
+        refreshAll();
+        if (restoredScroll > 0) {
+            int y = restoredScroll;
+            restoredScroll = 0;
+            scroll.post(() -> scroll.scrollTo(0, y));
+        }
+    }
 
-        // ── Hero Header ──
-        LinearLayout header = row(Gravity.CENTER_VERTICAL);
-        int badgeSize = isCompactWidth ? 38 : 44;
-        FrameLayout brandBadge = iconCircle(R.drawable.ic_hotspot_tile, badgeSize,
-                isCompactWidth ? 19 : 22, primary, onPrimary, isCompactWidth ? 12 : 14);
-        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(dp(badgeSize), dp(badgeSize));
-        brandLp.setMarginEnd(dp(isCompactWidth ? 10 : 14));
-        header.addView(brandBadge, brandLp);
-
-        LinearLayout titleCol = col();
-        TextView title = txt("AutoHotspot", isCompactWidth ? 19.5f : (isRoleChosen ? 21.5f : 24f), onSurface, Typeface.BOLD);
-        title.setLetterSpacing(-0.025f);
-        title.setSingleLine(true);
-        titleCol.addView(title);
-        String headerSub = isRoleChosen ? "One-tap hotspot" : "Instant hotspot across your phones";
-        TextView subtitle = txt(headerSub, isCompactWidth ? 12f : 13f, onSurfaceVariant, Typeface.NORMAL);
-        subtitle.setSingleLine(true);
-        subtitle.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(subtitle, margins(0, 1, 6, 0));
-        header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        if (isRoleChosen) {
-            String roleLabel = HotspotPeerStore.ROLE_CLIENT.equals(role)
-                    ? "Receiver ▾"
-                    : HotspotPeerStore.ROLE_HOST.equals(role)
-                    ? "Sender ▾"
-                    : "Both ▾";
-            int roleBg = HotspotPeerStore.ROLE_HOST.equals(role)
-                    ? c(R.color.success_container)
-                    : primaryContainer;
-            int roleFg = HotspotPeerStore.ROLE_HOST.equals(role)
-                    ? c(R.color.success)
-                    : onPrimaryContainer;
-            TextView rolePill = txt(roleLabel, 12.5f, roleFg, Typeface.BOLD);
-            rolePill.setSingleLine(true);
-            rolePill.setPadding(dp(12), dp(8), dp(12), dp(8));
-            rolePill.setBackground(rippleBg(roleBg, c(R.color.surface_subtle), 18));
-            rolePill.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-                showRolePickerMenu(v);
+    private View buildHeader(String role) {
+        LinearLayout header = kit.row();
+        header.setMinimumHeight(kit.dp(56));
+        String title = HotspotPeerStore.ROLE_CLIENT.equals(role) ? "Your phones"
+                : HotspotPeerStore.ROLE_HOST.equals(role) ? "Share hotspot" : "AutoHotspot";
+        TextView titleView = kit.heading(title, kit.compact ? 20f : 24f, UiKit.BOLD);
+        titleView.setLetterSpacing(-0.015f);
+        header.addView(UiKit.singleLine(titleView), kit.weighted(1f, 0));
+        if (isReceiver()) {
+            ImageButton refresh = kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
+                v.animate().rotationBy(360f).setDuration(500).start();
+                pollPeers();
             });
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.setMarginEnd(dp(8));
-            header.addView(rolePill, rlp);
+            header.addView(refresh, kit.square(48, 0));
         }
 
-        FrameLayout btIconBtn = circleActionButton(R.drawable.ic_bluetooth, c(R.color.surface_high), onSurfaceVariant,
-                "Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
-        header.addView(btIconBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        rootContent.addView(header, margins(0, 0, 0, isCompactWidth ? 14 : 20));
+        LinearLayout pill = kit.row();
+        pill.setMinimumHeight(kit.dp(36));
+        pill.setPaddingRelative(kit.dp(10), kit.dp(6), kit.dp(8), kit.dp(6));
+        pill.setBackground(kit.shape(R.color.surface_high, 18));
+        pill.addView(kit.icon(roleIcon(role), R.color.on_surface), kit.square(18, 0));
+        // The label goes first when space runs out: the icon and description still name the role.
+        if (kit.widthDp / kit.fontScale >= 340f) {
+            pill.addView(kit.text(roleName(role), 14f, R.color.on_surface, UiKit.SEMIBOLD), kit.wrap(6));
+        }
+        pill.addView(kit.icon(R.drawable.ic_chevron_down, R.color.on_surface_variant), kit.square(18, 2));
 
-        // ── Contextual Readiness Banner (hidden when ready) ──
-        alertBanner = row(Gravity.CENTER_VERTICAL);
-        alertBanner.setPadding(dp(14), dp(11), dp(10), dp(11));
-        alertBanner.setBackground(pillBg(c(R.color.warning_container), 18));
-        alertBanner.setVisibility(View.GONE);
-        LinearLayout alertCopy = col();
-        alertTitle = txt("", 13.5f, c(R.color.warning), Typeface.BOLD);
-        alertSubtitle = txt("", 12f, onSurfaceVariant, Typeface.NORMAL);
-        alertCopy.addView(alertTitle);
-        alertCopy.addView(alertSubtitle, margins(0, 1, 8, 0));
-        alertBanner.addView(alertCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        alertAction = btn("Fix", c(R.color.warning), Color.WHITE);
-        alertAction.setTextSize(12.5f);
-        alertAction.setSingleLine(true);
-        alertAction.setPadding(dp(12), 0, dp(12), 0);
-        alertBanner.addView(alertAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        rootContent.addView(alertBanner, margins(0, 0, 0, 12));
-
-        // ── Live Feedback Pill (only shown during / after actions) ──
-        feedbackPill = row(Gravity.CENTER_VERTICAL);
-        feedbackPill.setPadding(dp(15), dp(11), dp(15), dp(11));
-        feedbackPill.setVisibility(View.GONE);
-        feedbackPill.setOnClickListener(v -> hideFeedback());
-        feedbackText = txt("", 13f, onPrimaryContainer, Typeface.BOLD);
-        feedbackText.setLineSpacing(dp(1.5f), 1.15f);
-        feedbackPill.addView(feedbackText, matchWrap());
-        rootContent.addView(feedbackPill, margins(0, 0, 0, 12));
-
-        // ── Update Available Card ──
-        updateBanner = row(Gravity.CENTER_VERTICAL);
-        updateBanner.setPadding(dp(15), dp(12), dp(11), dp(12));
-        updateBanner.setBackground(pillBg(primaryContainer, 20));
-        updateBanner.setVisibility(View.GONE);
-        LinearLayout updateCopy = col();
-        updateTitle = txt("", 14f, onPrimaryContainer, Typeface.BOLD);
-        updateSubtitle = txt("", 12.5f, onPrimaryContainer, Typeface.NORMAL);
-        updateSubtitle.setAlpha(0.84f);
-        updateSubtitle.setMaxLines(2);
-        updateSubtitle.setEllipsize(TextUtils.TruncateAt.END);
-        updateCopy.addView(updateTitle);
-        updateCopy.addView(updateSubtitle, margins(0, 2, 10, 0));
-        updateBanner.addView(updateCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        updateAction = btn("Update", primary, onPrimary);
-        updateAction.setTextSize(12.5f);
-        updateAction.setSingleLine(true);
-        updateAction.setCornerRadius(dp(18));
-        updateAction.setPadding(dp(14), 0, dp(14), 0);
-        updateAction.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            startPendingUpdate();
+        FrameLayout target = new FrameLayout(this);
+        target.setMinimumHeight(kit.dp(48));
+        target.setMinimumWidth(kit.dp(48));
+        target.addView(pill, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        target.setForeground(kit.ripple(null, 24));
+        target.setContentDescription("Phone role: " + roleName(role) + ". Change role");
+        asButton(target);
+        target.setOnClickListener(v -> {
+            UiKit.tick(v);
+            showRoleSheet();
         });
-        updateBanner.addView(updateAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        rootContent.addView(updateBanner, margins(0, 0, 0, 14));
+        header.addView(target, kit.wrap(4));
+        return header;
+    }
 
-        // ── Role-tailored Main Body ──
-        peerListContainer = null;
-        hostBadge = null;
-        hostIcon = null;
-        hostIconBg = null;
-        hostStatus = null;
-        hostSwitch = null;
-        hostPlanContainer = null;
-        guideContent = null;
-        guideChevron = null;
+    private static int roleIcon(String role) {
+        return HotspotPeerStore.ROLE_CLIENT.equals(role) ? R.drawable.ic_receiver
+                : HotspotPeerStore.ROLE_HOST.equals(role) ? R.drawable.ic_sender : R.drawable.ic_both;
+    }
 
-        if (!isRoleChosen) {
-            rootContent.addView(buildRoleOnboarding(onSurface, onSurfaceVariant, primary, primaryContainer), matchWrap());
-        } else if (HotspotPeerStore.ROLE_CLIENT.equals(role)) {
-            rootContent.addView(
-                    buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer),
-                    matchWrap());
-        } else if (HotspotPeerStore.ROLE_HOST.equals(role)) {
-            rootContent.addView(
-                    buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer),
-                    matchWrap());
+    private static String roleName(String role) {
+        return HotspotPeerStore.ROLE_CLIENT.equals(role) ? "Receiver"
+                : HotspotPeerStore.ROLE_HOST.equals(role) ? "Sender" : "Both";
+    }
+
+    private static String roleSummary(String role) {
+        return HotspotPeerStore.ROLE_CLIENT.equals(role) ? "Wake other phones' hotspots and see their data"
+                : HotspotPeerStore.ROLE_HOST.equals(role) ? "Let paired phones wake this phone's hotspot"
+                : "Wake other phones and share this one";
+    }
+
+    private View buildFooter() {
+        LinearLayout footer = kit.column();
+        footer.setGravity(Gravity.CENTER_HORIZONTAL);
+        checkUpdateButton = kit.button("Check for updates", UiKit.Style.TEXT, v -> checkForUpdates(true));
+        footer.addView(checkUpdateButton, kit.wrap(0));
+        TextView version = kit.number("Version " + AppUpdater.installedVersionName(this), 12f,
+                R.color.on_surface_variant, UiKit.REGULAR);
+        footer.addView(version, kit.wrap(0));
+        return footer;
+    }
+
+    private void refreshAll() {
+        refreshReadiness();
+        refreshUpdateCard();
+        refreshPeers();
+        refreshHost();
+        refreshPlan();
+    }
+
+    // ── Banners ──
+
+    private View buildReadinessBanner() {
+        readinessBanner = kit.largeText ? kit.column() : kit.row();
+        readinessBanner.setPadding(kit.dp(14), kit.dp(10), kit.dp(10), kit.dp(10));
+        readinessBanner.setBackground(kit.shape(R.color.warning_container, 18));
+        readinessBanner.setVisibility(View.GONE);
+        LinearLayout copy = kit.column();
+        readinessTitle = kit.text("", 14f, R.color.warning, UiKit.SEMIBOLD);
+        copy.addView(readinessTitle, kit.fullWidth(0));
+        readinessBody = kit.text("", 13f, R.color.on_surface, UiKit.REGULAR);
+        copy.addView(readinessBody, kit.fullWidth(1));
+        readinessAction = kit.button("", UiKit.Style.WARNING, v -> {
+            if (needsPermission()) requestMissingPermissions();
+            else openBluetoothSettings();
+        });
+        if (kit.largeText) {
+            readinessBanner.addView(copy, kit.fullWidth(0));
+            readinessBanner.addView(readinessAction, kit.fullWidth(8));
         } else {
-            View clientColumn = buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer);
-            View hostColumn = buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer);
-            if (useTwoColumn) {
-                LinearLayout bento = row(Gravity.TOP);
-                LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f);
-                leftLp.setMarginEnd(dp(18));
-                LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
-                bento.addView(clientColumn, leftLp);
-                bento.addView(hostColumn, rightLp);
-                rootContent.addView(bento, matchWrap());
-            } else {
-                rootContent.addView(clientColumn, margins(0, 0, 0, isCompactWidth ? 16 : 22));
-                rootContent.addView(hostColumn, matchWrap());
-            }
+            readinessBanner.addView(copy, kit.weighted(1f, 0));
+            readinessBanner.addView(readinessAction, kit.wrap(10));
         }
-
-        // ── Calm Footer with Version & Update Check ──
-        TextView footer = txt("Direct encrypted Bluetooth between your paired phones.",
-                12, onSurfaceVariant, Typeface.NORMAL);
-        footer.setGravity(Gravity.CENTER);
-        footer.setAlpha(0.72f);
-        rootContent.addView(footer, margins(8, isWideLayout ? 20 : 12, 8, 6));
-
-        LinearLayout versionRow = row(Gravity.CENTER);
-        TextView verLabel = txt("v" + AppUpdater.installedVersionName(this),
-                12, onSurfaceVariant, Typeface.NORMAL);
-        verLabel.setAlpha(0.75f);
-        versionRow.addView(verLabel);
-
-        TextView dot = txt("  ·  ", 12, onSurfaceVariant, Typeface.NORMAL);
-        dot.setAlpha(0.55f);
-        versionRow.addView(dot);
-
-        checkUpdateBtn = txt("Check for updates", 12.5f, primary, Typeface.BOLD);
-        checkUpdateBtn.setPadding(dp(8), dp(6), dp(8), dp(6));
-        checkUpdateBtn.setBackground(rippleBg(Color.TRANSPARENT, primaryContainer, 12));
-        checkUpdateBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            checkForUpdates(true);
-        });
-        versionRow.addView(checkUpdateBtn);
-        rootContent.addView(versionRow, margins(0, 0, 0, 4));
-
-        scroll.addView(outer);
-        return scroll;
+        return readinessBanner;
     }
 
-    private View buildRoleOnboarding(int onSurface, int onSurfaceVariant, int primary, int primaryContainer) {
-        LinearLayout wrap = col();
-        TextView heading = txt("How will you use this phone?", isCompactWidth ? 18f : 20f, onSurface, Typeface.BOLD);
-        heading.setLetterSpacing(-0.015f);
-        wrap.addView(heading, margins(4, 4, 4, 4));
-        TextView sub = txt("Pick a role to tailor the screen — you can switch anytime.",
-                13.5f, onSurfaceVariant, Typeface.NORMAL);
-        sub.setLineSpacing(dp(1.5f), 1.15f);
-        wrap.addView(sub, margins(4, 0, 4, 16));
-
-        wrap.addView(roleChoiceCard(
-                R.drawable.ic_wifi,
-                primaryContainer,
-                primary,
-                "Receiver · Use hotspots",
-                "Wake your other phones' hotspots over Bluetooth and see their remaining GB.",
-                () -> selectRole(HotspotPeerStore.ROLE_CLIENT)),
-                margins(0, 0, 0, 12));
-
-        wrap.addView(roleChoiceCard(
-                R.drawable.ic_bolt,
-                c(R.color.success_container),
-                c(R.color.success),
-                "Sender · Share hotspot",
-                "Let your paired phones wake this phone's hotspot and track your data plan.",
-                () -> selectRole(HotspotPeerStore.ROLE_HOST)),
-                margins(0, 0, 0, 14));
-
-        TextView bothLink = txt("Use this phone for both", 13.5f, primary, Typeface.BOLD);
-        bothLink.setGravity(Gravity.CENTER);
-        bothLink.setPadding(dp(16), dp(10), dp(16), dp(10));
-        bothLink.setBackground(rippleBg(Color.TRANSPARENT, primaryContainer, 16));
-        bothLink.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            selectRole(HotspotPeerStore.ROLE_BOTH);
-        });
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.gravity = Gravity.CENTER_HORIZONTAL;
-        wrap.addView(bothLink, blp);
-
-        return wrap;
+    private void refreshReadiness() {
+        boolean missing = needsPermission();
+        // A Sender-only phone reports the same problem on its Remote wake panel instead.
+        boolean show = isReceiver() && (missing || !isBluetoothOn());
+        readinessBanner.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        readinessTitle.setText(missing ? "Permission needed" : "Bluetooth is off");
+        readinessBody.setText(missing
+                ? isSender() ? "Allow Nearby devices and Notifications to wake and share hotspots."
+                : "Allow Nearby devices to reach your other phones."
+                : "Turn it on to reach your other phones.");
+        readinessAction.setText(fixLabel(missing));
     }
 
-    private View roleChoiceCard(int iconRes, int iconBg, int iconFg, String title,
-                                String description, Runnable onPick) {
-        MaterialCardView cv = card();
-        LinearLayout row = row(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(16), dp(16), dp(16));
-        row.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), isCompactWidth ? 20 : 26));
-        row.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            onPick.run();
-        });
-
-        FrameLayout badge = iconCircle(iconRes, 46, 22, iconBg, iconFg, 15);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(46), dp(46));
-        blp.setMarginEnd(dp(14));
-        row.addView(badge, blp);
-
-        LinearLayout copy = col();
-        copy.addView(txt(title, 16f, c(R.color.on_surface), Typeface.BOLD));
-        TextView desc = txt(description, 13f, c(R.color.on_surface_variant), Typeface.NORMAL);
-        desc.setLineSpacing(dp(1.5f), 1.18f);
-        copy.addView(desc, margins(0, 3, 0, 0));
-        row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        cv.addView(row);
-        return cv;
+    private String fixLabel(boolean permissionMissing) {
+        return permissionMissing ? permissionsBlocked ? "Open settings" : "Allow" : "Turn on";
     }
 
-    private View buildClientSection(int onSurface, int onSurfaceVariant, int primary,
-                                    int primaryContainer, int onPrimaryContainer) {
-        LinearLayout section = col();
-
-        LinearLayout phonesHeader = row(Gravity.CENTER_VERTICAL);
-        TextView phonesTitle = txt("Your phones", 15, onSurface, Typeface.BOLD);
-        phonesHeader.addView(phonesTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        FrameLayout refreshBtn = circleActionButton(R.drawable.ic_refresh, Color.TRANSPARENT, onSurfaceVariant,
-                "Refresh phone status", v -> {
-                    v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-                    pollAllPeerStatuses(true);
-                });
-        LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        rfLp.setMarginEnd(dp(4));
-        phonesHeader.addView(refreshBtn, rfLp);
-
-        MaterialButton addPhoneMini = btn(isCompactWidth ? "+ Add" : "+ Add phone",
-                primaryContainer, onPrimaryContainer);
-        addPhoneMini.setTextSize(12.5f);
-        addPhoneMini.setSingleLine(true);
-        addPhoneMini.setCornerRadius(dp(18));
-        addPhoneMini.setPadding(dp(13), 0, dp(13), 0);
-        addPhoneMini.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            showPairedBluetoothPicker();
-        });
-        phonesHeader.addView(addPhoneMini, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        section.addView(phonesHeader, margins(4, 2, 2, 10));
-
-        MaterialCardView peersCard = card();
-        peerListContainer = col();
-        peersCard.addView(peerListContainer, matchWrap());
-        section.addView(peersCard, margins(0, 0, 0, 12));
-
-        // Compact Quick Settings Tile Card
-        MaterialCardView tileCard = card();
-        LinearLayout tileRow = row(Gravity.CENTER_VERTICAL);
-        tileRow.setPadding(dp(isCompactWidth ? 12 : 16), dp(12), dp(12), dp(12));
-        tileRow.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), 24));
-        tileRow.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            requestAddTile();
-        });
-
-        FrameLayout tileIcon = iconCircle(R.drawable.ic_tile, 38, 19, c(R.color.surface_high), primary, 12);
-        LinearLayout.LayoutParams tilp = new LinearLayout.LayoutParams(dp(38), dp(38));
-        tilp.setMarginEnd(dp(12));
-        tileRow.addView(tileIcon, tilp);
-
-        LinearLayout tileCopy = col();
-        tileCopy.addView(txt("Quick Settings tile", 14.5f, onSurface, Typeface.BOLD));
-        TextView tileSub = txt("Wake a phone from your shade", 12.5f, onSurfaceVariant, Typeface.NORMAL);
-        tileSub.setSingleLine(true);
-        tileSub.setEllipsize(TextUtils.TruncateAt.END);
-        tileCopy.addView(tileSub, margins(0, 1, 8, 0));
-        tileRow.addView(tileCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView addTag = txt("Add", 12.5f, primary, Typeface.BOLD);
-        addTag.setPadding(dp(12), dp(6), dp(12), dp(6));
-        addTag.setBackground(pillBg(primaryContainer, 14));
-        tileRow.addView(addTag);
-        tileCard.addView(tileRow);
-        section.addView(tileCard, matchWrap());
-
-        return section;
+    private View buildFeedbackBanner() {
+        feedbackBanner = kit.row();
+        feedbackBanner.setMinimumHeight(kit.dp(48));
+        feedbackBanner.setPaddingRelative(kit.dp(14), 0, kit.dp(4), 0);
+        feedbackBanner.setVisibility(View.GONE);
+        feedbackText = kit.text("", 14f, R.color.on_surface, UiKit.MEDIUM);
+        feedbackText.setPadding(0, kit.dp(10), 0, kit.dp(10));
+        feedbackText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        feedbackBanner.addView(feedbackText, kit.weighted(1f, 0));
+        feedbackAction = kit.button("", UiKit.Style.TEXT, v -> {});
+        feedbackBanner.addView(feedbackAction, kit.wrap(4));
+        return feedbackBanner;
     }
 
-    private View buildHostSection(int onSurface, int onSurfaceVariant,
-                                  int primaryContainer, int onPrimaryContainer) {
-        LinearLayout section = col();
+    private void showFeedback(String message, boolean error) {
+        showFeedback(message, error, null, null);
+    }
 
-        LinearLayout shareHeader = row(Gravity.CENTER_VERTICAL);
-        shareHeader.addView(txt("Share this phone", 15, onSurface, Typeface.BOLD),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        hostBadge = txt("Off", 11.5f, onSurfaceVariant, Typeface.BOLD);
-        hostBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
-        hostBadge.setBackground(pillBg(c(R.color.surface_high), 12));
-        shareHeader.addView(hostBadge);
-        section.addView(shareHeader, margins(4, 2, 2, 10));
-
-        MaterialCardView hostCard = card();
-        LinearLayout hostBody = col();
-        int pad = isCompactWidth ? 13 : 16;
-        hostBody.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
-
-        LinearLayout hostRow = row(Gravity.CENTER_VERTICAL);
-        hostIconBg = new FrameLayout(this);
-        hostIconBg.setBackground(pillBg(c(R.color.surface_high), 21));
-        hostIcon = new ImageView(this);
-        hostIcon.setImageResource(R.drawable.ic_bolt);
-        hostIcon.setColorFilter(onSurfaceVariant);
-        hostIconBg.addView(hostIcon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-        LinearLayout.LayoutParams hIconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
-        hIconLp.setMarginEnd(dp(12));
-        hostRow.addView(hostIconBg, hIconLp);
-
-        LinearLayout hostCopy = col();
-        hostCopy.addView(txt("Allow remote wake", 15f, onSurface, Typeface.BOLD));
-        hostStatus = txt("Turn on for phones that share mobile data", 12.5f, onSurfaceVariant, Typeface.NORMAL);
-        hostStatus.setLineSpacing(dp(1), 1.15f);
-        hostCopy.addView(hostStatus, margins(0, 2, 8, 0));
-        hostRow.addView(hostCopy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        hostSwitch = new MaterialSwitch(this);
-        hostSwitch.setChecked(HotspotPeerStore.isHostEnabled(this));
-        hostSwitch.setOnCheckedChangeListener((b, checked) -> {
-            b.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            HotspotPeerStore.setHostEnabled(this, checked);
-            if (checked) {
-                if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    requestMissingPermissions();
-                    showFeedback("Allow Bluetooth first, then turn this back on.", false, false);
-                    HotspotPeerStore.setHostEnabled(this, false);
-                    b.setChecked(false);
-                    return;
-                }
-                HotspotHostService.start(this);
-            } else {
-                HotspotHostService.stop(this);
-            }
-            refreshHostUi();
-        });
-        hostRow.addView(hostSwitch);
-        hostBody.addView(hostRow, matchWrap());
-
-        // Host Mobile Data Plan
-        hostBody.addView(hairline(), heightMargins(Math.max(1, dp(0.75f)), 0, 14, 0, 12));
-        hostPlanContainer = col();
-        hostBody.addView(hostPlanContainer, matchWrap());
-
-        // Collapsible Samsung Routine Guide
-        hostBody.addView(hairline(), heightMargins(Math.max(1, dp(0.75f)), 0, 14, 0, 10));
-        LinearLayout guideToggle = row(Gravity.CENTER_VERTICAL);
-        guideToggle.setPadding(dp(4), dp(4), dp(4), dp(4));
-        guideToggle.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), 12));
-        TextView guideTitle = txt("Samsung Routine setup", 13.5f, onSurface, Typeface.BOLD);
-        guideToggle.addView(guideTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        guideChevron = new ImageView(this);
-        guideChevron.setImageResource(R.drawable.ic_chevron_down);
-        guideChevron.setColorFilter(onSurfaceVariant);
-        guideChevron.setRotation(guideExpanded ? 180f : 0f);
-        guideToggle.addView(guideChevron, new LinearLayout.LayoutParams(dp(20), dp(20)));
-        guideToggle.setOnClickListener(v -> {
-            guideExpanded = !guideExpanded;
-            guideContent.setVisibility(guideExpanded ? View.VISIBLE : View.GONE);
-            guideChevron.animate().rotation(guideExpanded ? 180f : 0f).setDuration(180).start();
-        });
-        hostBody.addView(guideToggle, matchWrap());
-
-        guideContent = col();
-        guideContent.setPadding(dp(12), dp(12), dp(12), dp(12));
-        guideContent.setBackground(pillBg(c(R.color.surface_high), 16));
-        guideContent.setVisibility(guideExpanded ? View.VISIBLE : View.GONE);
-
-        guideContent.addView(stepRow("1", "Open Modes & Routines → Routines → +"), margins(0, 0, 0, 9));
-        guideContent.addView(stepRow("2", "If: Notification received from AutoHotspot with keyword below"), margins(0, 0, 0, 9));
-        guideContent.addView(stepRow("3", "Then: Connections → Mobile Hotspot → Turn on"), margins(0, 0, 0, 12));
-
-        // Responsive copy chips (stack vertically on ultra-compact Flip cover screen)
-        LinearLayout chipsContainer = isCompactWidth ? col() : row(Gravity.CENTER_VERTICAL);
-        chipsContainer.addView(copyChip(HotspotProtocol.CMD_ON, "Turn on"),
-                isCompactWidth ? wrapMargins(0, 0, 0, 6) : wrapMargins(0, 0, 8, 0));
-        chipsContainer.addView(copyChip(HotspotProtocol.CMD_OFF, "Turn off (optional)"),
-                wrapMargins(0, 0, 0, 0));
-        guideContent.addView(chipsContainer, matchWrap());
-
-        hostBody.addView(guideContent, margins(0, 8, 0, 0));
-
-        // Host Action Buttons
-        boolean hasRoutines = isSamsungRoutinesInstalled();
-        LinearLayout hostActions = isCompactWidth && hasRoutines ? col() : row(Gravity.CENTER_VERTICAL);
-        if (hasRoutines) {
-            MaterialButton openRoutines = btn("Open Routines", primaryContainer, onPrimaryContainer);
-            openRoutines.setSingleLine(true);
-            openRoutines.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-                openSamsungRoutines();
+    private void showFeedback(String message, boolean error, String action, Runnable onAction) {
+        handler.removeCallbacks(hideFeedback);
+        feedbackBanner.animate().cancel();
+        feedbackBanner.setAlpha(1f);
+        feedbackBanner.setBackground(kit.shape(error ? R.color.error_container
+                : R.color.primary_container, 16));
+        feedbackText.setText(message);
+        feedbackText.setTextColor(kit.c(error ? R.color.error : R.color.on_primary_container));
+        feedbackAction.setVisibility(action == null ? View.GONE : View.VISIBLE);
+        if (action != null) {
+            feedbackAction.setText(action);
+            feedbackAction.setTextColor(kit.c(R.color.on_primary_container));
+            feedbackAction.setOnClickListener(v -> {
+                UiKit.tick(v);
+                hideFeedback();
+                onAction.run();
             });
-            if (isCompactWidth) {
-                hostActions.addView(openRoutines, margins(0, 0, 0, 8));
-            } else {
-                LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(42), 1.1f);
-                lp1.setMarginEnd(dp(8));
-                hostActions.addView(openRoutines, lp1);
-            }
         }
+        feedbackBanner.setVisibility(View.VISIBLE);
+        // The banner sits under the header; bring it into view if the user acted further down.
+        scroll.post(() -> scroll.smoothScrollTo(0, 0));
+        handler.postDelayed(hideFeedback, action == null ? FEEDBACK_MS : FEEDBACK_ACTION_MS);
+    }
 
-        MaterialButton testTrigger = btn("Test hotspot",
-                hasRoutines ? c(R.color.surface_high) : primaryContainer,
-                hasRoutines ? onSurface : onPrimaryContainer);
-        testTrigger.setSingleLine(true);
-        testTrigger.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            HotspotHostService.postTriggerNotification(this, HotspotProtocol.CMD_ON, "Test");
-            showFeedback("Test signal sent — your Mobile Hotspot should switch on now.", true, false);
+    private void hideFeedback() {
+        handler.removeCallbacks(hideFeedback);
+        View banner = feedbackBanner;
+        banner.animate().alpha(0f).setDuration(150)
+                .withEndAction(() -> banner.setVisibility(View.GONE)).start();
+    }
+
+    // ── Updates ──
+
+    private View buildUpdateCard() {
+        updateCard = kit.column();
+        updateCard.setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(12));
+        updateCard.setBackground(kit.shape(R.color.primary_container, kit.cardRadius()));
+        updateCard.setVisibility(View.GONE);
+        LinearLayout top = kit.row();
+        top.addView(kit.icon(R.drawable.ic_download, R.color.on_primary_container), kit.square(20, 0));
+        updateTitle = kit.number("", 16f, R.color.on_primary_container, UiKit.SEMIBOLD);
+        top.addView(updateTitle, kit.weighted(1f, 10));
+        updateCard.addView(top, kit.fullWidth(0));
+        updateNotes = kit.body("", R.color.on_primary_container);
+        updateNotes.setMaxLines(2);
+        updateNotes.setEllipsize(TextUtils.TruncateAt.END);
+        updateCard.addView(updateNotes, kit.fullWidth(4));
+        updateLater = kit.button("Not now", UiKit.Style.TEXT, v -> {
+            AppUpdater.ReleaseInfo r = pendingRelease();
+            if (r != null) UiPrefs.setDismissedTag(this, r.tagName);
+            refreshUpdateCard();
         });
-        hostActions.addView(testTrigger, isCompactWidth && hasRoutines
-                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
-                : new LinearLayout.LayoutParams(0, dp(42), 1f));
-        hostBody.addView(hostActions, margins(0, 14, 0, 0));
+        updateLater.setTextColor(kit.c(R.color.on_primary_container));
+        updateAction = kit.button("Update", UiKit.Style.FILLED, v -> startUpdate());
+        updateCard.addView(kit.buttonPair(updateLater, 1f, updateAction, 1f), kit.fullWidth(10));
+        return updateCard;
+    }
 
-        hostCard.addView(hostBody);
-        section.addView(hostCard, matchWrap());
-        return section;
+    private AppUpdater.ReleaseInfo pendingRelease() {
+        return UiPrefs.pendingRelease(this, AppUpdater.installedVersionName(this));
+    }
+
+    private void refreshUpdateCard() {
+        AppUpdater.ReleaseInfo r = pendingRelease();
+        boolean show = r != null
+                && (downloading || !r.tagName.equals(UiPrefs.dismissedTag(this)));
+        updateCard.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        updateTitle.setText("Update to " + r.versionName);
+        String note = firstLine(r.releaseNotes);
+        updateNotes.setText(note.isEmpty() ? "A new version is ready on GitHub." : note);
+        updateLater.setEnabled(!downloading);
+        updateAction.setEnabled(!downloading);
+        updateAction.setText(downloading ? "Downloading " + downloadPercent + "%" : "Update");
     }
 
     private void checkForUpdates(boolean manual) {
-        if (manual && checkUpdateBtn != null) {
-            checkUpdateBtn.setText("Checking…");
-            checkUpdateBtn.setEnabled(false);
+        if (manual) {
+            checkUpdateButton.setText("Checking…");
+            checkUpdateButton.setEnabled(false);
         }
+        Context app = getApplicationContext();
         AppUpdater.checkForUpdate(this, manual, new AppUpdater.CheckCallback() {
             @Override
             public void onUpdateAvailable(AppUpdater.ReleaseInfo release) {
-                resetCheckButton();
-                pendingRelease = release;
-                bindUpdateBanner(release);
-                if (manual) {
-                    showFeedback("Found " + release.tagName + " — tap Update above.", true, false);
-                }
+                UiPrefs.savePendingRelease(app, release);
+                if (manual) UiPrefs.setDismissedTag(app, "");
+                withCurrent(a -> {
+                    a.resetCheckButton();
+                    a.refreshUpdateCard();
+                    if (manual) a.scroll.smoothScrollTo(0, 0);
+                });
             }
 
             @Override
             public void onUpToDate(String currentVersion) {
-                resetCheckButton();
-                if (manual) {
-                    showFeedback("You're up to date (v" + currentVersion + ").", true, false);
-                }
+                UiPrefs.savePendingRelease(app, null);
+                withCurrent(a -> {
+                    a.resetCheckButton();
+                    a.refreshUpdateCard();
+                    if (manual) a.showFeedback("You have the latest version, " + currentVersion + ".", false);
+                });
             }
 
             @Override
             public void onError(String message) {
-                resetCheckButton();
-                if (manual) {
-                    showFeedback(message, false, false);
-                }
+                withCurrent(a -> {
+                    a.resetCheckButton();
+                    if (manual) a.showFeedback(message, true);
+                });
             }
         });
     }
 
-    private void bindUpdateBanner(AppUpdater.ReleaseInfo release) {
-        if (updateBanner == null || updateTitle == null || updateSubtitle == null) return;
-        updateTitle.setText("Update available · " + release.tagName);
-        String firstNote = firstLine(release.releaseNotes);
-        updateSubtitle.setText(firstNote.isEmpty()
-                ? "Download and install the latest release from GitHub."
-                : firstNote);
-        updateBanner.setVisibility(View.VISIBLE);
-    }
-
     private void resetCheckButton() {
-        if (checkUpdateBtn != null) {
-            checkUpdateBtn.setText("Check for updates");
-            checkUpdateBtn.setEnabled(true);
-        }
+        checkUpdateButton.setText("Check for updates");
+        checkUpdateButton.setEnabled(true);
     }
 
-    private void startPendingUpdate() {
-        if (pendingRelease == null || downloadingUpdate) return;
-        downloadingUpdate = true;
-        if (updateAction != null) {
-            updateAction.setEnabled(false);
-            updateAction.setText("Starting…");
-        }
-        AppUpdater.downloadAndInstall(this, pendingRelease, new AppUpdater.DownloadCallback() {
+    private static void withCurrent(Consumer<MainActivity> action) {
+        MainActivity a = current.get();
+        if (a != null && !a.isDestroyed()) action.accept(a);
+    }
+
+    private void startUpdate() {
+        AppUpdater.ReleaseInfo release = pendingRelease();
+        if (release == null || downloading) return;
+        downloading = true;
+        downloadPercent = 0;
+        refreshUpdateCard();
+        AppUpdater.downloadAndInstall(this, release, new AppUpdater.DownloadCallback() {
             @Override
             public void onProgress(int percent) {
-                if (updateAction != null) updateAction.setText(percent + "%");
+                downloadPercent = percent;
+                withCurrent(MainActivity::refreshUpdateCard);
             }
 
             @Override
             public void onReadyToInstall() {
-                downloadingUpdate = false;
-                if (updateAction != null) {
-                    updateAction.setEnabled(true);
-                    updateAction.setText("Install");
-                }
+                downloading = false;
+                withCurrent(MainActivity::refreshUpdateCard);
             }
 
             @Override
             public void onPermissionRequired() {
-                downloadingUpdate = false;
-                if (updateAction != null) {
-                    updateAction.setEnabled(true);
-                    updateAction.setText("Update");
-                }
-                showFeedback("Allow AutoHotspot to install apps, then tap Update again.", false, false);
+                downloading = false;
+                withCurrent(a -> {
+                    a.refreshUpdateCard();
+                    a.showFeedback("Allow AutoHotspot to install apps, then tap Update again.", false);
+                });
             }
 
             @Override
             public void onError(String message) {
-                downloadingUpdate = false;
-                if (updateAction != null) {
-                    updateAction.setEnabled(true);
-                    updateAction.setText("Retry");
-                }
-                showFeedback(message, false, false);
+                downloading = false;
+                withCurrent(a -> {
+                    a.refreshUpdateCard();
+                    a.showFeedback(message, true);
+                });
             }
         });
     }
@@ -818,856 +761,1116 @@ public final class MainActivity extends Activity {
     private static String firstLine(String notes) {
         if (notes == null) return "";
         for (String line : notes.split("\\r?\\n")) {
-            String trimmed = line.replaceAll("^[#*\\-\\s]+", "").trim();
+            String trimmed = line.replaceAll("^[#*\\-\\s]+", "").replace("**", "").trim();
             if (!trimmed.isEmpty()) return trimmed;
         }
         return "";
     }
 
-    private void refreshUi() {
-        refreshReadinessBanner();
-        refreshHostUi();
-        refreshPeersUi();
-    }
+    // ── Roles ──
 
-    private void refreshReadinessBanner() {
-        if (alertBanner == null) return;
-        List<String> missing = missingPermissions();
-        if (!missing.isEmpty()) {
-            alertBanner.setVisibility(View.VISIBLE);
-            alertTitle.setText("Permissions needed");
-            alertSubtitle.setText("Allow Bluetooth & notifications so phones can wake each other.");
-            alertAction.setText("Allow");
-            alertAction.setOnClickListener(v -> requestMissingPermissions());
-        } else if (!isBluetoothEnabled()) {
-            alertBanner.setVisibility(View.VISIBLE);
-            alertTitle.setText("Bluetooth is off");
-            alertSubtitle.setText("Turn on Bluetooth to wake or share a hotspot.");
-            alertAction.setText("Open");
-            alertAction.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
+    private View buildOnboarding() {
+        LinearLayout wrap = kit.column();
+        TextView title = kit.heading("How will you use this phone?", kit.compact ? 20f : 24f, UiKit.BOLD);
+        title.setLetterSpacing(-0.015f);
+        wrap.addView(title, kit.fullWidth(0));
+        wrap.addView(kit.body("You can change this anytime.", R.color.on_surface_variant), kit.fullWidth(4));
+
+        boolean suggestSender = isSamsungDevice();
+        View receiver = roleCard(HotspotPeerStore.ROLE_CLIENT, !suggestSender, false);
+        View sender = roleCard(HotspotPeerStore.ROLE_HOST, suggestSender, false);
+        if (kit.wide) {
+            LinearLayout pair = kit.row();
+            pair.setBaselineAligned(false);
+            LinearLayout.LayoutParams left = kit.weighted(1f, 0);
+            LinearLayout.LayoutParams right = kit.weighted(1f, 16);
+            left.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            right.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            pair.addView(receiver, left);
+            pair.addView(sender, right);
+            wrap.addView(pair, kit.fullWidth(20));
         } else {
-            alertBanner.setVisibility(View.GONE);
+            wrap.addView(receiver, kit.fullWidth(20));
+            wrap.addView(sender, kit.fullWidth(12));
         }
+        wrap.addView(roleCard(HotspotPeerStore.ROLE_BOTH, false, true), kit.fullWidth(kit.wide ? 16 : 12));
+        return wrap;
     }
 
-    private void refreshHostUi() {
-        boolean hostOn = HotspotPeerStore.isHostEnabled(this);
-        if (hostSwitch != null && hostSwitch.isChecked() != hostOn) {
-            hostSwitch.setChecked(hostOn);
+    private View roleCard(String role, boolean suggested, boolean small) {
+        LinearLayout card = small ? kit.row() : kit.column();
+        float radius = kit.cardRadius();
+        card.setBackground(kit.ripple(kit.cardShape(R.color.surface_card, radius), radius));
+        int pad = kit.dp(small ? 14 : kit.compact ? 14 : 18);
+        card.setPadding(pad, pad, pad, pad);
+        card.setMinimumHeight(kit.dp(72));
+
+        FrameLayout badge = iconBadge(roleIcon(role), small ? 40 : 48,
+                R.color.primary_container, R.color.on_primary_container);
+        LinearLayout copy = kit.column();
+        copy.addView(kit.text(roleName(role), 17f, R.color.on_surface, UiKit.SEMIBOLD), kit.fullWidth(0));
+        copy.addView(kit.body(roleSummary(role), R.color.on_surface_variant), kit.fullWidth(2));
+        if (small) {
+            card.addView(badge, kit.square(40, 0));
+            card.addView(copy, kit.weighted(1f, 12));
+        } else {
+            LinearLayout top = kit.row();
+            top.addView(badge, kit.square(48, 0));
+            top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+            if (suggested) {
+                top.addView(kit.chip("Suggested", R.color.on_surface_variant, R.color.surface_high),
+                        kit.wrap(8));
+            }
+            card.addView(top, kit.fullWidth(0));
+            card.addView(copy, kit.fullWidth(12));
         }
-        if (hostStatus != null) {
-            hostStatus.setText(hostOn
-                    ? "Ready · Paired phones can turn on your hotspot"
-                    : "Turn on for phones that share mobile data");
-            hostStatus.setTextColor(c(hostOn ? R.color.success : R.color.on_surface_variant));
-        }
-        if (hostBadge != null) {
-            hostBadge.setText(hostOn ? "Ready" : "Off");
-            hostBadge.setTextColor(c(hostOn ? R.color.success : R.color.on_surface_variant));
-            hostBadge.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 12));
-        }
-        if (hostIconBg != null && hostIcon != null) {
-            hostIconBg.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 21));
-            hostIcon.setColorFilter(c(hostOn ? R.color.success : R.color.on_surface_variant));
-        }
-        refreshHostPlanUi();
+        card.setContentDescription(roleName(role) + ". " + roleSummary(role)
+                + (suggested ? ". Suggested for this phone" : ""));
+        asButton(card);
+        card.setOnClickListener(v -> {
+            UiKit.tick(v);
+            selectRole(role);
+        });
+        return card;
     }
 
-    private void refreshHostPlanUi() {
-        if (hostPlanContainer == null) return;
-        hostPlanContainer.removeAllViews();
+    private void showRoleSheet() {
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Use this phone as");
+        String selected = role();
+        for (String role : new String[] {HotspotPeerStore.ROLE_CLIENT,
+                HotspotPeerStore.ROLE_HOST, HotspotPeerStore.ROLE_BOTH}) {
+            boolean isSelected = role.equals(selected);
+            View row = sheetRow(roleIcon(role), roleName(role), roleSummary(role),
+                    isSelected ? R.drawable.ic_check : 0, 72, () -> {
+                        sheet.dismiss();
+                        if (!isSelected) selectRole(role);
+                    });
+            row.setSelected(isSelected);
+            list.addView(row, kit.fullWidth(0));
+        }
+        showSheet(sheet, list);
+    }
 
-        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(this);
-        boolean usageOk = DataPlanTracker.hasUsageAccess(this);
-
-        if (!cfg.enabled || cfg.totalGb <= 0.0) {
-            LinearLayout setupRow = row(Gravity.CENTER_VERTICAL);
-            LinearLayout copy = col();
-            copy.addView(txt("Mobile data plan", 14.5f, c(R.color.on_surface), Typeface.BOLD));
-            copy.addView(txt("Share remaining GB with your other phone", 12.5f,
-                    c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 2, 8, 0));
-            setupRow.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            MaterialButton setupBtn = btn("Set up", c(R.color.surface_high), c(R.color.on_surface));
-            setupBtn.setTextSize(12.5f);
-            setupBtn.setSingleLine(true);
-            setupBtn.setCornerRadius(dp(18));
-            setupBtn.setPadding(dp(14), 0, dp(14), 0);
-            setupBtn.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-                showDataPlanDialog();
+    private void selectRole(String role) {
+        String previous = role();
+        boolean wasSharing = HotspotPeerStore.isHostEnabled(this);
+        boolean stopsSharing = HotspotPeerStore.ROLE_CLIENT.equals(role) && wasSharing;
+        HotspotPeerStore.setDeviceRole(this, role);
+        if (stopsSharing) {
+            HotspotPeerStore.setHostEnabled(this, false);
+            HotspotHostService.stop(this);
+        }
+        restoredScroll = 0;
+        mount();
+        requestMissingPermissions();
+        pollPeers();
+        if (stopsSharing) {
+            showFeedback("Remote wake turned off", false, "Undo", () -> {
+                HotspotPeerStore.setDeviceRole(this, previous);
+                HotspotPeerStore.setHostEnabled(this, true);
+                mount();
+                startHostServiceIfAllowed();
+                pollPeers();
             });
-            setupRow.addView(setupBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-            hostPlanContainer.addView(setupRow, matchWrap());
+        }
+    }
+
+    // ── Receiver ──
+
+    private View buildReceiverSection(boolean titled) {
+        LinearLayout section = kit.column();
+        if (titled) {
+            section.addView(kit.heading("Your phones", 17f, UiKit.SEMIBOLD), kit.fullWidth(0));
+        }
+        peersContainer = kit.column();
+        section.addView(peersContainer, kit.fullWidth(titled ? 10 : 0));
+        tileCard = buildTileCard();
+        section.addView(tileCard, kit.fullWidth(12));
+        return section;
+    }
+
+    private void pollPeers() {
+        if (isReceiver()) PeerSession.poll(this);
+    }
+
+    private void refreshPeers() {
+        if (peersContainer == null) return;
+        tileCard.setVisibility(UiPrefs.isQsTileAdded(this) ? View.GONE : View.VISIBLE);
+        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
+        List<PeerUiModel> models = PeerSession.models(this, peers, System.currentTimeMillis());
+        List<String> wanted = new ArrayList<>();
+        for (PeerUiModel m : models) wanted.add(m.address);
+        if (!peersMounted || !wanted.equals(new ArrayList<>(peerCards.keySet()))) layoutPeers(wanted);
+        for (PeerUiModel m : models) peerCards.get(m.address).bind(m);
+    }
+
+    /** Runs only when phones are added or removed; polls rebind the existing cards. */
+    private void layoutPeers(List<String> addresses) {
+        peersMounted = true;
+        for (PeerCardView card : peerCards.values()) {
+            if (card.getParent() != null) ((ViewGroup) card.getParent()).removeView(card);
+        }
+        peersContainer.removeAllViews();
+        Map<String, PeerCardView> next = new LinkedHashMap<>();
+        for (String address : addresses) {
+            PeerCardView card = peerCards.get(address);
+            next.put(address, card != null ? card
+                    : new PeerCardView(kit, PeerCardView.Mode.FULL, this));
+        }
+        peerCards.clear();
+        peerCards.putAll(next);
+
+        if (addresses.isEmpty()) {
+            peersContainer.addView(buildNoPhonesCard(), kit.fullWidth(0));
             return;
         }
-
-        HotspotProtocol.HostStatus live = DataPlanTracker.buildLiveStatus(this, "");
-        int tone = dataToneColor(live);
-
-        // Sleek recessed telemetry card for instant readability
-        LinearLayout planBox = col();
-        planBox.setPadding(dp(14), dp(13), dp(14), dp(13));
-        planBox.setBackground(pillBg(c(R.color.surface_high), 18));
-
-        LinearLayout top = row(Gravity.CENTER_VERTICAL);
-        LinearLayout info = col();
-        TextView bigGb = txt(live.formattedGbLeft() + " left", isCompactWidth ? 18f : 20f, tone, Typeface.BOLD);
-        bigGb.setLetterSpacing(-0.02f);
-        info.addView(bigGb);
-        String meta = String.format(Locale.US, "of %.0f GB · %dd left · %d-day cycle",
-                cfg.totalGb, live.daysLeft, cfg.cycleDays);
-        info.addView(txt(meta, 12f, c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 2, 8, 0));
-        top.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        MaterialButton syncBtn = btn("Sync GB", c(R.color.primary_container), c(R.color.on_primary_container));
-        syncBtn.setTextSize(12.5f);
-        syncBtn.setSingleLine(true);
-        syncBtn.setCornerRadius(dp(17));
-        syncBtn.setPadding(dp(12), 0, dp(12), 0);
-        syncBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            showDataPlanDialog();
-        });
-        top.addView(syncBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        planBox.addView(top, matchWrap());
-
-        planBox.addView(progressBar(live.remainingFraction(), tone, 6), heightMargins(dp(6), 0, 10, 0, 0));
-        hostPlanContainer.addView(planBox, matchWrap());
-
-        if (!usageOk) {
-            LinearLayout permRow = row(Gravity.CENTER_VERTICAL);
-            permRow.setPadding(dp(12), dp(9), dp(10), dp(9));
-            permRow.setBackground(pillBg(c(R.color.warning_container), 14));
-            TextView warn = txt("Allow Usage Access so Android counts hotspot GB automatically.",
-                    12f, c(R.color.warning), Typeface.BOLD);
-            warn.setLineSpacing(dp(1), 1.15f);
-            permRow.addView(warn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            MaterialButton grant = btn("Allow", c(R.color.warning), Color.WHITE);
-            grant.setTextSize(12f);
-            grant.setSingleLine(true);
-            grant.setCornerRadius(dp(16));
-            grant.setPadding(dp(12), 0, dp(12), 0);
-            grant.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
-            permRow.addView(grant, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
-            hostPlanContainer.addView(permRow, margins(0, 10, 0, 0));
-        }
-    }
-
-    private void showDataPlanDialog() {
-        DataPlanTracker.PlanConfig cur = DataPlanTracker.loadConfig(this);
-        HotspotProtocol.HostStatus currentLive = DataPlanTracker.buildLiveStatus(this, "");
-
-        String defaultTotal = cur.totalGb > 0 ? trimZero(cur.totalGb) : "150";
-        String defaultRem = cur.enabled && cur.totalGb > 0
-                ? trimZero(Math.round(currentLive.remainingGb * 10.0) / 10.0)
-                : defaultTotal;
-        String defaultDays = cur.enabled && currentLive.daysLeft > 0
-                ? String.valueOf(currentLive.daysLeft)
-                : String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
-        String defaultCycle = String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
-
-        ScrollView scroller = new ScrollView(this);
-        LinearLayout form = col();
-        form.setPadding(dp(22), dp(12), dp(22), dp(4));
-
-        TextInputLayout totalField = numericField("Plan allowance (GB)", defaultTotal,
-                "Total GB included each renewal", true);
-        TextInputLayout remField = numericField("GB left right now", defaultRem,
-                "Check Mi Vodafone once — tracks automatically from here", true);
-        TextInputLayout daysField = numericField("Days until renewal", defaultDays,
-                "Days remaining in this cycle", false);
-        TextInputLayout cycleField = numericField("Cycle length (days)", defaultCycle,
-                "Vodafone ES Prepago renews every 28 days", false);
-
-        form.addView(totalField, margins(0, 0, 0, 10));
-        form.addView(remField, margins(0, 0, 0, 10));
-        form.addView(daysField, margins(0, 0, 0, 10));
-        form.addView(cycleField, matchWrap());
-        scroller.addView(form);
-
-        MaterialAlertDialogBuilder dlg = new MaterialAlertDialogBuilder(this)
-                .setTitle(cur.enabled ? "Sync mobile data plan" : "Set up mobile data plan")
-                .setView(scroller)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", (d, w) -> {
-                    double total = parseDoubleOr(fieldText(totalField), 150.0);
-                    double rem = parseDoubleOr(fieldText(remField), total);
-                    int cycle = Math.max(1, (int) Math.round(parseDoubleOr(fieldText(cycleField), 28.0)));
-                    int days = Math.max(1, (int) Math.round(parseDoubleOr(fieldText(daysField), cycle)));
-                    DataPlanTracker.saveConfig(this, total, rem, days, cycle, System.currentTimeMillis());
-                    refreshHostPlanUi();
-                    if (!DataPlanTracker.hasUsageAccess(this)) {
-                        showFeedback("Plan saved — tap Allow Usage Access so GB updates automatically.", true, false);
-                    } else {
-                        showFeedback("Synced data plan (" + trimZero(rem) + " GB left).", true, false);
-                    }
-                });
-        if (cur.enabled) {
-            dlg.setNeutralButton("Turn off", (d, w) -> {
-                DataPlanTracker.clearConfig(this);
-                refreshHostPlanUi();
-                showFeedback("Mobile data tracking turned off.", true, false);
-            });
-        }
-        dlg.show();
-    }
-
-    private TextInputLayout numericField(String hint, String value, String helper, boolean decimal) {
-        TextInputLayout til = textField(hint, value, helper);
-        if (til.getEditText() != null) {
-            til.getEditText().setInputType(decimal
-                    ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL)
-                    : InputType.TYPE_CLASS_NUMBER);
-        }
-        return til;
-    }
-
-    private void pollAllPeerStatuses(boolean manual) {
-        if (HotspotPeerStore.ROLE_HOST.equals(HotspotPeerStore.getDeviceRole(this))) return;
-        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
-        if (peers.isEmpty()) return;
-        for (HotspotPeerStore.Peer p : peers) {
-            String key = p.btAddress.toUpperCase(Locale.US);
-            HotspotProtocol.HostStatus cached = HotspotPeerStore.loadPeerStatus(this, p.btAddress);
-            if (cached != null && !peerStatuses.containsKey(key)) {
-                peerStatuses.put(key, cached);
+        List<View> cells = new ArrayList<>(next.values());
+        if (kit.wide && HotspotPeerStore.ROLE_CLIENT.equals(role())) {
+            boolean odd = cells.size() % 2 == 1;
+            if (odd) cells.add(buildAddPhoneCell());
+            for (int i = 0; i < cells.size(); i += 2) {
+                LinearLayout row = kit.row();
+                row.setBaselineAligned(false);
+                row.setGravity(Gravity.TOP);
+                row.addView(cells.get(i), kit.weighted(1f, 0));
+                row.addView(cells.get(i + 1), kit.weighted(1f, 16));
+                peersContainer.addView(row, kit.fullWidth(i == 0 ? 0 : 16));
             }
-            HotspotClient.queryStatus(this, p, (status, live) -> {
-                if (status != null) peerStatuses.put(key, status);
-                if (live) livePeerAddresses.add(key);
-                else livePeerAddresses.remove(key);
-                refreshPeersUi();
-            });
-        }
-        refreshPeersUi();
-        if (manual) {
-            showFeedback("Refreshing nearby phones over Bluetooth…", true, true);
-            mainHandler.postDelayed(() -> {
-                if (feedbackPill != null && feedbackPill.getVisibility() == View.VISIBLE
-                        && feedbackText != null
-                        && feedbackText.getText().toString().startsWith("Refreshing")) {
-                    hideFeedback();
-                }
-            }, 2600L);
-        }
-    }
-
-    private void refreshPeersUi() {
-        if (peerListContainer == null) return;
-        peerListContainer.removeAllViews();
-        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
-
-        if (peers.isEmpty()) {
-            LinearLayout empty = col();
-            empty.setGravity(Gravity.CENTER_HORIZONTAL);
-            empty.setPadding(dp(20), dp(isCompactWidth ? 20 : 28), dp(20), dp(isCompactWidth ? 18 : 26));
-
-            FrameLayout emptyIcon = iconCircle(R.drawable.ic_phone, 50, 23,
-                    c(R.color.primary_container), c(R.color.primary), 25);
-            empty.addView(emptyIcon, new LinearLayout.LayoutParams(dp(50), dp(50)));
-
-            TextView emptyTitle = txt("No phones added yet", 16, c(R.color.on_surface), Typeface.BOLD);
-            emptyTitle.setGravity(Gravity.CENTER);
-            empty.addView(emptyTitle, wrapMargins(0, 13, 0, 4));
-
-            TextView emptyBody = txt(
-                    "Pair another phone in Bluetooth, then add it here for one-tap hotspot.",
-                    13.5f, c(R.color.on_surface_variant), Typeface.NORMAL);
-            emptyBody.setGravity(Gravity.CENTER);
-            emptyBody.setLineSpacing(dp(2), 1.18f);
-            empty.addView(emptyBody, margins(6, 0, 6, 15));
-
-            MaterialButton addBtn = btn("Add paired phone", c(R.color.primary), c(R.color.on_primary));
-            addBtn.setSingleLine(true);
-            addBtn.setPadding(dp(22), 0, dp(22), 0);
-            addBtn.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-                showPairedBluetoothPicker();
-            });
-            empty.addView(addBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
-
-            peerListContainer.addView(empty, matchWrap());
-            return;
-        }
-
-        for (int i = 0; i < peers.size(); i++) {
-            if (i > 0) {
-                peerListContainer.addView(hairline(),
-                        heightMargins(Math.max(1, dp(0.75f)), isCompactWidth ? 16 : 70, 0, 16, 0));
-            }
-            peerListContainer.addView(buildPeerRow(peers.get(i)), matchWrap());
-        }
-    }
-
-    private View buildPeerRow(HotspotPeerStore.Peer peer) {
-        boolean isBusy = peer.btAddress.equalsIgnoreCase(busyPeerAddress);
-        boolean isWoken = peer.btAddress.equalsIgnoreCase(lastAwakenedAddress);
-
-        String key = peer.btAddress.toUpperCase(Locale.US);
-        HotspotProtocol.HostStatus status = peerStatuses.get(key);
-        if (status == null) {
-            status = HotspotPeerStore.loadPeerStatus(this, peer.btAddress);
-            if (status != null) peerStatuses.put(key, status);
-        }
-        boolean isLive = livePeerAddresses.contains(key);
-
-        LinearLayout row = row(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(isCompactWidth ? 12 : 14), dp(13), dp(6), dp(13));
-
-        if (!isCompactWidth) {
-            int badgeBg = c(isWoken ? R.color.success_container : R.color.primary_container);
-            int badgeFg = c(isWoken ? R.color.success : R.color.primary);
-            FrameLayout avatar = iconCircle(R.drawable.ic_hotspot_tile, 38, 19, badgeBg, badgeFg, 19);
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(38), dp(38));
-            avLp.setMarginEnd(dp(10));
-            row.addView(avatar, avLp);
-        }
-
-        LinearLayout info = col();
-        TextView nameTv = txt(peer.name, isCompactWidth ? 14.5f : 15f, c(R.color.on_surface), Typeface.BOLD);
-        nameTv.setSingleLine(true);
-        nameTv.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(nameTv);
-
-        String sub;
-        int subColor;
-        if (isBusy) {
-            sub = "Waking hotspot…";
-            subColor = c(R.color.primary);
-        } else if (status != null) {
-            sub = formatPeerTelemetry(status, isLive);
-            subColor = isLive && status.hasLivePlanData()
-                    ? dataToneColor(status)
-                    : c(isWoken ? R.color.success : R.color.on_surface_variant);
+            if (odd) return;
         } else {
-            sub = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
-            subColor = c(isWoken ? R.color.success : R.color.on_surface_variant);
+            for (int i = 0; i < cells.size(); i++) {
+                peersContainer.addView(cells.get(i), kit.fullWidth(i == 0 ? 0 : 12));
+            }
         }
-
-        LinearLayout subRow = row(Gravity.CENTER_VERTICAL);
-        if (isLive && !isBusy) {
-            View liveDot = new View(this);
-            liveDot.setBackground(pillBg(c(R.color.success), 3));
-            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(6), dp(6));
-            dlp.setMarginEnd(dp(6));
-            subRow.addView(liveDot, dlp);
-        }
-        TextView subTv = txt(sub, 12.2f, subColor,
-                status != null && status.hasLivePlanData() && isLive ? Typeface.BOLD : Typeface.NORMAL);
-        subTv.setSingleLine(true);
-        subTv.setEllipsize(TextUtils.TruncateAt.END);
-        subRow.addView(subTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        info.addView(subRow, margins(0, 2, 8, 0));
-
-        if (!isBusy && status != null && status.hasLivePlanData()) {
-            int barColor = isLive ? dataToneColor(status) : c(R.color.outline);
-            info.addView(progressBar(status.remainingFraction(), barColor, 4), heightMargins(dp(4), 0, 6, 12, 0));
-        }
-        row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        MaterialButton connectBtn = btn(
-                isBusy ? "Waking…" : "Connect",
-                c(isBusy ? R.color.primary_container : R.color.primary),
-                c(isBusy ? R.color.on_primary_container : R.color.on_primary));
-        connectBtn.setEnabled(!isBusy);
-        connectBtn.setSingleLine(true);
-        connectBtn.setTextSize(isCompactWidth ? 12f : 12.8f);
-        connectBtn.setCornerRadius(dp(19));
-        connectBtn.setMinWidth(dp(isCompactWidth ? 70 : 76));
-        connectBtn.setPadding(dp(isCompactWidth ? 10 : 12), 0, dp(isCompactWidth ? 10 : 12), 0);
-        connectBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            sendPeerCmd(peer, HotspotProtocol.CMD_ON);
-        });
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(isCompactWidth ? 35 : 37));
-        cLp.setMarginEnd(dp(2));
-        row.addView(connectBtn, cLp);
-
-        FrameLayout moreBtn = circleActionButton(R.drawable.ic_more_vert, Color.TRANSPARENT,
-                c(R.color.on_surface_variant), "More options", v -> showPeerMenu(v, peer));
-        row.addView(moreBtn, new LinearLayout.LayoutParams(dp(32), dp(36)));
-
-        return row;
+        peersContainer.addView(addPhoneButton(UiKit.Style.TEXT), kit.fullWidth(8));
     }
 
-    private void showPeerMenu(View anchor, HotspotPeerStore.Peer peer) {
+    private MaterialButton addPhoneButton(UiKit.Style style) {
+        MaterialButton b = kit.button("Add phone", style, v -> showAddPhoneSheet());
+        b.setIconResource(R.drawable.ic_add);
+        return b;
+    }
+
+    private View buildAddPhoneCell() {
+        LinearLayout cell = kit.card();
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.addView(kit.text("Have another phone?", 17f, R.color.on_surface, UiKit.SEMIBOLD),
+                kit.fullWidth(0));
+        cell.addView(kit.body("Add it to compare data and wake whichever has more left.",
+                R.color.on_surface_variant), kit.fullWidth(4));
+        cell.addView(addPhoneButton(UiKit.Style.TONAL), kit.fullWidth(14));
+        return cell;
+    }
+
+    private View buildNoPhonesCard() {
+        LinearLayout empty = kit.card();
+        empty.setGravity(Gravity.CENTER_HORIZONTAL);
+        empty.addView(iconBadge(R.drawable.ic_phone, 56, R.color.primary_container,
+                R.color.on_primary_container), kit.square(56, 0));
+        TextView title = kit.heading("Add your first phone", 18f, UiKit.BOLD);
+        title.setGravity(Gravity.CENTER);
+        empty.addView(title, kit.fullWidth(14));
+        TextView body = kit.body("Pair it in Bluetooth settings, then add it here. "
+                + "Install AutoHotspot on it too, as a Sender.", R.color.on_surface_variant);
+        body.setGravity(Gravity.CENTER);
+        empty.addView(body, kit.fullWidth(4));
+        empty.addView(addPhoneButton(UiKit.Style.FILLED), kit.fullWidth(16));
+        return empty;
+    }
+
+    private View buildTileCard() {
+        LinearLayout card = kit.row();
+        float radius = kit.cardRadius();
+        card.setBackground(kit.cardShape(R.color.surface_card, radius));
+        card.setPaddingRelative(kit.dp(kit.cardPadDp()), kit.dp(10), kit.dp(10), kit.dp(10));
+        card.addView(kit.icon(R.drawable.ic_tile, R.color.on_surface_variant), kit.square(24, 0));
+        LinearLayout copy = kit.column();
+        copy.addView(kit.text("Quick Settings tile", 15f, R.color.on_surface, UiKit.SEMIBOLD),
+                kit.fullWidth(0));
+        copy.addView(kit.text("Wake a phone from any screen", 13f, R.color.on_surface_variant,
+                UiKit.REGULAR), kit.fullWidth(1));
+        card.addView(copy, kit.weighted(1f, 12));
+        MaterialButton add = kit.button("Add", UiKit.Style.TONAL, v -> requestAddTile());
+        add.setContentDescription("Add Quick Settings tile");
+        card.addView(add, kit.wrap(8));
+        return card;
+    }
+
+    private void requestAddTile() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            StatusBarManager sbm = getSystemService(StatusBarManager.class);
+            if (sbm != null) {
+                try {
+                    sbm.requestAddTileService(
+                            new ComponentName(this, AutoHotspotTileService.class),
+                            "Auto Hotspot",
+                            Icon.createWithResource(this, R.drawable.ic_hotspot_tile),
+                            getMainExecutor(),
+                            this::onTileRequestResult);
+                    return;
+                } catch (RuntimeException ignored) {}
+            }
+        }
+        showFeedback("Swipe down twice, tap Edit, then drag Auto Hotspot into your tiles.", false);
+    }
+
+    private void onTileRequestResult(int result) {
+        if (isDestroyed() || Build.VERSION.SDK_INT < 33) return;
+        if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED
+                || result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+            UiPrefs.setQsTileAdded(this, true);
+            refreshPeers();
+            showFeedback("Auto Hotspot is in Quick Settings", false);
+        }
+    }
+
+    private HotspotPeerStore.Peer findPeer(String address) {
+        for (HotspotPeerStore.Peer p : HotspotPeerStore.loadPeers(this)) {
+            if (p.btAddress.equalsIgnoreCase(address)) return p;
+        }
+        return null;
+    }
+
+    private void send(String address, String command) {
+        HotspotPeerStore.Peer peer = findPeer(address);
+        if (peer != null) PeerSession.send(this, peer, command);
+    }
+
+    @Override
+    public void onConnect(String address) {
+        send(address, HotspotProtocol.CMD_ON);
+    }
+
+    @Override
+    public void onTurnOff(String address) {
+        send(address, HotspotProtocol.CMD_OFF);
+    }
+
+    @Override
+    public void onMore(String address, View anchor) {
+        HotspotPeerStore.Peer peer = findPeer(address);
+        if (peer == null) return;
         PopupMenu menu = new PopupMenu(this, anchor, Gravity.END);
-        menu.getMenu().add(0, 1, 0, "Turn off hotspot");
-        menu.getMenu().add(0, 2, 1, "Check connection");
-        menu.getMenu().add(0, 3, 2, "Edit details");
-        menu.getMenu().add(0, 4, 3, "Remove phone");
-        menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case 1:
-                    sendPeerCmd(peer, HotspotProtocol.CMD_OFF);
-                    return true;
-                case 2:
-                    sendPeerCmd(peer, HotspotProtocol.CMD_PING);
-                    return true;
-                case 3:
-                    showEditPeerDialog(peer);
-                    return true;
-                case 4:
-                    HotspotPeerStore.removePeer(this, peer.btAddress);
-                    HotspotPeerStore.clearPeerStatus(this, peer.btAddress);
-                    peerStatuses.remove(peer.btAddress.toUpperCase(Locale.US));
-                    livePeerAddresses.remove(peer.btAddress.toUpperCase(Locale.US));
-                    if (peer.btAddress.equalsIgnoreCase(lastAwakenedAddress)) {
-                        lastAwakenedAddress = null;
-                    }
-                    refreshPeersUi();
-                    showFeedback("Removed " + peer.name + ".", true, false);
-                    return true;
-                default:
-                    return false;
-            }
-        });
+        menu.setForceShowIcon(true);
+        addMenuItem(menu, "Turn off hotspot", R.drawable.ic_power, R.color.on_surface_variant,
+                () -> send(address, HotspotProtocol.CMD_OFF));
+        addMenuItem(menu, "Check connection", R.drawable.ic_bluetooth, R.color.on_surface_variant,
+                () -> send(address, HotspotProtocol.CMD_PING));
+        addMenuItem(menu, "Edit details", R.drawable.ic_edit, R.color.on_surface_variant,
+                () -> showEditPhoneDialog(peer, false));
+        addMenuItem(menu, "Remove phone", R.drawable.ic_delete, R.color.error,
+                () -> confirmRemove(peer));
         menu.show();
     }
 
-    private void sendPeerCmd(HotspotPeerStore.Peer peer, String cmd) {
-        busyPeerAddress = peer.btAddress;
-        refreshPeersUi();
-
-        String workingMsg = HotspotProtocol.CMD_ON.equals(cmd)
-                ? "Waking " + peer.name + "…"
-                : HotspotProtocol.CMD_OFF.equals(cmd)
-                ? "Turning off " + peer.name + "'s hotspot…"
-                : "Checking " + peer.name + "…";
-        showFeedback(workingMsg, true, true);
-
-        HotspotClient.sendCommand(this, peer, cmd, (ok, msg) -> {
-            busyPeerAddress = null;
-            if (ok && HotspotProtocol.CMD_ON.equals(cmd)) {
-                lastAwakenedAddress = peer.btAddress;
-            } else if (ok && HotspotProtocol.CMD_OFF.equals(cmd)
-                    && peer.btAddress.equalsIgnoreCase(lastAwakenedAddress)) {
-                lastAwakenedAddress = null;
-            }
-            refreshPeersUi();
-            showFeedback(msg, ok, false);
+    private void addMenuItem(PopupMenu menu, String title, int iconRes, int tintRes, Runnable action) {
+        MenuItem item = menu.getMenu().add(Menu.NONE, Menu.NONE, Menu.NONE, title);
+        item.setIcon(iconRes);
+        item.setIconTintList(ColorStateList.valueOf(kit.c(tintRes)));
+        item.setOnMenuItemClickListener(i -> {
+            action.run();
+            return true;
         });
     }
 
-    private void showFeedback(String message, boolean positive, boolean inProgress) {
-        if (feedbackPill == null || feedbackText == null) return;
-        if (clearBannerRunnable != null) mainHandler.removeCallbacks(clearBannerRunnable);
-
-        int bg = c(inProgress
-                ? R.color.primary_container
-                : (positive ? R.color.success_container : R.color.error_container));
-        int fg = c(inProgress
-                ? R.color.on_primary_container
-                : (positive ? R.color.success : R.color.error));
-
-        feedbackPill.setBackground(pillBg(bg, 16));
-        feedbackText.setText(message);
-        feedbackText.setTextColor(fg);
-        if (feedbackPill.getVisibility() != View.VISIBLE) {
-            feedbackPill.setAlpha(0f);
-            feedbackPill.setVisibility(View.VISIBLE);
-            feedbackPill.animate().alpha(1f).setDuration(160).start();
-        }
-
-        if (!inProgress && positive) {
-            clearBannerRunnable = this::hideFeedback;
-            mainHandler.postDelayed(clearBannerRunnable, 6000L);
-        }
+    private void confirmRemove(HotspotPeerStore.Peer peer) {
+        show(new MaterialAlertDialogBuilder(this)
+                .setTitle("Remove " + peer.name + "?")
+                .setMessage("Its saved Wi-Fi details and last known data are deleted from this phone. "
+                        + "The Bluetooth pairing stays.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Remove", (d, w) -> {
+                    HotspotPeerStore.removePeer(this, peer.btAddress);
+                    PeerSession.forget(this, peer.btAddress);
+                    refreshPeers();
+                    showFeedback("Removed " + peer.name, false);
+                })
+                .create());
     }
 
-    private void hideFeedback() {
-        if (feedbackPill == null || feedbackPill.getVisibility() != View.VISIBLE) return;
-        feedbackPill.animate().alpha(0f).setDuration(150).withEndAction(() ->
-                feedbackPill.setVisibility(View.GONE)).start();
+    @Override
+    public void onPeersChanged() {
+        refreshPeers();
     }
 
-    private void showPairedBluetoothPicker() {
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+    @Override
+    public void onCommandFinished(boolean ok) {
+        if (hasWindowFocus()) UiKit.result(scroll, ok);
+    }
+
+    // ── Add and edit phones ──
+
+    @SuppressLint("MissingPermission") // Checked on the first line.
+    private void showAddPhoneSheet() {
+        if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             requestMissingPermissions();
             return;
         }
-        BluetoothManager bm = getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+        BluetoothAdapter adapter = bluetoothAdapter();
         if (adapter == null || !adapter.isEnabled()) {
-            showFeedback("Turn on Bluetooth first to pick a paired phone.", false, false);
+            showFeedback("Turn on Bluetooth to see your paired phones.", true, "Turn on",
+                    this::openBluetoothSettings);
             return;
         }
         Set<BluetoothDevice> bonded = adapter.getBondedDevices();
-        if (bonded == null || bonded.isEmpty()) {
-            new MaterialAlertDialogBuilder(this)
-                    .setTitle("No paired phones found")
-                    .setMessage("Pair your other phone in Bluetooth Settings first, then come back here to add it.")
-                    .setNegativeButton("Not now", null)
-                    .setPositiveButton("Open Bluetooth", (d, w) ->
-                            startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
-                    .show();
-            return;
+        List<BluetoothDevice> phones = new ArrayList<>();
+        List<BluetoothDevice> others = new ArrayList<>();
+        for (BluetoothDevice d : bonded == null ? Collections.<BluetoothDevice>emptySet() : bonded) {
+            BluetoothClass cls = d.getBluetoothClass();
+            boolean isPhone = cls != null
+                    && cls.getMajorDeviceClass() == BluetoothClass.Device.Major.PHONE;
+            // A saved device was already confirmed as a phone, whatever class it reports.
+            (isPhone || findPeer(d.getAddress()) != null ? phones : others).add(d);
         }
+        Comparator<BluetoothDevice> byName =
+                Comparator.comparing(d -> deviceName(d).toLowerCase(Locale.getDefault()));
+        phones.sort(byName);
+        others.sort(byName);
 
-        Set<String> alreadySaved = new HashSet<>();
-        for (HotspotPeerStore.Peer p : HotspotPeerStore.loadPeers(this)) {
-            alreadySaved.add(p.btAddress.toUpperCase(Locale.US));
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Add a paired phone");
+        for (BluetoothDevice d : phones) {
+            list.addView(deviceRow(sheet, d, R.drawable.ic_phone), kit.fullWidth(0));
         }
-
-        List<BluetoothDevice> devices = new ArrayList<>(bonded);
-        Collections.sort(devices, Comparator.comparing(d -> {
-            String n = d.getName();
-            return n == null ? "" : n.toLowerCase(Locale.US);
-        }));
-
-        String[] labels = new String[devices.size()];
-        for (int i = 0; i < devices.size(); i++) {
-            BluetoothDevice d = devices.get(i);
-            String n = d.getName();
-            String display = (n == null || n.isEmpty()) ? d.getAddress() : n;
-            labels[i] = alreadySaved.contains(d.getAddress().toUpperCase(Locale.US))
-                    ? display + "  (Added)"
-                    : display;
+        if (phones.isEmpty()) {
+            TextView none = kit.body(others.isEmpty()
+                    ? "Nothing is paired yet. Pair your other phone in Bluetooth settings first."
+                    : "No paired phones found. If yours is listed as another device, pick it below.",
+                    R.color.on_surface_variant);
+            none.setPadding(kit.dp(20), 0, kit.dp(20), kit.dp(8));
+            list.addView(none, kit.fullWidth(0));
         }
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Choose a paired phone")
-                .setItems(labels, (d, which) -> {
-                    BluetoothDevice chosen = devices.get(which);
-                    String name = chosen.getName();
-                    if (name == null || name.isEmpty()) name = chosen.getAddress();
-                    showEditPeerDialog(new HotspotPeerStore.Peer(name, chosen.getAddress(), name, ""));
-                })
-                .setNeutralButton("Bluetooth", (d, w) ->
-                        startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
-                .setNegativeButton("Cancel", null)
-                .show();
+        if (!others.isEmpty()) {
+            LinearLayout otherList = kit.column();
+            for (BluetoothDevice d : others) {
+                otherList.addView(deviceRow(sheet, d, R.drawable.ic_bluetooth), kit.fullWidth(0));
+            }
+            boolean open = phones.isEmpty();
+            otherList.setVisibility(open ? View.VISIBLE : View.GONE);
+            list.addView(disclosure("Other Bluetooth devices", 20, open, otherList, isOpen -> {}),
+                    kit.fullWidth(0));
+            list.addView(otherList, kit.fullWidth(0));
+        }
+        LinearLayout.LayoutParams pairLp = kit.fullWidth(8);
+        pairLp.setMarginStart(kit.dp(20));
+        pairLp.setMarginEnd(kit.dp(20));
+        list.addView(kit.button("Pair a new phone", UiKit.Style.TONAL, v -> {
+            sheet.dismiss();
+            openBluetoothSettings();
+        }), pairLp);
+        showSheet(sheet, list);
     }
 
-    private void showEditPeerDialog(HotspotPeerStore.Peer initial) {
-        ScrollView scroller = new ScrollView(this);
-        LinearLayout form = col();
-        form.setPadding(dp(22), dp(12), dp(22), dp(4));
+    @SuppressLint("MissingPermission") // Only reached with BLUETOOTH_CONNECT granted.
+    private static String deviceName(BluetoothDevice d) {
+        String name = d.getName();
+        return TextUtils.isEmpty(name) ? d.getAddress() : name;
+    }
 
-        TextInputLayout nameLayout = textField("Phone name", initial.name, null);
-        TextInputLayout ssidLayout = textField("Hotspot Wi-Fi name (optional)", initial.ssid,
-                "Helps your phone auto-join faster once woken");
-        TextInputLayout passLayout = textField("Hotspot password (optional)", initial.password,
-                "Leave blank if this phone already saved the password");
+    private View deviceRow(BottomSheetDialog sheet, BluetoothDevice device, int iconRes) {
+        String deviceName = deviceName(device);
+        HotspotPeerStore.Peer saved = findPeer(device.getAddress());
+        return sheetRow(iconRes, saved != null ? saved.name : deviceName,
+                saved != null ? "Added. Tap to edit" : null,
+                saved != null ? R.drawable.ic_check : 0, 56, () -> {
+                    sheet.dismiss();
+                    // An added phone opens with everything saved, so Save can't blank its password.
+                    showEditPhoneDialog(saved != null ? saved : new HotspotPeerStore.Peer(
+                            deviceName, device.getAddress(), deviceName, ""), saved == null);
+                });
+    }
 
-        form.addView(nameLayout, margins(0, 0, 0, 10));
-        form.addView(ssidLayout, margins(0, 0, 0, 10));
-        form.addView(passLayout, matchWrap());
-        scroller.addView(form);
+    private void showEditPhoneDialog(HotspotPeerStore.Peer peer, boolean adding) {
+        LinearLayout form = dialogForm();
+        TextInputLayout name = textField("Name", peer.name, null);
+        TextInputLayout ssid = textField("Hotspot Wi-Fi name (optional)", peer.ssid,
+                "Lets this phone join by itself after waking it");
+        TextInputLayout password = textField("Hotspot password (optional)", "",
+                "Leave blank if this phone already knows it");
+        EditText passwordEdit = password.getEditText();
+        passwordEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passwordEdit.setText(peer.password);
+        passwordEdit.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        password.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
+        form.addView(name, kit.fullWidth(4));
+        form.addView(ssid, kit.fullWidth(10));
+        form.addView(password, kit.fullWidth(10));
 
-        new MaterialAlertDialogBuilder(this)
-                .setTitle(initial.name.isEmpty() ? "Phone details" : initial.name)
-                .setView(scroller)
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle(adding ? "Add " + peer.name : "Edit " + peer.name)
+                .setView(scrolling(form))
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", (d, w) -> {
-                    String n = fieldText(nameLayout);
-                    if (n.isEmpty()) n = initial.name;
-                    HotspotPeerStore.savePeer(this, new HotspotPeerStore.Peer(
-                            n,
-                            initial.btAddress,
-                            fieldText(ssidLayout),
-                            fieldText(passLayout)));
-                    refreshPeersUi();
-                    pollAllPeerStatuses(false);
-                    showFeedback("Saved " + n + ".", true, false);
+                .setPositiveButton(adding ? "Add" : "Save", null)
+                .create();
+        showValidated(dialog, () -> {
+            String newName = fieldText(name).trim();
+            String newSsid = fieldText(ssid).trim();
+            String newPassword = fieldText(password);
+            name.setError(newName.isEmpty() ? "Enter a name" : null);
+            ssid.setError(UiKit.ssidError(newSsid));
+            password.setError(UiKit.passwordError(newPassword));
+            if (focusFirstError(name, ssid, password)) return false;
+            HotspotPeerStore.savePeer(this, new HotspotPeerStore.Peer(
+                    newName, peer.btAddress, newSsid, newPassword));
+            refreshPeers();
+            pollPeers();
+            showFeedback((adding ? "Added " : "Saved ") + newName, false);
+            return true;
+        });
+    }
+
+    // ── Sender ──
+
+    private View buildSenderSection(boolean titled) {
+        LinearLayout section = kit.column();
+        if (titled) {
+            section.addView(kit.heading("Share this phone", 17f, UiKit.SEMIBOLD), kit.fullWidth(0));
+        }
+        section.addView(buildHostPanel(), kit.fullWidth(titled ? 10 : 0));
+        planCard = kit.card();
+        section.addView(planCard, kit.fullWidth(12));
+        if (isSamsungDevice() || isRoutinesInstalled()) {
+            routineCard = kit.card();
+            section.addView(routineCard, kit.fullWidth(12));
+            rebuildRoutineCard();
+        } else {
+            section.addView(kit.text("Turning the hotspot on needs an automation that reacts to "
+                    + "AutoHotspot's HOTSPOT_ON notification. Samsung phones have one built in: "
+                    + "Modes and Routines.", 13f, R.color.on_surface_variant, UiKit.REGULAR),
+                    kit.fullWidth(12));
+        }
+        return section;
+    }
+
+    private View buildHostPanel() {
+        hostPanel = kit.column();
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.dp(88));
+        int pad = kit.cardPadDp();
+        row.setPadding(kit.dp(pad), kit.dp(12), kit.dp(pad), kit.dp(12));
+        row.setBackground(kit.ripple(null, kit.cardRadius()));
+        hostIcon = kit.icon(R.drawable.ic_hotspot_tile, R.color.on_surface_variant);
+        if (!kit.compact) row.addView(hostIcon, kit.square(28, 0));
+        LinearLayout copy = kit.column();
+        copy.addView(kit.text("Remote wake", 18f, R.color.on_surface, UiKit.BOLD), kit.fullWidth(0));
+        hostStatus = kit.body("", R.color.on_surface_variant);
+        copy.addView(hostStatus, kit.fullWidth(2));
+        row.addView(copy, kit.weighted(1f, kit.compact ? 0 : 14));
+
+        hostSwitch = new MaterialSwitch(this);
+        hostSwitch.setClickable(false); // The whole row is the control.
+        hostSwitch.setFocusable(false);
+        hostSwitch.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        hostSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (bindingHost) return;
+            UiKit.toggle(b, checked);
+            setHostEnabled(checked);
+        });
+        row.addView(hostSwitch, kit.wrap(12));
+        row.setOnClickListener(v -> hostSwitch.toggle());
+        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(android.widget.Switch.class.getName());
+                info.setCheckable(true);
+                info.setChecked(HotspotPeerStore.isHostEnabled(MainActivity.this));
+            }
+        });
+        hostPanel.addView(row, kit.fullWidth(0));
+
+        hostFix = kit.button("", UiKit.Style.WARNING, v -> {
+            if (hostState() == HostState.BLUETOOTH_OFF) openBluetoothSettings();
+            else requestMissingPermissions();
+        });
+        LinearLayout.LayoutParams fixLp = kit.fullWidth(0);
+        fixLp.setMargins(kit.dp(pad), 0, kit.dp(pad), kit.dp(pad));
+        hostPanel.addView(hostFix, fixLp);
+        return hostPanel;
+    }
+
+    private void setHostEnabled(boolean enabled) {
+        HotspotPeerStore.setHostEnabled(this, enabled);
+        if (enabled) {
+            startHostServiceIfAllowed();
+            requestMissingPermissions();
+        } else {
+            HotspotHostService.stop(this);
+        }
+        refreshHost();
+    }
+
+    private void refreshHost() {
+        if (hostPanel == null) return;
+        HostState state = hostState();
+        bindingHost = true;
+        hostSwitch.setChecked(state != HostState.OFF);
+        bindingHost = false;
+
+        int bg = R.color.surface_card;
+        int fg = R.color.on_surface_variant;
+        String text = "Off. Turn on so paired phones can wake this hotspot.";
+        if (state == HostState.READY) {
+            bg = R.color.success_container;
+            fg = R.color.success;
+            text = "Ready. Paired phones can wake this hotspot.";
+        } else if (state != HostState.OFF) {
+            bg = R.color.warning_container;
+            fg = R.color.warning;
+            text = state == HostState.BLUETOOTH_OFF ? "Bluetooth is off" : "Permission needed";
+        }
+        hostPanel.setBackground(state == HostState.OFF
+                ? kit.cardShape(bg, kit.cardRadius()) : kit.shape(bg, kit.cardRadius()));
+        kit.setIcon(hostIcon, R.drawable.ic_hotspot_tile, fg);
+        if (!TextUtils.equals(hostStatus.getText(), text)) hostStatus.setText(text);
+        hostStatus.setTextColor(kit.c(fg));
+        boolean broken = state == HostState.BLUETOOTH_OFF || state == HostState.PERMISSION_NEEDED;
+        // In Both mode the banner at the top of the screen already offers the same fix.
+        hostFix.setVisibility(broken && !isReceiver() ? View.VISIBLE : View.GONE);
+        hostFix.setText(fixLabel(state == HostState.PERMISSION_NEEDED));
+    }
+
+    // ── Data plan ──
+
+    private void refreshPlan() {
+        if (planCard == null) return;
+        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(this);
+        if (!cfg.enabled || cfg.totalGb <= 0.0) {
+            if (!"setup".equals(planShape)) buildPlanSetup();
+            planShape = "setup";
+            return;
+        }
+        HotspotProtocol.HostStatus status = DataPlanTracker.buildLiveStatus(this, "");
+        // Rebuild only when the card's structure changes, so the gauge can animate between values.
+        String shape = status.usageAccessGranted ? "live" : usageRequested ? "blocked" : "no-access";
+        if (!shape.equals(planShape)) buildPlanHero(status.usageAccessGranted);
+        planShape = shape;
+        planBinder.accept(status);
+    }
+
+    private void buildPlanSetup() {
+        planCard.removeAllViews();
+        planCard.addView(kit.text("Mobile data", 17f, R.color.on_surface, UiKit.SEMIBOLD), kit.fullWidth(0));
+        planCard.addView(kit.body("Track the GB left on this SIM and show it on your other phones.",
+                R.color.on_surface_variant), kit.fullWidth(4));
+        planCard.addView(kit.button("Set up data plan", UiKit.Style.TONAL, v -> showPlanDialog()),
+                kit.fullWidth(14));
+    }
+
+    private void buildPlanHero(boolean usageOk) {
+        planCard.removeAllViews();
+        planCard.addView(kit.text("Mobile data", 17f, R.color.on_surface, UiKit.SEMIBOLD), kit.fullWidth(0));
+
+        LinearLayout numbers = kit.baselineRow();
+        TextView hero = kit.hero(kit.compact ? 42f : 56f, -0.03f);
+        numbers.addView(hero, kit.wrap(0));
+        TextView of = kit.number("", kit.compact ? 14f : 16f, R.color.on_surface_variant, UiKit.MEDIUM);
+        of.setMaxLines(2);
+        numbers.addView(of, kit.weighted(1f, 8));
+        planCard.addView(numbers, kit.fullWidth(8));
+
+        planGauge = new DataGaugeView(this, kit.dp(14));
+        planCard.addView(planGauge, kit.fullWidth(12));
+
+        TextView days = kit.number("", 14f, R.color.on_surface, UiKit.SEMIBOLD);
+        TextView renews = kit.number("", 14f, R.color.on_surface_variant, UiKit.REGULAR);
+        LinearLayout cycle = kit.largeText ? kit.column() : kit.row();
+        cycle.addView(days, kit.largeText ? kit.fullWidth(0) : kit.weighted(1f, 0));
+        cycle.addView(renews, kit.largeText ? kit.fullWidth(2) : kit.wrap(8));
+        planCard.addView(cycle, kit.fullWidth(10));
+        TextView detail = kit.number("", 14f, R.color.on_surface_variant, UiKit.REGULAR);
+        planCard.addView(detail, kit.fullWidth(4));
+
+        if (!usageOk) planCard.addView(buildUsageAccessBanner(), kit.fullWidth(12));
+
+        MaterialButton sync = kit.button("Sync GB", UiKit.Style.TONAL, v -> showSyncDialog());
+        MaterialButton details = kit.button("Plan details", UiKit.Style.NEUTRAL, v -> showPlanDialog());
+        planCard.addView(kit.buttonPair(sync, 1f, details, 1f), kit.fullWidth(14));
+
+        planBinder = s -> {
+            long now = System.currentTimeMillis();
+            DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(this);
+            DataPlanTracker.CycleSnapshot snapshot = DataPlanTracker.computeCycle(cfg, now);
+            PeerUiModel.Tone tone = usageOk ? PeerUiModel.dataTone(s.remainingGb, s.totalGb)
+                    : PeerUiModel.Tone.NEUTRAL;
+            // After a renewal the number is the assumed full allowance, not something synced.
+            boolean atRenewal = snapshot.effectiveAnchorTimeMs
+                    == snapshot.nextRenewalMs - cfg.cycleDays * DataPlanTracker.DAY_MS;
+            hero.setText(PeerUiModel.formatGb(s.remainingGb));
+            hero.setTextColor(kit.c(PeerCardView.toneText(tone)));
+            hero.setContentDescription(PeerUiModel.formatGb(s.remainingGb) + " gigabytes");
+            of.setText(usageOk ? "of " + PeerUiModel.trimZero(s.totalGb) + " GB left"
+                    : (atRenewal ? "GB at renewal · " : "GB at last sync · ") + PeerUiModel.ago(now - snapshot.effectiveAnchorTimeMs));
+            planGauge.setData(s.remainingFraction(), kit.c(PeerCardView.gaugeColor(tone)),
+                    PeerUiModel.gaugeDescription(s.remainingGb, s.totalGb));
+            planGauge.setPaceMarker(usageOk ? s.daysLeft / (float) s.cycleDays : -1f);
+            days.setText(s.daysLeft == 1 ? "1 day left" : s.daysLeft + " days left");
+            renews.setText("Renews " + DateUtils.formatDateTime(this, snapshot.nextRenewalMs,
+                    DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_MONTH
+                            | DateUtils.FORMAT_NO_YEAR));
+            UiKit.setTextOrGone(detail, usageOk && s.daysLeft > 0
+                    ? "About " + PeerUiModel.formatGb(s.remainingGb / s.daysLeft)
+                    + " GB/day until then" : "");
+        };
+    }
+
+    private View buildUsageAccessBanner() {
+        LinearLayout banner = kit.column();
+        banner.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+        banner.setBackground(kit.shape(R.color.warning_container, 16));
+        LinearLayout top = kit.row();
+        top.addView(kit.icon(R.drawable.ic_warning, R.color.warning), kit.square(20, 0));
+        top.addView(kit.text("Usage Access is off", 14f, R.color.warning, UiKit.SEMIBOLD),
+                kit.weighted(1f, 8));
+        banner.addView(top, kit.fullWidth(0));
+        banner.addView(kit.text("Without it, GB left can't update as you use data.", 13f,
+                R.color.on_surface, UiKit.REGULAR), kit.fullWidth(2));
+        banner.addView(kit.button("Allow Usage Access", UiKit.Style.WARNING, v -> openUsageAccess()),
+                kit.fullWidth(10));
+        if (usageRequested) {
+            banner.addView(kit.text("Switch greyed out?", 14f, R.color.warning, UiKit.SEMIBOLD),
+                    kit.fullWidth(12));
+            banner.addView(kit.text("Open App info, tap ⋮ → Allow restricted settings, then try again.",
+                    13f, R.color.on_surface, UiKit.REGULAR), kit.fullWidth(2));
+            MaterialButton info = kit.button("Open App info", UiKit.Style.NEUTRAL, v -> openAppInfo());
+            banner.addView(info, kit.fullWidth(10));
+        }
+        return banner;
+    }
+
+    private void openUsageAccess() {
+        usageRequested = true;
+        try {
+            startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)));
+        } catch (RuntimeException e) {
+            open(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+        }
+    }
+
+    private void showSyncDialog() {
+        HotspotProtocol.HostStatus now = DataPlanTracker.buildLiveStatus(this, "");
+        LinearLayout form = dialogForm();
+        TextInputLayout gb = numberField("GB left", PeerUiModel.trimZero(now.remainingGb),
+                "Copy it from your carrier's app. Your renewal date stays the same.", true);
+        form.addView(gb, kit.fullWidth(4));
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("Sync GB left")
+                .setView(scrolling(form))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Sync", null)
+                .create();
+        showValidated(dialog, () -> {
+            double value = UiKit.parseDecimal(fieldText(gb));
+            gb.setError(remainingError(value));
+            if (focusFirstError(gb)) return false;
+            DataPlanTracker.syncRemaining(this, value, System.currentTimeMillis());
+            refreshPlan();
+            return true;
+        });
+        gb.getEditText().selectAll();
+    }
+
+    /** More than the plan size is fine: carriers add bonus and carried-over GB. */
+    private static String remainingError(double value) {
+        return Double.isNaN(value) ? "Enter a number, like 64.2" : null;
+    }
+
+    private void showPlanDialog() {
+        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(this);
+        boolean existing = cfg.enabled && cfg.totalGb > 0.0;
+        HotspotProtocol.HostStatus live = DataPlanTracker.buildLiveStatus(this, "");
+
+        LinearLayout form = dialogForm();
+        TextInputLayout total = numberField("Plan size (GB)",
+                cfg.totalGb > 0.0 ? PeerUiModel.trimZero(cfg.totalGb) : "",
+                "What you get each renewal", true);
+        TextInputLayout left = numberField("GB left now",
+                existing ? PeerUiModel.trimZero(live.remainingGb) : "",
+                "From your carrier's app", true);
+        TextInputLayout days = numberField("Days until renewal",
+                existing ? String.valueOf(live.daysLeft) : "", null, false);
+        TextInputLayout cycle = numberField("Cycle length (days)",
+                String.valueOf(cfg.cycleDays), "Vodafone Prepago renews every 28 days", false);
+        form.addView(total, kit.fullWidth(4));
+        form.addView(left, kit.fullWidth(10));
+        form.addView(days, kit.fullWidth(10));
+        form.addView(cycle, kit.fullWidth(10));
+
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
+                .setTitle(existing ? "Plan details" : "Set up data plan")
+                .setView(scrolling(form))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", null);
+        if (existing) {
+            builder.setNeutralButton("Stop tracking", (d, w) -> confirmStopTracking());
+        }
+        showValidated(builder.create(), () -> {
+            double totalGb = UiKit.parseDecimal(fieldText(total));
+            double leftGb = UiKit.parseDecimal(fieldText(left));
+            double cycleDays = UiKit.parseDecimal(fieldText(cycle));
+            double daysLeft = UiKit.parseDecimal(fieldText(days));
+            boolean totalOk = totalGb >= 0.1;
+            boolean cycleOk = cycleDays >= 1 && cycleDays <= 365;
+            total.setError(totalOk ? null : "Enter your plan size in GB");
+            left.setError(remainingError(leftGb));
+            cycle.setError(cycleOk ? null : "Enter 1 to 365 days");
+            int maxDays = cycleOk ? (int) cycleDays : 365;
+            days.setError(daysLeft >= 1 && daysLeft <= maxDays ? null
+                    : "Enter 1 to " + maxDays + " days");
+            if (focusFirstError(total, left, days, cycle)) return false;
+            long now = System.currentTimeMillis();
+            if (existing && (int) daysLeft == live.daysLeft) {
+                // "Days left" is rounded up, so re-deriving the renewal from an unchanged value
+                // would push it later.
+                DataPlanTracker.updateKeepingRenewal(this, totalGb, leftGb, (int) cycleDays, now);
+            } else {
+                DataPlanTracker.saveConfig(this, totalGb, leftGb, (int) daysLeft, (int) cycleDays, now);
+            }
+            refreshPlan();
+            showFeedback("Data plan saved", false);
+            return true;
+        });
+    }
+
+    private void confirmStopTracking() {
+        show(new MaterialAlertDialogBuilder(this)
+                .setTitle("Stop tracking data?")
+                .setMessage("Your other phones will no longer see the GB left on this one.")
+                .setNegativeButton("Keep tracking", null)
+                .setPositiveButton("Stop tracking", (d, w) -> {
+                    DataPlanTracker.clearConfig(this);
+                    refreshPlan();
                 })
-                .show();
+                .create());
+    }
+
+    // ── Samsung Routine ──
+
+    private void rebuildRoutineCard() {
+        boolean verified = UiPrefs.isRoutineVerified(this);
+        routineCard.removeAllViews();
+        routineCard.setPadding(0, kit.dp(4), 0, kit.dp(4));
+        int pad = kit.cardPadDp();
+
+        LinearLayout body = kit.column();
+        body.setPadding(kit.dp(pad), 0, kit.dp(pad), kit.dp(pad - 4));
+        body.setVisibility(routineOpen ? View.VISIBLE : View.GONE);
+        routineCard.addView(disclosure(verified ? "Samsung Routine works" : "Set up the Samsung Routine",
+                pad, routineOpen, body, open -> routineOpen = open), kit.fullWidth(0));
+        routineCard.addView(body, kit.fullWidth(0));
+
+        body.addView(kit.body("A Routine turns Mobile Hotspot on when AutoHotspot posts a notification.",
+                R.color.on_surface_variant), kit.fullWidth(0));
+        body.addView(step(1, "In Modes and Routines, open Routines and tap +"), kit.fullWidth(12));
+        body.addView(step(2, "If: Notification received from AutoHotspot, with this keyword"),
+                kit.fullWidth(10));
+        body.addView(copyRow(HotspotProtocol.CMD_ON), kit.fullWidth(8));
+        body.addView(step(3, "Then: Connections, Mobile Hotspot, On"), kit.fullWidth(12));
+
+        LinearLayout off = kit.column();
+        off.setVisibility(offKeywordOpen ? View.VISIBLE : View.GONE);
+        off.addView(kit.body("Add a second Routine with this keyword that sets Mobile Hotspot to Off.",
+                R.color.on_surface_variant), kit.fullWidth(0));
+        off.addView(copyRow(HotspotProtocol.CMD_OFF), kit.fullWidth(8));
+        body.addView(disclosure("Turn off remotely too (optional)", 0, offKeywordOpen, off,
+                open -> offKeywordOpen = open), kit.fullWidth(6));
+        body.addView(off, kit.fullWidth(0));
+
+        MaterialButton openRoutines = kit.button("Open Routines", UiKit.Style.TONAL, v -> openRoutines());
+        MaterialButton test = kit.button("Test hotspot", UiKit.Style.NEUTRAL, v -> testHotspot());
+        body.addView(kit.buttonPair(openRoutines, 1f, test, 1f), kit.fullWidth(14));
+
+        if (awaitingVerify) {
+            LinearLayout ask = kit.column();
+            ask.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+            ask.setBackground(kit.shape(R.color.surface_high, 16));
+            TextView question = kit.text("Did Mobile Hotspot turn on?", 15f, R.color.on_surface,
+                    UiKit.SEMIBOLD);
+            question.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            ask.addView(question, kit.fullWidth(0));
+            ask.addView(kit.buttonPair(
+                    kit.button("Yes", UiKit.Style.FILLED, v -> onTestAnswered(true)), 1f,
+                    kit.button("No", UiKit.Style.NEUTRAL, v -> onTestAnswered(false)), 1f),
+                    kit.fullWidth(10));
+            body.addView(ask, kit.fullWidth(12));
+        } else if (testFailed) {
+            TextView tip = kit.text("Check that the Routine is on, listens to AutoHotspot, and uses "
+                    + "HOTSPOT_ON exactly as the keyword. Then test again.", 13f,
+                    R.color.on_surface, UiKit.REGULAR);
+            tip.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+            tip.setBackground(kit.shape(R.color.warning_container, 16));
+            tip.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(tip, kit.fullWidth(12));
+        }
+    }
+
+    private void testHotspot() {
+        // Without notification access the trigger is dropped silently and the test can't work.
+        if (notificationsBlocked()) {
+            requestMissingPermissions();
+            return;
+        }
+        HotspotHostService.postTriggerNotification(this, HotspotProtocol.CMD_ON, "Test");
+        awaitingVerify = true;
+        testFailed = false;
+        rebuildRoutineCard();
+    }
+
+    private void onTestAnswered(boolean worked) {
+        awaitingVerify = false;
+        testFailed = !worked;
+        UiPrefs.setRoutineVerified(this, worked);
+        routineOpen = !worked;
+        rebuildRoutineCard();
+        UiKit.result(routineCard, worked);
+    }
+
+    private void openRoutines() {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(SAMSUNG_ROUTINES_PKG);
+        if (launch != null) {
+            open(launch);
+        } else {
+            open(new Intent(Settings.ACTION_SETTINGS));
+        }
+    }
+
+    private View step(int number, String text) {
+        LinearLayout row = kit.row();
+        row.setGravity(Gravity.TOP);
+        row.setBaselineAligned(false);
+        TextView badge = kit.number(String.valueOf(number), 13f, R.color.on_surface, UiKit.SEMIBOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(kit.shape(R.color.surface_high, 12));
+        badge.setMinHeight(kit.dp(24));
+        badge.setMinWidth(kit.dp(24));
+        row.addView(badge, kit.wrap(0));
+        TextView body = kit.body(text, R.color.on_surface);
+        body.setMinHeight(kit.dp(24));
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(body, kit.weighted(1f, 10));
+        return row;
+    }
+
+    private View copyRow(String keyword) {
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.dp(48));
+        row.setPaddingRelative(kit.dp(14), 0, kit.dp(14), 0);
+        row.setBackground(kit.ripple(kit.shape(R.color.surface_high, 14), 14));
+        TextView code = kit.text(keyword, 15f, R.color.on_surface, UiKit.SEMIBOLD);
+        code.setTypeface(android.graphics.Typeface.MONOSPACE);
+        row.addView(code, kit.weighted(1f, 0));
+        ImageView icon = kit.icon(R.drawable.ic_copy, R.color.on_surface_variant);
+        row.addView(icon, kit.square(20, 8));
+        row.setContentDescription("Copy keyword " + keyword);
+        asButton(row);
+        Runnable restore = () -> {
+            kit.setIcon(icon, R.drawable.ic_copy, R.color.on_surface_variant);
+            row.setStateDescription(null);
+        };
+        row.setOnClickListener(v -> {
+            UiKit.tick(v);
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            if (cm == null) return;
+            cm.setPrimaryClip(ClipData.newPlainText("AutoHotspot keyword", keyword));
+            kit.setIcon(icon, R.drawable.ic_check, R.color.success);
+            row.setStateDescription("Copied");
+            row.removeCallbacks(restore);
+            row.postDelayed(restore, COPY_CONFIRM_MS);
+        });
+        return row;
+    }
+
+    // ── Shared pieces ──
+
+    private FrameLayout iconBadge(int iconRes, int sizeDp, int bgRes, int fgRes) {
+        FrameLayout box = new FrameLayout(this);
+        box.setBackground(kit.shape(bgRes, sizeDp / 2f));
+        int icon = kit.dp(sizeDp / 2f);
+        box.addView(kit.icon(iconRes, fgRes), new FrameLayout.LayoutParams(icon, icon, Gravity.CENTER));
+        return box;
+    }
+
+    /** A 48dp row whose chevron shows and hides {@code content}. */
+    private View disclosure(String title, int padDp, boolean open, View content, Consumer<Boolean> onToggle) {
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.dp(48));
+        row.setPadding(kit.dp(padDp), kit.dp(4), kit.dp(padDp), kit.dp(4));
+        row.setBackground(kit.ripple(null, 12));
+        TextView label = kit.text(title, padDp == 0 ? 14f : 17f, R.color.on_surface, UiKit.SEMIBOLD);
+        row.addView(label, kit.weighted(1f, 0));
+        ImageView chevron = kit.icon(R.drawable.ic_chevron_down, R.color.on_surface_variant);
+        chevron.setRotation(open ? 180f : 0f);
+        row.addView(chevron, kit.square(24, 8));
+        row.setStateDescription(open ? "Expanded" : "Collapsed");
+        asButton(row);
+        row.setOnClickListener(v -> {
+            boolean nowOpen = content.getVisibility() != View.VISIBLE;
+            UiKit.tick(v);
+            content.setVisibility(nowOpen ? View.VISIBLE : View.GONE);
+            chevron.animate().rotation(nowOpen ? 180f : 0f).setDuration(180).start();
+            row.setStateDescription(nowOpen ? "Expanded" : "Collapsed");
+            onToggle.accept(nowOpen);
+        });
+        return row;
+    }
+
+    private static void asButton(View v) {
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Button.class.getName());
+            }
+        });
+    }
+
+    private LinearLayout sheetList(String title) {
+        LinearLayout list = kit.column();
+        list.setPadding(0, kit.dp(20), 0, kit.dp(16));
+        TextView heading = kit.heading(title, 20f, UiKit.BOLD);
+        heading.setPadding(kit.dp(20), 0, kit.dp(20), kit.dp(8));
+        list.addView(heading, kit.fullWidth(0));
+        return list;
+    }
+
+    private View sheetRow(int iconRes, String title, String subtitle, int endIconRes, int minHeightDp,
+                          Runnable action) {
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.dp(minHeightDp));
+        row.setPadding(kit.dp(20), kit.dp(8), kit.dp(20), kit.dp(8));
+        row.setBackground(kit.ripple(null, 0));
+        row.addView(kit.icon(iconRes, R.color.on_surface_variant), kit.square(24, 0));
+        LinearLayout copy = kit.column();
+        copy.addView(kit.text(title, 16f, R.color.on_surface, UiKit.SEMIBOLD), kit.fullWidth(0));
+        if (subtitle != null) {
+            copy.addView(kit.text(subtitle, 13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(1));
+        }
+        row.addView(copy, kit.weighted(1f, 16));
+        if (endIconRes != 0) {
+            row.addView(kit.icon(endIconRes, R.color.primary), kit.square(24, 12));
+        }
+        asButton(row);
+        row.setOnClickListener(v -> {
+            UiKit.tick(v);
+            action.run();
+        });
+        return row;
+    }
+
+    private void showSheet(BottomSheetDialog sheet, View content) {
+        NestedScrollView scroller = new NestedScrollView(this);
+        scroller.addView(content);
+        sheet.setContentView(scroller);
+        BottomSheetBehavior<FrameLayout> behavior = sheet.getBehavior();
+        behavior.setMaxWidth(kit.dp(560));
+        behavior.setSkipCollapsed(true);
+        behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
+        show(sheet);
+    }
+
+    private void show(Dialog dialog) {
+        dialogs.removeIf(d -> !d.isShowing());
+        dialogs.add(dialog);
+        dialog.show();
+    }
+
+    private interface Submit {
+        /** Returns true once saved; false keeps the dialog open with its inline errors. */
+        boolean run();
+    }
+
+    private void showValidated(AlertDialog dialog, Submit submit) {
+        show(dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            if (submit.run()) {
+                UiKit.result(v, true);
+                dialog.dismiss();
+            } else {
+                UiKit.result(v, false);
+            }
+        });
+    }
+
+    private LinearLayout dialogForm() {
+        LinearLayout form = kit.column();
+        form.setPadding(kit.dp(24), kit.dp(8), kit.dp(24), kit.dp(4));
+        return form;
+    }
+
+    private ScrollView scrolling(View form) {
+        ScrollView s = new ScrollView(this);
+        s.addView(form);
+        return s;
     }
 
     private TextInputLayout textField(String hint, String value, String helper) {
         TextInputLayout til = new TextInputLayout(this, null,
                 com.google.android.material.R.attr.textInputOutlinedStyle);
         til.setBoxBackgroundMode(TextInputLayout.BOX_BACKGROUND_OUTLINE);
-        til.setBoxCornerRadii(dp(14), dp(14), dp(14), dp(14));
+        til.setBoxCornerRadii(kit.dp(14), kit.dp(14), kit.dp(14), kit.dp(14));
         til.setHint(hint);
-        if (helper != null) {
-            til.setHelperText(helper);
-            til.setHelperTextEnabled(true);
-        }
-        TextInputEditText et = new TextInputEditText(til.getContext());
-        et.setText(value);
-        et.setSingleLine(true);
-        til.addView(et);
+        if (helper != null) til.setHelperText(helper);
+        TextInputEditText edit = new TextInputEditText(til.getContext());
+        edit.setSingleLine(true);
+        edit.setText(value);
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (til.getError() != null) til.setError(null);
+            }
+        });
+        til.addView(edit);
         return til;
     }
 
-    private String fieldText(TextInputLayout til) {
-        if (til.getEditText() == null || til.getEditText().getText() == null) return "";
-        return til.getEditText().getText().toString().trim();
+    private TextInputLayout numberField(String hint, String value, String helper, boolean decimal) {
+        TextInputLayout til = textField(hint, value, helper);
+        EditText edit = til.getEditText();
+        // Android's decimal keyboard rejects the comma, which is the decimal key in Spanish.
+        edit.setKeyListener(DigitsKeyListener.getInstance(decimal ? "0123456789.," : "0123456789"));
+        edit.setRawInputType(InputType.TYPE_CLASS_NUMBER
+                | (decimal ? InputType.TYPE_NUMBER_FLAG_DECIMAL : 0));
+        edit.setFontFeatureSettings("tnum");
+        return til;
     }
 
-    private void openSamsungRoutines() {
-        try {
-            Intent i = getPackageManager().getLaunchIntentForPackage(SAMSUNG_ROUTINES_PKG);
-            if (i != null) {
-                startActivity(i);
-                return;
-            }
-        } catch (Throwable ignored) {}
-        startActivity(new Intent(Settings.ACTION_SETTINGS));
+    private static String fieldText(TextInputLayout til) {
+        return til.getEditText().getText().toString();
     }
 
-    private void requestAddTile() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                StatusBarManager sbm = getSystemService(StatusBarManager.class);
-                if (sbm != null) {
-                    sbm.requestAddTileService(
-                            new ComponentName(this, AutoHotspotTileService.class),
-                            "Auto Hotspot",
-                            Icon.createWithResource(this, R.drawable.ic_hotspot_tile),
-                            getMainExecutor(),
-                            result -> {
-                                if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED) {
-                                    showFeedback("Added Auto Hotspot to Quick Settings.", true, false);
-                                }
-                            });
-                    return;
-                }
-            } catch (Throwable ignored) {}
-        }
-        Toast.makeText(this, "Swipe down Quick Settings → Edit to add Auto Hotspot.", Toast.LENGTH_LONG).show();
-    }
-
-    private LinearLayout stepRow(String number, String text) {
-        LinearLayout r = row(Gravity.TOP);
-        TextView num = txt(number, 11.5f, c(R.color.on_primary_container), Typeface.BOLD);
-        num.setGravity(Gravity.CENTER);
-        num.setBackground(pillBg(c(R.color.primary_container), 11));
-        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(dp(22), dp(22));
-        nlp.setMarginEnd(dp(10));
-        nlp.topMargin = dp(1);
-        r.addView(num, nlp);
-
-        TextView body = txt(text, 13f, c(R.color.on_surface), Typeface.NORMAL);
-        body.setLineSpacing(dp(1.5f), 1.15f);
-        r.addView(body, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return r;
-    }
-
-    private View copyChip(String keyword, String label) {
-        LinearLayout chip = row(Gravity.CENTER_VERTICAL);
-        chip.setPadding(dp(11), dp(7), dp(11), dp(7));
-        chip.setBackground(rippleBg(c(R.color.surface_card), c(R.color.primary_container), 12));
-        chip.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
-            ClipboardManager cm = getSystemService(ClipboardManager.class);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("AutoHotspot keyword", keyword));
-            }
-            showFeedback("Copied \"" + keyword + "\" — paste it in your Routine.", true, false);
-        });
-
-        TextView code = txt(keyword, 12f, c(R.color.primary), Typeface.BOLD);
-        code.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        chip.addView(code);
-
-        ImageView copyIcon = new ImageView(this);
-        copyIcon.setImageResource(R.drawable.ic_copy);
-        copyIcon.setColorFilter(c(R.color.on_surface_variant));
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(14), dp(14));
-        ilp.setMarginStart(dp(6));
-        chip.addView(copyIcon, ilp);
-        chip.setContentDescription("Copy " + keyword + " for " + label);
-        return chip;
-    }
-
-    private FrameLayout iconCircle(int drawableRes, int sizeDp, int iconDp, int bgColor, int fgColor, float radiusDp) {
-        FrameLayout box = new FrameLayout(this);
-        box.setBackground(pillBg(bgColor, radiusDp));
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(drawableRes);
-        iv.setColorFilter(fgColor);
-        box.addView(iv, new FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER));
-        return box;
-    }
-
-    private FrameLayout circleActionButton(int drawableRes, int bgColor, int fgColor,
-                                           String description, View.OnClickListener listener) {
-        FrameLayout box = new FrameLayout(this);
-        box.setBackground(rippleBg(bgColor, c(R.color.surface_subtle), 20));
-        box.setContentDescription(description);
-        box.setOnClickListener(listener);
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(drawableRes);
-        iv.setColorFilter(fgColor);
-        box.addView(iv, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-        return box;
-    }
-
-    private MaterialCardView card() {
-        MaterialCardView cv = new MaterialCardView(this);
-        cv.setCardBackgroundColor(c(R.color.surface_card));
-        cv.setRadius(dp(isCompactWidth ? 20 : 26));
-        cv.setCardElevation(0f);
-        int outline = c(R.color.outline);
-        cv.setStrokeColor(Color.argb(60, Color.red(outline), Color.green(outline), Color.blue(outline)));
-        cv.setStrokeWidth(Math.max(1, dp(0.75f)));
-        return cv;
-    }
-
-    private View hairline() {
-        View v = new View(this);
-        int outline = c(R.color.outline);
-        v.setBackgroundColor(Color.argb(56, Color.red(outline), Color.green(outline), Color.blue(outline)));
-        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.75f))));
-        return v;
-    }
-
-    private TextView txt(String s, float sp, int color, int style) {
-        TextView tv = new TextView(this);
-        tv.setText(s);
-        tv.setTextSize(sp);
-        tv.setTextColor(color);
-        tv.setTypeface(Typeface.create("sans-serif", style));
-        return tv;
-    }
-
-    private MaterialButton btn(String label, int bg, int fg) {
-        MaterialButton b = new MaterialButton(this);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextSize(13.5f);
-        b.setLetterSpacing(0f);
-        b.setCornerRadius(dp(20));
-        b.setInsetTop(0);
-        b.setInsetBottom(0);
-        b.setBackgroundTintList(ColorStateList.valueOf(bg));
-        b.setTextColor(fg);
-        b.setElevation(0f);
-        return b;
-    }
-
-    private GradientDrawable pillBg(int color, float radiusDp) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(color);
-        d.setCornerRadius(dp(radiusDp));
-        return d;
-    }
-
-    private Drawable rippleBg(int normalColor, int rippleColor, float radiusDp) {
-        GradientDrawable content = pillBg(normalColor, radiusDp);
-        GradientDrawable mask = pillBg(Color.WHITE, radiusDp);
-        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
-    }
-
-    private LinearLayout col() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        return l;
-    }
-
-    private LinearLayout row(int gravity) {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.HORIZONTAL);
-        l.setGravity(gravity);
-        return l;
-    }
-
-    private LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    }
-
-    private LinearLayout.LayoutParams margins(int l, int t, int r, int b) {
-        LinearLayout.LayoutParams lp = matchWrap();
-        lp.setMargins(dp(l), dp(t), dp(r), dp(b));
-        return lp;
-    }
-
-    private LinearLayout.LayoutParams heightMargins(int heightPx, int l, int t, int r, int b) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, heightPx);
-        lp.setMargins(dp(l), dp(t), dp(r), dp(b));
-        return lp;
-    }
-
-    private LinearLayout.LayoutParams wrapMargins(int l, int t, int r, int b) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(dp(l), dp(t), dp(r), dp(b));
-        return lp;
-    }
-
-    private int dataToneColor(HotspotProtocol.HostStatus status) {
-        if (status.remainingGb < 1.0 || status.remainingFraction() < 0.08) {
-            return c(R.color.error);
-        }
-        if (status.remainingFraction() < 0.22) {
-            return c(R.color.warning);
-        }
-        return c(R.color.success);
-    }
-
-    private String formatPeerTelemetry(HotspotProtocol.HostStatus s, boolean live) {
-        StringBuilder sb = new StringBuilder();
-        if (s.hasLivePlanData()) {
-            sb.append(s.formattedGbLeft()).append(" left");
-            if (s.daysLeft > 0) sb.append(" · ").append(s.daysLeft).append("d");
-        } else if (s.planEnabled && !s.usageAccessGranted) {
-            sb.append("Allow Usage Access on host");
-        }
-        if (s.batteryPct >= 0) {
-            if (sb.length() > 0) sb.append(" · ");
-            sb.append(s.batteryPct).append("%");
-            if (s.charging) sb.append("⚡");
-        }
-        if (!live && s.updatedAtMs > 0L) {
-            long ageMin = Math.max(0L, (System.currentTimeMillis() - s.updatedAtMs) / 60000L);
-            if (ageMin >= 1L) {
-                if (sb.length() > 0) sb.append(" · ");
-                sb.append(ageMin < 60L ? ageMin + "m ago" : (ageMin / 60L) + "h ago");
+    private static boolean focusFirstError(TextInputLayout... fields) {
+        for (TextInputLayout f : fields) {
+            if (f.getError() != null) {
+                f.requestFocus();
+                return true;
             }
         }
-        if (sb.length() == 0) {
-            return live ? "Nearby & ready" : "Paired via Bluetooth";
+        return false;
+    }
+
+    /** Column that fills its parent up to a maximum width. */
+    @SuppressLint("ViewConstructor")
+    private static final class MaxWidthColumn extends LinearLayout {
+        private final int maxWidthPx;
+
+        MaxWidthColumn(Context context, int maxWidthPx) {
+            super(context);
+            this.maxWidthPx = maxWidthPx;
+            setOrientation(VERTICAL);
         }
-        return sb.toString();
-    }
 
-    private View progressBar(double fraction, int fillColor, int heightDp) {
-        double clamped = Math.max(0.0, Math.min(1.0, fraction));
-        LinearLayout track = new LinearLayout(this);
-        track.setOrientation(LinearLayout.HORIZONTAL);
-        track.setBackground(pillBg(c(R.color.surface_subtle), heightDp / 2f));
-        track.setClipToOutline(true);
-        track.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
-
-        float fillWeight = (float) Math.max(0.02, clamped);
-        float restWeight = (float) Math.max(0.0, 1.0 - fillWeight);
-        View fill = new View(this);
-        fill.setBackground(pillBg(fillColor, heightDp / 2f));
-        track.addView(fill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fillWeight));
-        if (restWeight > 0.001f) {
-            View rest = new View(this);
-            track.addView(rest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, restWeight));
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int width = Math.min(MeasureSpec.getSize(widthMeasureSpec), maxWidthPx);
+            super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec);
         }
-        return track;
-    }
-
-    private static double parseDoubleOr(String raw, double fallback) {
-        if (raw == null || raw.trim().isEmpty()) return fallback;
-        try {
-            return Double.parseDouble(raw.trim().replace(',', '.'));
-        } catch (NumberFormatException ignored) {
-            return fallback;
-        }
-    }
-
-    private static String trimZero(double v) {
-        if (Math.abs(v - Math.rint(v)) < 0.001) {
-            return String.format(Locale.US, "%.0f", v);
-        }
-        return String.format(Locale.US, "%.1f", v);
-    }
-
-    private int c(int res) {
-        return ContextCompat.getColor(this, res);
-    }
-
-    private int dp(float v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }

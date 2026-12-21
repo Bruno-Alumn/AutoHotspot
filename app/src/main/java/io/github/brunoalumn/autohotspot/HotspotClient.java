@@ -18,8 +18,11 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Sends a targeted unicast Bluetooth RFCOMM command to a single paired host phone
@@ -30,6 +33,9 @@ final class HotspotClient {
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
     private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(3);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** RFCOMM reads never time out by themselves; closing the socket unblocks a silent host. */
+    private static final long SOCKET_TIMEOUT_MS = 20_000L;
+    private static final Map<String, ReentrantLock> LINKS = new ConcurrentHashMap<>();
 
     interface Callback {
         void onComplete(boolean ok, String message);
@@ -67,9 +73,15 @@ final class HotspotClient {
                 return;
             }
 
+            // One RFCOMM link per phone: a tap on Connect waits for a status check already under
+            // way instead of colliding with it.
+            ReentrantLock link = linkLock(peer.btAddress);
+            link.lock();
             BluetoothSocket socket = null;
+            Runnable watchdog = null;
             try {
                 socket = target.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID);
+                watchdog = closeAfterTimeout(socket);
                 socket.connect();
 
                 OutputStream out = socket.getOutputStream();
@@ -91,11 +103,25 @@ final class HotspotClient {
                 Log.d(TAG, "STATUS poll skipped for " + peer.btAddress + ": " + e.getMessage());
                 deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
             } finally {
+                if (watchdog != null) MAIN.removeCallbacks(watchdog);
                 if (socket != null) {
                     try { socket.close(); } catch (Throwable ignored) {}
                 }
+                link.unlock();
             }
         });
+    }
+
+    private static ReentrantLock linkLock(String btAddress) {
+        return LINKS.computeIfAbsent(btAddress, a -> new ReentrantLock());
+    }
+
+    private static Runnable closeAfterTimeout(BluetoothSocket socket) {
+        Runnable watchdog = () -> {
+            try { socket.close(); } catch (Throwable ignored) {}
+        };
+        MAIN.postDelayed(watchdog, SOCKET_TIMEOUT_MS);
+        return watchdog;
     }
 
     private static void deliverStatus(StatusCallback cb, HotspotProtocol.HostStatus status, boolean live) {
@@ -136,9 +162,15 @@ final class HotspotClient {
                 }
             } catch (Throwable ignored) {}
 
+            // One RFCOMM link per phone: a tap on Connect waits for a status check already under
+            // way instead of colliding with it.
+            ReentrantLock link = linkLock(peer.btAddress);
+            link.lock();
             BluetoothSocket socket = null;
+            Runnable watchdog = null;
             try {
                 socket = target.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID);
+                watchdog = closeAfterTimeout(socket);
                 socket.connect();
 
                 OutputStream out = socket.getOutputStream();
@@ -155,12 +187,14 @@ final class HotspotClient {
 
                 if (HotspotProtocol.CMD_ON.equals(command)) {
                     nudgeWifi(app, peer);
+                    // OK:HOTSPOT_ON only confirms the request arrived, not that the hotspot is up.
                     String msg = peer.ssid.isEmpty()
-                            ? peer.name + "'s hotspot is waking up — Wi-Fi will connect shortly."
-                            : peer.name + "'s hotspot (" + peer.ssid + ") is waking up — connecting…";
+                            ? "Wake sent to " + peer.name + ". Open Wi-Fi if it doesn't join by itself."
+                            : "Wake sent to " + peer.name + ". Wi-Fi can join " + peer.ssid
+                                    + " once it appears.";
                     deliver(callback, true, msg);
                 } else if (HotspotProtocol.CMD_OFF.equals(command)) {
-                    deliver(callback, true, "Turned off " + peer.name + "'s hotspot.");
+                    deliver(callback, true, "Turn-off requested on " + peer.name + ".");
                 } else {
                     deliver(callback, true, peer.name + " is nearby and ready.");
                 }
@@ -169,9 +203,11 @@ final class HotspotClient {
                 deliver(callback, false, "Couldn't reach " + peer.name
                         + " — make sure Bluetooth and Allow remote wake are on there.");
             } finally {
+                if (watchdog != null) MAIN.removeCallbacks(watchdog);
                 if (socket != null) {
                     try { socket.close(); } catch (Throwable ignored) {}
                 }
+                link.unlock();
             }
         });
     }

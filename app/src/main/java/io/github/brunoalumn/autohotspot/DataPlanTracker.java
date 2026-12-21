@@ -104,6 +104,39 @@ final class DataPlanTracker {
                 .apply();
     }
 
+    /**
+     * Re-anchors only the GB left, keeping the allowance, cycle length and renewal date as they
+     * are. If a renewal passed since the plan was last read, the stored cycle start is first
+     * brought up to the current cycle; otherwise computeCycle() would discard the new anchor.
+     */
+    static void syncRemaining(Context context, double gb, long nowMs) {
+        PlanConfig cfg = loadConfig(context);
+        if (!cfg.enabled || cfg.totalGb <= 0.0 || Double.isNaN(gb) || Double.isInfinite(gb)) return;
+        SharedPreferences.Editor edit = prefs(context).edit();
+        CycleSnapshot cycle = computeCycle(cfg, nowMs);
+        if (cycle.rolledOver) {
+            edit.putLong(KEY_CYCLE_START_MS, cycle.effectiveAnchorTimeMs);
+        }
+        edit.putLong(KEY_ANCHOR_REMAINING_GB, Double.doubleToRawLongBits(Math.max(0.0, gb)))
+                .putLong(KEY_ANCHOR_TIME_MS, nowMs)
+                .apply();
+    }
+
+    /** Changes the plan's size, GB left and cycle length without moving the next renewal. */
+    static void updateKeepingRenewal(Context context, double totalGb, double remainingNowGb,
+                                     int cycleDays, long nowMs) {
+        long nextRenewalMs = computeCycle(loadConfig(context), nowMs).nextRenewalMs;
+        int safeCycle = Math.max(1, Math.min(365, cycleDays));
+        prefs(context).edit()
+                .putLong(KEY_TOTAL_GB, Double.doubleToRawLongBits(Math.max(0.1, totalGb)))
+                .putInt(KEY_CYCLE_DAYS, safeCycle)
+                .putLong(KEY_CYCLE_START_MS, nextRenewalMs - (long) safeCycle * DAY_MS)
+                .putLong(KEY_ANCHOR_REMAINING_GB,
+                        Double.doubleToRawLongBits(Math.max(0.0, remainingNowGb)))
+                .putLong(KEY_ANCHOR_TIME_MS, nowMs)
+                .apply();
+    }
+
     static void clearConfig(Context context) {
         prefs(context).edit().putBoolean(KEY_ENABLED, false).apply();
     }
@@ -212,7 +245,8 @@ final class DataPlanTracker {
                 cycle.daysLeft,
                 batteryPct,
                 charging,
-                now);
+                now,
+                cfg.cycleDays);
     }
 
     private static int readBatteryPercent(Context context) {

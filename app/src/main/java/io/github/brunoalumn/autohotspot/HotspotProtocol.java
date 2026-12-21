@@ -27,6 +27,9 @@ final class HotspotProtocol {
     static final String RESP_STATUS_PREFIX = "STATUS:";
     static final String RESP_ERR_PREFIX = "ERR:";
 
+    /** Assumed when a phone running v1.5 or older doesn't send the optional "cyc" key. */
+    static final int DEFAULT_CYCLE_DAYS = 28;
+
     static final class HostStatus {
         final String hostName;
         final boolean planEnabled;
@@ -37,10 +40,18 @@ final class HotspotProtocol {
         final int batteryPct;
         final boolean charging;
         final long updatedAtMs;
+        final int cycleDays;
 
         HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
                    double remainingGb, double totalGb, int daysLeft,
                    int batteryPct, boolean charging, long updatedAtMs) {
+            this(hostName, planEnabled, usageAccessGranted, remainingGb, totalGb, daysLeft,
+                    batteryPct, charging, updatedAtMs, DEFAULT_CYCLE_DAYS);
+        }
+
+        HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
+                   double remainingGb, double totalGb, int daysLeft,
+                   int batteryPct, boolean charging, long updatedAtMs, int cycleDays) {
             this.hostName = hostName == null ? "" : hostName;
             this.planEnabled = planEnabled;
             this.usageAccessGranted = usageAccessGranted;
@@ -50,6 +61,7 @@ final class HotspotProtocol {
             this.batteryPct = batteryPct;
             this.charging = charging;
             this.updatedAtMs = updatedAtMs;
+            this.cycleDays = cycleDays > 0 ? cycleDays : DEFAULT_CYCLE_DAYS;
         }
 
         boolean hasLivePlanData() {
@@ -107,6 +119,7 @@ final class HotspotProtocol {
             o.put("days", status.daysLeft);
             o.put("bat", status.batteryPct);
             o.put("chg", status.charging);
+            o.put("cyc", status.cycleDays);
             return RESP_STATUS_PREFIX + o.toString();
         } catch (Throwable ignored) {
             return RESP_ERR_PREFIX + "STATUS_ENCODE";
@@ -128,7 +141,8 @@ final class HotspotProtocol {
                     o.optInt("days", 0),
                     o.optInt("bat", -1),
                     o.optBoolean("chg", false),
-                    nowMs);
+                    nowMs,
+                    o.optInt("cyc", DEFAULT_CYCLE_DAYS));
         } catch (Throwable ignored) {
             return null;
         }
