@@ -64,6 +64,12 @@ final class PeerUiModel {
     final String batteryText;
     final boolean charging;
     final String signalText;
+    /** "5G", "LTE"… while live, else empty. */
+    final String netType;
+    /** 0..4 while live, else -1. */
+    final int signalBars;
+    /** "Live", "Last seen 5m ago"…, whatever else is going on with this phone. */
+    final String presenceText;
     final String signalQuality;
     final boolean busy;
     final boolean actionsEnabled;
@@ -90,25 +96,25 @@ final class PeerUiModel {
                 : live ? Connection.LIVE
                 : s != null ? Connection.CACHED
                 : Connection.NONE;
-        if (busy) {
-            statusText = busyLabel(in.busyCommand);
-        } else if (wakeActive) {
-            statusText = "Wake sent · " + ago(nowMs - in.lastWakeMs);
-        } else if (in.checking) {
-            statusText = "Checking…";
+        if (in.checking) {
+            presenceText = "Checking…";
         } else if (live) {
-            statusText = "Live";
+            presenceText = "Live";
         } else if (s != null) {
-            statusText = s.updatedAtMs > 0L
+            presenceText = s.updatedAtMs > 0L
                     ? "Last seen " + ago(nowMs - s.updatedAtMs) : "Not nearby";
         } else {
-            statusText = "Not seen yet";
+            presenceText = "Not seen yet";
         }
+        statusText = busy ? busyLabel(in.busyCommand)
+                : wakeActive ? "Wake sent · " + ago(nowMs - in.lastWakeMs) : presenceText;
 
         batteryText = s != null && s.batteryPct >= 0 ? s.batteryPct + "%" : "";
         charging = s != null && s.batteryPct >= 0 && s.charging;
         signalText = live ? CellularSignalReader.formatBadge(
                 new CellularSignalReader.SignalInfo(s.netType, s.signalBars)) : "";
+        netType = live ? s.netType : "";
+        signalBars = live ? s.signalBars : CellularSignalReader.BARS_UNKNOWN;
         signalQuality = live ? CellularSignalReader.signalQualityLabel(s.signalBars) : "";
 
         boolean plan = s != null && s.planEnabled && s.totalGb > 0.0;

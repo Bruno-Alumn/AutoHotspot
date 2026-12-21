@@ -2,9 +2,12 @@
 package io.github.brunoalumn.autohotspot;
 
 import android.annotation.SuppressLint;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -20,6 +23,9 @@ final class PeerCardView extends LinearLayout {
         void onConnect(String address);
         void onTurnOff(String address);
         void onMore(String address, View anchor);
+        default void onTimer(String address) {}
+        default void onOpenWifi() {}
+        default void onDismissMetered(String address) {}
     }
 
     private final UiKit kit;
@@ -31,7 +37,8 @@ final class PeerCardView extends LinearLayout {
     private LinearLayout battery;
     private ImageView batteryIcon;
     private TextView batteryText;
-    private TextView signalText;
+    private TextView netType;
+    private SignalBarsView signalBars;
     private LinearLayout dataRow;
     private TextView gb;
     private TextView gbLabel;
@@ -40,15 +47,23 @@ final class PeerCardView extends LinearLayout {
     private TextView chip;
     private TextView headline;
     private DataGaugeView gauge;
-    private TextView message;
-    private TextView session;
-    private MaterialButton meteredFix;
+    private LinearLayout live;
+    private TextView liveText;
+    private View timer;
+    private LinearLayout timerPill;
+    private ImageView timerIcon;
+    private TextView timerText;
+    private MaterialButton openWifi;
+    private View metered;
+    private View meteredDismiss;
     private MaterialButton connect;
     private MaterialButton offButton;
     private ImageButton offIcon;
     private ImageButton more;
     private boolean spinning;
     private UiKit.Style connectStyle;
+    private boolean bestActionShown;
+    private boolean stateBound;
 
     private String address = "";
 
@@ -81,12 +96,14 @@ final class PeerCardView extends LinearLayout {
         LinearLayout top = kit.row();
         top.setMinimumHeight(kit.dp(48));
         top.setPaddingRelative(kit.dp(pad), 0, kit.dp(4), 0);
-        top.addView(identity(17f), kit.weighted(1f, 0));
+        name = UiKit.singleLine(kit.heading("", 17f, UiKit.SEMIBOLD));
+        top.addView(name, kit.weighted(1f, 0));
 
         battery = kit.row();
-        signalText = kit.number("", 12f, R.color.on_surface_variant, UiKit.MEDIUM);
-        signalText.setVisibility(GONE);
-        battery.addView(signalText, kit.wrap(0));
+        netType = kit.number("", 12f, R.color.on_surface_variant, UiKit.MEDIUM);
+        battery.addView(netType, kit.wrap(0));
+        signalBars = new SignalBarsView(kit.ctx);
+        battery.addView(signalBars, kit.wrap(4));
         batteryIcon = kit.icon(R.drawable.ic_battery, R.color.on_surface_variant);
         battery.addView(batteryIcon, kit.square(16, 6));
         batteryText = kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
@@ -98,6 +115,21 @@ final class PeerCardView extends LinearLayout {
         top.addView(more, kit.square(48, 0));
         addView(top, kit.fullWidth(0));
 
+        LinearLayout statusRow = kit.row();
+        dot = new LiveDotView(kit.ctx);
+        LayoutParams dotLp = kit.wrap(0);
+        dotLp.setMarginStart(-kit.dp(4)); // The dot is centred in a 16dp box; align it to the name.
+        statusRow.addView(dot, dotLp);
+        status = UiKit.singleLine(kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM));
+        statusRow.addView(status, kit.wrap(2));
+        chip = kit.chip("", R.color.warning, R.color.warning_container);
+        if (!kit.largeText) statusRow.addView(chip, kit.wrap(8));
+        addInset(statusRow, -8); // Closes the slack the 48dp header leaves under the name.
+        if (kit.largeText) {
+            addInset(chip, 4);
+            chip.getLayoutParams().width = LayoutParams.WRAP_CONTENT;
+        }
+
         boolean stackMeta = kit.compact || kit.largeText;
         dataRow = kit.baselineRow();
         gb = kit.hero(kit.compact ? 32f : 40f, -0.02f);
@@ -107,54 +139,94 @@ final class PeerCardView extends LinearLayout {
         dataRow.addView(gbLabel, kit.weighted(1f, 6));
 
         days = kit.number("", 14f, R.color.on_surface_variant, UiKit.MEDIUM);
-        chip = kit.chip("", R.color.warning, R.color.warning_container);
         addInset(dataRow, 6);
         if (stackMeta) {
-            LinearLayout meta = kit.row();
-            meta.addView(days, kit.weighted(1f, 0));
-            meta.addView(chip, kit.wrap(8));
-            addInset(meta, 2);
-            stackedMeta = meta;
+            stackedMeta = days;
+            addInset(days, 2);
         } else {
-            LinearLayout meta = kit.column();
-            meta.setGravity(Gravity.END);
-            meta.addView(chip, kit.wrap(0));
-            // LinearLayout keeps a stale baseline if the child just before the baseline one is
-            // GONE, as the chip usually is; this empty view is always there instead.
-            meta.addView(new View(kit.ctx), new LayoutParams(0, 0));
-            LayoutParams daysLp = kit.wrap(0);
-            daysLp.topMargin = kit.dp(2);
-            meta.addView(days, daysLp);
-            meta.setBaselineAlignedChildIndex(2);
-            dataRow.addView(meta, kit.wrap(8));
+            dataRow.addView(days, kit.wrap(8));
         }
 
         headline = kit.body("", R.color.on_surface_variant);
         addInset(headline, 6);
-        gauge = new DataGaugeView(kit.ctx, kit.dp(10));
+        gauge = new DataGaugeView(kit.ctx, kit.dp(8));
         addInset(gauge, 10);
 
-        message = kit.text("", 13f, R.color.on_surface, UiKit.MEDIUM);
-        message.setPadding(kit.dp(12), kit.dp(9), kit.dp(12), kit.dp(9));
-        message.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
-        addInset(message, 12);
+        addInset(buildLiveLine(actions), 12);
+        addInset(buildMeteredNudge(actions), 4);
 
-        session = kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
-        addInset(session, 10);
-        meteredFix = kit.button("Set Wi-Fi as metered", UiKit.Style.TEXT,
-                v -> SessionUsageTracker.openWifiDetails(getContext()));
-        addInset(meteredFix, 4);
-        session.setVisibility(GONE);
-        meteredFix.setVisibility(GONE);
-
-        connect.setMinHeight(kit.dp(52));
-        connect.setMinimumHeight(kit.dp(52));
-        connect.setCornerRadius(kit.dp(26));
         offButton = turnOffButton(actions);
-        offButton.setMinHeight(kit.dp(52));
-        offButton.setMinimumHeight(kit.dp(52));
-        offButton.setCornerRadius(kit.dp(26));
+        for (MaterialButton b : new MaterialButton[] {connect, offButton}) {
+            b.setMinHeight(kit.dp(52));
+            b.setMinimumHeight(kit.dp(52));
+            b.setCornerRadius(kit.dp(26));
+        }
         addInset(kit.buttonPair(connect, 1.3f, offButton, 1f), 14);
+    }
+
+    /** One line for whatever matters now, with the timer or the Wi-Fi shortcut at its end. */
+    private View buildLiveLine(Actions actions) {
+        live = kit.largeText ? kit.column() : kit.row();
+        live.setMinimumHeight(kit.dp(48));
+        live.setGravity(Gravity.CENTER_VERTICAL);
+        live.setPaddingRelative(kit.dp(14), 0, kit.dp(6), 0);
+        live.setVisibility(GONE);
+        liveText = kit.number("", 13f, R.color.on_surface, UiKit.MEDIUM);
+        liveText.setPaddingRelative(0, kit.dp(8), kit.dp(8), kit.dp(8));
+        liveText.setMaxLines(3);
+        liveText.setEllipsize(TextUtils.TruncateAt.END);
+        live.addView(liveText, kit.largeText ? kit.fullWidth(0) : kit.weighted(1f, 0));
+
+        timerPill = kit.row();
+        timerPill.setPaddingRelative(kit.dp(10), 0, kit.dp(12), 0);
+        timerPill.setMinimumHeight(kit.dp(32));
+        timerIcon = kit.icon(R.drawable.ic_timer, R.color.on_surface);
+        timerPill.addView(timerIcon, kit.square(16, 0));
+        timerText = kit.number("", 13f, R.color.on_surface, UiKit.SEMIBOLD);
+        timerPill.addView(timerText, kit.wrap(6));
+        FrameLayout target = new FrameLayout(kit.ctx);
+        target.setMinimumHeight(kit.dp(48));
+        target.setMinimumWidth(kit.dp(48));
+        target.addView(timerPill, new FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        target.setForeground(kit.ripple(null, 24));
+        target.setOnClickListener(v -> {
+            UiKit.tick(v);
+            actions.onTimer(address);
+        });
+        UiKit.setRole(target, Button.class);
+        timer = target;
+        live.addView(timer, kit.wrap(0));
+
+        openWifi = kit.button("Open Wi-Fi", UiKit.Style.TEXT, v -> actions.onOpenWifi());
+        openWifi.setMaxLines(1);
+        live.addView(openWifi, kit.wrap(0));
+        return live;
+    }
+
+    private View buildMeteredNudge(Actions actions) {
+        LinearLayout box = kit.largeText ? kit.column() : kit.row();
+        TextView text = kit.text("Android treats this Wi-Fi as unlimited", 13f,
+                R.color.on_surface_variant, UiKit.REGULAR);
+        text.setPaddingRelative(kit.dp(14), 0, 0, 0);
+        LinearLayout buttons = kit.row();
+        MaterialButton fix = kit.button("Fix", UiKit.Style.TEXT,
+                v -> SessionUsageTracker.openWifiDetails(getContext()));
+        fix.setContentDescription("Fix: set this Wi-Fi as metered in Wi-Fi settings");
+        buttons.addView(fix, kit.wrap(0));
+        meteredDismiss = kit.iconButton(R.drawable.ic_close, "Dismiss",
+                v -> actions.onDismissMetered(address));
+        buttons.addView(meteredDismiss, kit.square(48, 0));
+        if (kit.largeText) {
+            box.addView(text, kit.fullWidth(4));
+            box.addView(buttons, kit.wrap(0));
+        } else {
+            box.addView(text, kit.weighted(1f, 0));
+            box.addView(buttons, kit.wrap(4));
+        }
+        box.setVisibility(GONE);
+        metered = box;
+        return box;
     }
 
     private void buildSheet(Actions actions) {
@@ -265,6 +337,11 @@ final class PeerCardView extends LinearLayout {
         addView(child, lp);
     }
 
+    /** While "Connect best phone" is on screen it is the only filled button. Set before binding. */
+    void setBestActionShown(boolean shown) {
+        bestActionShown = shown;
+    }
+
     void bind(PeerUiModel m) {
         address = m.address;
         name.setText(mode == Mode.COMPACT ? PeerUiModel.compactName(m.name) : m.name);
@@ -291,11 +368,16 @@ final class PeerCardView extends LinearLayout {
     }
 
     private void bindFull(PeerUiModel m) {
-        bindStatus(m);
-        boolean hasSignal = !m.signalText.isEmpty();
+        status.setText(m.presenceText);
+        status.setTextColor(kit.c(m.connection == PeerUiModel.Connection.LIVE
+                ? R.color.success : R.color.on_surface_variant));
+        boolean hasBars = m.signalBars >= 0;
+        boolean hasSignal = hasBars || !m.netType.isEmpty();
         boolean hasBattery = !m.batteryText.isEmpty();
         battery.setVisibility(hasSignal || hasBattery ? VISIBLE : GONE);
-        UiKit.setTextOrGone(signalText, m.signalText);
+        UiKit.setTextOrGone(netType, kit.compact ? "" : m.netType);
+        signalBars.setVisibility(hasBars ? VISIBLE : GONE);
+        signalBars.setBars(m.signalBars);
         batteryIcon.setVisibility(hasBattery ? VISIBLE : GONE);
         batteryText.setVisibility(hasBattery ? VISIBLE : GONE);
         kit.setIcon(batteryIcon, m.charging ? R.drawable.ic_battery_charging : R.drawable.ic_battery,
@@ -307,31 +389,63 @@ final class PeerCardView extends LinearLayout {
         more.setEnabled(m.actionsEnabled);
 
         dataRow.setVisibility(m.hasData ? VISIBLE : GONE);
-        if (stackedMeta != null) stackedMeta.setVisibility(m.hasData ? VISIBLE : GONE);
         gb.setText(m.gbValue);
         gb.setTextColor(kit.c(toneText(m.tone)));
         gbLabel.setText(m.gbLabel);
-        // Never GONE: the row aligns to this view's baseline.
         days.setText(m.daysText);
+        if (stackedMeta != null) {
+            stackedMeta.setVisibility(m.daysText.isEmpty() ? GONE : VISIBLE);
+        }
         bindChip(m);
         UiKit.setTextOrGone(headline, m.headline);
         bindGauge(m);
-
-        if (!m.message.isEmpty()) {
-            message.setTextColor(kit.c(m.messageIsError ? R.color.error : R.color.success));
-            message.setBackground(kit.shape(m.messageIsError
-                    ? R.color.error_container : R.color.success_container, 12));
-        }
-        UiKit.setTextOrGone(message, m.message);
-        bindOff(offButton, m, m.wakeActive);
+        offButton.setEnabled(m.actionsEnabled);
+        offButton.setContentDescription("Turn off hotspot on " + m.name);
+        timer.setEnabled(m.actionsEnabled);
     }
 
-    void bindSession(SessionUsageTracker.SessionStats s) {
-        if (session == null) return;
-        UiKit.setTextOrGone(session, s == null ? "" : SessionUsageTracker.formatSummary(s));
-        session.setTextColor(kit.c(s != null && s.highBurnRate
-                ? R.color.warning : R.color.on_surface_variant));
-        meteredFix.setVisibility(s != null && s.activeWifiUnmetered ? VISIBLE : GONE);
+    /** Full cards only: the live line, the nudge under it and the buttons. */
+    void bindState(PeerCardState s) {
+        if (live == null) return;
+        boolean animate = stateBound;
+        stateBound = true;
+
+        boolean hasLine = s.line != PeerCardState.Line.NONE;
+        if (hasLine) {
+            boolean error = s.line == PeerCardState.Line.ERROR;
+            boolean session = s.line == PeerCardState.Line.SESSION;
+            // States and errors are announced; the session's running total is not.
+            liveText.setAccessibilityLiveRegion(session ? ACCESSIBILITY_LIVE_REGION_NONE
+                    : ACCESSIBILITY_LIVE_REGION_POLITE);
+            live.setBackground(kit.shape(error ? R.color.error_container : R.color.surface_high, 14));
+            liveText.setTextColor(kit.c(error ? R.color.error
+                    : s.heavyUse ? R.color.warning : R.color.on_surface));
+            if (!TextUtils.equals(liveText.getText(), s.lineText)) liveText.setText(s.lineText);
+            liveText.setContentDescription(session ? s.lineDescription : null);
+        }
+        timer.setVisibility(s.timerLabel.isEmpty() ? GONE : VISIBLE);
+        timerPill.setBackground(kit.shape(s.timerActive
+                ? R.color.primary_container : R.color.surface_subtle, 16));
+        int timerColor = s.timerActive ? R.color.on_primary_container : R.color.on_surface;
+        kit.setIcon(timerIcon, R.drawable.ic_timer, timerColor);
+        timerText.setTextColor(kit.c(timerColor));
+        timerText.setText(s.timerLabel);
+        timer.setContentDescription(s.timerActive
+                ? "Turn-off timer. " + s.timerLabel : "Set a turn-off timer");
+        openWifi.setVisibility(s.showOpenWifi ? VISIBLE : GONE);
+        // A line that ends leaves at once, so the card never holds an emptied box.
+        kit.setShown(live, hasLine, animate && hasLine);
+
+        kit.setShown(metered, s.showMeteredNudge, animate && s.showMeteredNudge);
+        meteredDismiss.setVisibility(s.meteredDismissible ? VISIBLE : GONE);
+
+        connect.setVisibility(s.showConnect ? VISIBLE : GONE);
+        offButton.setVisibility(s.showTurnOff ? VISIBLE : GONE);
+        LayoutParams offLp = (LayoutParams) offButton.getLayoutParams();
+        int gap = s.showConnect ? kit.dp(8) : 0;
+        if (kit.largeText) offLp.topMargin = gap;
+        else offLp.setMarginStart(gap);
+        offButton.setLayoutParams(offLp);
     }
 
     private void bindSheet(PeerUiModel m) {
@@ -393,7 +507,7 @@ final class PeerCardView extends LinearLayout {
             spinning = true;
             return;
         }
-        UiKit.Style style = m.prominent ? UiKit.Style.FILLED : UiKit.Style.TONAL;
+        UiKit.Style style = m.prominent && !bestActionShown ? UiKit.Style.FILLED : UiKit.Style.TONAL;
         if (spinning) {
             connect.setIcon(null);
             spinning = false;

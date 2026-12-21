@@ -43,7 +43,8 @@ final class PeerSession {
     private static final long INFO_TTL_MS = 8_000L;
     private static final long ERROR_TTL_MS = 60_000L;
 
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** Created on first use, so the join and clean-up rules here still run in plain JVM tests. */
+    private static Handler mainHandler;
     private static final List<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static final Map<String, HotspotProtocol.HostStatus> STATUSES = new HashMap<>();
     private static final Set<String> REACHABLE = new HashSet<>();
@@ -52,32 +53,104 @@ final class PeerSession {
     private static String busyAddress;
     private static String busyCommand;
     private static int commandCount;
-    private static String joinAddress;
-    private static String joinLabel = "";
+    /** The phone whose wake is being followed onto Wi-Fi, and how far that got. */
+    private static String joinAddress = "";
+    private static WifiJoinMonitor.State joinState = WifiJoinMonitor.State.IDLE;
 
     private PeerSession() {}
 
-    private static void stopJoinWatch() {
+    private static Handler main() {
+        if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
+        return mainHandler;
+    }
+
+    // ── Wi-Fi join ──
+
+    /** IDLE unless this is the phone woken last. */
+    static WifiJoinMonitor.State getJoinState(String address) {
+        return joinAddress.equalsIgnoreCase(address) ? joinState : WifiJoinMonitor.State.IDLE;
+    }
+
+    static boolean isJoining(String address) {
+        WifiJoinMonitor.State state = getJoinState(address);
+        return state != WifiJoinMonitor.State.IDLE && !state.isFinal();
+    }
+
+    /** This device joined a new Wi-Fi after waking that phone. */
+    static boolean isJoined(String address) {
+        return getJoinState(address) == WifiJoinMonitor.State.JOINED_WIFI;
+    }
+
+    static void setJoinState(String address, WifiJoinMonitor.State state) {
+        joinAddress = address;
+        joinState = state;
+    }
+
+    private static void clearJoin() {
         WifiJoinMonitor.cancel();
-        joinAddress = null;
+        setJoinState("", WifiJoinMonitor.State.IDLE);
     }
 
     private static void onJoinState(String key, WifiJoinMonitor.State state, String label) {
-        if (state.isFinal()) {
-            joinAddress = null;
-            MESSAGES.put(key, new Message(label, false, System.currentTimeMillis()));
-            MAIN.postDelayed(PeerSession::notifyChanged, INFO_TTL_MS + 50L);
-        } else {
-            joinAddress = key;
-            joinLabel = label;
+        setJoinState(key, state);
+        if (state == WifiJoinMonitor.State.JOINED_WIFI) {
+            putMessage(key, label, false);
+        } else if (state == WifiJoinMonitor.State.TIMED_OUT) {
+            // The screens say what to do next instead, for as long as the wake is recent.
+            MESSAGES.remove(key);
         }
         notifyChanged();
     }
 
-    private static void endUsageSession(Context context, String key) {
-        if (SessionUsageTracker.getActiveSession(context, key) != null) {
-            SessionUsageTracker.endSession(context);
-        }
+    private static void putMessage(String key, String text, boolean error) {
+        MESSAGES.put(key, new Message(text, error, System.currentTimeMillis()));
+        main().postDelayed(PeerSession::notifyChanged, (error ? ERROR_TTL_MS : INFO_TTL_MS) + 50L);
+    }
+
+    // ── Wake and turn-off results ──
+
+    /**
+     * Everything that follows an accepted wake, wherever it was sent from: the app, the tile, the
+     * widget or the switch notification.
+     */
+    static void onWakeAccepted(Context context, HotspotPeerStore.Peer peer) {
+        Context app = context.getApplicationContext();
+        String key = peer.btAddress;
+        UiPrefs.recordWake(app, key, System.currentTimeMillis());
+        SessionUsageTracker.startSession(app, key);
+        clearJoin();
+        REACHABLE.add(key);
+        AutoOffController.startMonitoring(app, peer, (p, ok, msg) -> {
+            if (ok) onTurnedOff(app, p.btAddress);
+            putMessage(p.btAddress, msg, !ok);
+            notifyChanged();
+        });
+        // Reports its first state before returning, which also refreshes the screens.
+        WifiJoinMonitor.startWatching(app, key, PeerSession::onJoinState);
+        AutoHotspotWidgetProvider.updateAllWidgets(app);
+    }
+
+    /** Call once a phone accepted HOTSPOT_OFF, whoever asked for it. */
+    static void onTurnedOff(Context context, String btAddress) {
+        Context app = context.getApplicationContext();
+        clearWakeState(app, btAddress);
+        AutoHotspotWidgetProvider.updateAllWidgets(app);
+        notifyChanged();
+    }
+
+    /** Forgets the wake, usage session, join and timer of this phone; another phone's are kept. */
+    static void clearWakeState(Context context, String btAddress) {
+        if (joinAddress.equalsIgnoreCase(btAddress)) clearJoin();
+        AutoOffController.stopMonitoring(btAddress);
+        UiPrefs.clearWake(context, btAddress);
+        SessionUsageTracker.endSession(context, btAddress);
+        HotspotSleepTimer.cancelFor(context, btAddress);
+    }
+
+    /** Listener for {@link HotspotSleepTimer}; the result shows on the phone's card. */
+    static void onSleepTimerFired(HotspotPeerStore.Peer peer, boolean ok, String message) {
+        putMessage(peer.btAddress, message, !ok);
+        notifyChanged();
     }
 
     static void addListener(Listener listener) {
@@ -139,40 +212,24 @@ final class PeerSession {
         busyAddress = key;
         busyCommand = command;
         commandCount++;
-        if (!HotspotProtocol.CMD_PING.equals(command)) {
-            stopJoinWatch();
-            AutoOffController.stopMonitoring();
-        }
         MESSAGES.clear();
         notifyChanged();
         HotspotClient.sendCommand(app, peer, command, (ok, text) -> {
-            long now = System.currentTimeMillis();
             busyAddress = null;
             busyCommand = null;
-            if (ok && HotspotProtocol.CMD_ON.equals(command)) {
-                UiPrefs.recordWake(app, key, now);
-                SessionUsageTracker.startSession(app, key);
-                AutoOffController.startMonitoring(app, peer, (p, offOk, msg) -> {
-                    if (offOk) endUsageSession(app, p.btAddress);
-                    MESSAGES.put(p.btAddress, new Message(msg, !offOk, System.currentTimeMillis()));
-                    AutoHotspotWidgetProvider.updateAllWidgets(app);
-                    notifyChanged();
-                });
-            } else if (ok && HotspotProtocol.CMD_OFF.equals(command)) {
-                UiPrefs.clearWake(app, key);
-                endUsageSession(app, key);
-            }
             if (ok) {
                 REACHABLE.add(key);
             } else {
                 REACHABLE.remove(key);
             }
-            MESSAGES.put(key, new Message(text, !ok, now));
+            putMessage(key, text, !ok);
             if (ok && HotspotProtocol.CMD_ON.equals(command)) {
-                WifiJoinMonitor.startWatching(app, key, PeerSession::onJoinState);
+                onWakeAccepted(app, peer);
+            } else if (ok && HotspotProtocol.CMD_OFF.equals(command)) {
+                onTurnedOff(app, key);
+            } else {
+                AutoHotspotWidgetProvider.updateAllWidgets(app);
             }
-            AutoHotspotWidgetProvider.updateAllWidgets(app);
-            MAIN.postDelayed(PeerSession::notifyChanged, (ok ? INFO_TTL_MS : ERROR_TTL_MS) + 50L);
             notifyChanged();
             for (Listener l : LISTENERS) l.onCommandFinished(ok);
             if (ok && HotspotProtocol.CMD_PING.equals(command)) poll(app);
@@ -202,8 +259,8 @@ final class PeerSession {
                 in.message = m.text;
                 in.messageIsError = m.error;
             }
-            if (key.equals(joinAddress)) {
-                in.message = joinLabel;
+            if (isJoining(key)) {
+                in.message = joinState.label;
                 in.messageIsError = false;
             }
             inputs.add(in);
@@ -212,13 +269,11 @@ final class PeerSession {
     }
 
     static void forget(Context context, String btAddress) {
-        if (btAddress.equals(joinAddress)) stopJoinWatch();
-        AutoOffController.stopMonitoring();
-        endUsageSession(context, btAddress);
+        clearWakeState(context, btAddress);
+        UiPrefs.setMeteredNudgeDismissed(context, btAddress, false);
         STATUSES.remove(btAddress);
         REACHABLE.remove(btAddress);
         MESSAGES.remove(btAddress);
-        UiPrefs.clearWake(context, btAddress);
         HotspotPeerStore.clearPeerStatus(context, btAddress);
     }
 

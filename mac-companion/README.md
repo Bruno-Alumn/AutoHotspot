@@ -12,8 +12,8 @@ Building needs macOS 12 or later and the Xcode Command Line Tools (`xcode-select
 
 ## Setup
 
-1. On the phone, set up AutoHotspot as a host and turn on **Allow remote wake** (see the [main README](../README.md)).
-2. Pair the phone with this Mac in System Settings > Bluetooth.
+1. On the phone, set up AutoHotspot as a host and turn on **Remote wake** (see the [main README](../README.md)).
+2. Pair the phone with this Mac in **System Settings › Bluetooth**.
 3. Open AutoHotspotBar and allow Bluetooth access.
 
 Paired phones running AutoHotspot appear by themselves. If one doesn't, tick it under **Choose Paired Phones**.

@@ -77,7 +77,7 @@ final class TileActionMode {
 
         boolean started = SmartHostPicker.pickAndWake(app, peers, (best, ok, message) -> {
             if (ok && best != null) {
-                UiPrefs.recordWake(app, best.peer.btAddress, System.currentTimeMillis());
+                PeerSession.onWakeAccepted(app, best.peer);
                 notifyFeedback(app, "Wake sent · " + best.reason, RESULT_TIMEOUT_MS);
             } else {
                 notifyFeedback(app, message == null || message.isEmpty()

@@ -143,7 +143,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
         Main.HANDLER.postDelayed(deadline, BROADCAST_DEADLINE_MS);
 
         HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_ON, (ok, text) -> {
-            if (ok) UiPrefs.recordWake(app, peer.btAddress, System.currentTimeMillis());
+            if (ok) PeerSession.onWakeAccepted(app, peer);
             if (job == connectJob) {
                 busyAddress = null;
                 if (ok) {

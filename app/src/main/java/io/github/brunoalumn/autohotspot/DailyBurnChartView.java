@@ -3,43 +3,54 @@ package io.github.brunoalumn.autohotspot;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.util.TypedValue;
 import android.view.View;
 import androidx.core.graphics.ColorUtils;
 
-/** Seven daily usage bars with weekday labels, at a fixed height. */
+/** Seven daily usage bars on a baseline, with the daily budget as a dashed line. */
 final class DailyBurnChartView extends View {
-    private static final float HEIGHT_DP = 68f;
+    private static final float HEIGHT_DP = 72f;
     private static final float LABEL_SP = 11f;
+    private static final float MAX_BAR_DP = 20f;
+    /** Narrower columns than this only fit a single letter. */
+    private static final float SHORT_LABEL_COLUMN_DP = 36f;
 
     private final float density;
-    private final int fixedHeightPx;
     private final float labelSizePx;
     private final int dayColor;
     private final int todayColor;
     private final int overColor;
+    private final int zeroColor;
     private final int labelColor;
     private final int todayLabelColor;
-    private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint baseline = new Paint();
+    private final Paint budget = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Path bar = new Path();
     private DailyBurnStore.BurnSummary summary;
 
     DailyBurnChartView(Context context) {
         super(context);
         density = getResources().getDisplayMetrics().density;
-        fixedHeightPx = Math.round(HEIGHT_DP * density);
         labelSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, LABEL_SP,
                 getResources().getDisplayMetrics());
         todayColor = context.getColor(R.color.primary);
-        // primary_container alone is almost the same shade as the track, so mix in some primary.
+        // primary_container alone barely shows against the card, so mix in some primary.
         dayColor = ColorUtils.blendARGB(
                 context.getColor(R.color.primary_container), todayColor, 0.45f);
         overColor = context.getColor(R.color.warning);
+        zeroColor = context.getColor(R.color.surface_subtle);
         labelColor = context.getColor(R.color.on_surface_variant);
         todayLabelColor = context.getColor(R.color.on_surface);
-        track.setColor(context.getColor(R.color.surface_subtle));
+        baseline.setColor(context.getColor(R.color.outline_variant));
+        budget.setColor(context.getColor(R.color.outline));
+        budget.setStyle(Paint.Style.STROKE);
+        budget.setStrokeWidth(density);
+        budget.setPathEffect(new DashPathEffect(new float[] {4f * density, 3f * density}, 0f));
         label.setTextAlign(Paint.Align.CENTER);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
@@ -52,7 +63,7 @@ final class DailyBurnChartView extends View {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), fixedHeightPx);
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), Math.round(HEIGHT_DP * density));
     }
 
     @Override
@@ -63,41 +74,54 @@ final class DailyBurnChartView extends View {
 
         int count = summary.days.size();
         float column = w / (float) count;
-        float barWidth = Math.min(28f * density, column * 0.6f);
+        float barWidth = Math.min(MAX_BAR_DP * density, column * 0.6f);
+        boolean letters = column < SHORT_LABEL_COLUMN_DP * density;
         double peak = 0.0;
         float widest = 0f;
         label.setTextSize(labelSizePx);
         label.setTypeface(UiKit.font(UiKit.BOLD));
         for (DailyBurnStore.DayBurn day : summary.days) {
             peak = Math.max(peak, day.gbUsed);
-            widest = Math.max(widest, label.measureText(day.shortLabel));
+            widest = Math.max(widest, label.measureText(label(day, letters)));
         }
         // Large system fonts shrink only as far as needed to keep neighbours apart.
         float room = column - 2f * density;
         if (widest > room) label.setTextSize(labelSizePx * room / widest);
 
         float descent = label.descent();
-        float barBottom = h - (descent - label.ascent()) - 4f * density;
+        float line = Math.max(1f, density);
+        float barBottom = h - (descent - label.ascent()) - 4f * density - line;
         if (barBottom <= 0f) return;
-        float radius = Math.min(4f * density, barWidth / 2f);
         boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
 
         for (int i = 0; i < count; i++) {
             DailyBurnStore.DayBurn day = summary.days.get(i);
             float center = ((rtl ? count - 1 - i : i) + 0.5f) * column;
-            float left = center - barWidth / 2f;
-            float right = center + barWidth / 2f;
-            canvas.drawRoundRect(left, 0f, right, barBottom, radius, radius, track);
-            if (day.gbUsed > 0.0) {
-                float barHeight = Math.max(2f * density, (float) (day.gbUsed / peak) * barBottom);
-                fill.setColor(DailyBurnStore.isOverBudget(day, summary.dailyBudgetGb) ? overColor
-                        : day.isToday ? todayColor : dayColor);
-                float r = Math.min(radius, barHeight / 2f);
-                canvas.drawRoundRect(left, barBottom - barHeight, right, barBottom, r, r, fill);
-            }
+            boolean used = day.gbUsed > 0.0;
+            float barHeight = used ? Math.max(2f * density, (float) (day.gbUsed / peak) * barBottom)
+                    : 2f * density;
+            fill.setColor(!used ? zeroColor
+                    : DailyBurnStore.isOverBudget(day, summary.dailyBudgetGb) ? overColor
+                    : day.isToday ? todayColor : dayColor);
+            float r = Math.min(Math.min(4f * density, barWidth / 2f), barHeight);
+            bar.rewind();
+            bar.addRoundRect(center - barWidth / 2f, barBottom - barHeight,
+                    center + barWidth / 2f, barBottom,
+                    new float[] {r, r, r, r, 0f, 0f, 0f, 0f}, Path.Direction.CW);
+            canvas.drawPath(bar, fill);
             label.setColor(day.isToday ? todayLabelColor : labelColor);
             label.setTypeface(UiKit.font(day.isToday ? UiKit.BOLD : UiKit.MEDIUM));
-            canvas.drawText(day.shortLabel, center, h - descent, label);
+            canvas.drawText(label(day, letters), center, h - descent, label);
         }
+        canvas.drawRect(0f, barBottom, w, barBottom + line, baseline);
+        if (summary.dailyBudgetGb > 0.0 && summary.dailyBudgetGb <= peak) {
+            float y = Math.max(density / 2f,
+                    barBottom - (float) (summary.dailyBudgetGb / peak) * barBottom);
+            canvas.drawLine(0f, y, w, y, budget);
+        }
+    }
+
+    private static String label(DailyBurnStore.DayBurn day, boolean letter) {
+        return letter && day.shortLabel.length() > 1 ? day.shortLabel.substring(0, 1) : day.shortLabel;
     }
 }

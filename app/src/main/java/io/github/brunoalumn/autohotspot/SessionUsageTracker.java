@@ -71,6 +71,12 @@ final class SessionUsageTracker {
         prefs(context).edit().clear().apply();
     }
 
+    /** Ends the session only if it belongs to this phone, whether or not it can still be measured. */
+    static void endSession(Context context, String peerAddress) {
+        String saved = prefs(context).getString(KEY_PEER_ADDRESS, "");
+        if (!saved.isEmpty() && saved.equalsIgnoreCase(peerAddress)) endSession(context);
+    }
+
     /** This phone's running session, or null when there is none or it can no longer be measured. */
     static SessionStats getActiveSession(Context context, String peerAddress) {
         SharedPreferences p = prefs(context);
@@ -86,6 +92,20 @@ final class SessionUsageTracker {
         long used = computeDeltaBytes(start, current);
         return new SessionStats(used, duration, isActiveWifiUnmetered(context),
                 isHighBurnRate(used, duration));
+    }
+
+    /** Whether this device's internet runs over Wi-Fi right now. False when unknown. */
+    @SuppressLint("MissingPermission")
+    static boolean isOnWifi(Context context) {
+        try {
+            ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network network = cm.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
+            return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (SecurityException ignored) {
+            return false;
+        }
     }
 
     /** False when unknown. Needs ACCESS_NETWORK_STATE; without it this is always false. */

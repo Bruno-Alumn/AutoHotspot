@@ -3,6 +3,7 @@ package io.github.brunoalumn.autohotspot;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.Locale;
 import org.json.JSONObject;
 
 /** UI-only state that must survive theme changes, folds and process death. */
@@ -14,6 +15,10 @@ final class UiPrefs {
     private static final String KEY_LAST_WAKE_ADDRESS = "last_wake_address";
     private static final String KEY_LAST_WAKE_TIME_MS = "last_wake_time_ms";
     private static final String KEY_QS_TILE_ADDED = "qs_tile_added";
+    private static final String KEY_SETUP_DONE = "setup_done";
+    private static final String KEY_PLAN_SETUP_SKIPPED = "plan_setup_skipped";
+    private static final String KEY_TILE_TIP_DISMISSED = "tile_tip_dismissed";
+    private static final String KEY_METERED_DISMISSED_PREFIX = "metered_nudge_dismissed_";
 
     private UiPrefs() {}
 
@@ -92,6 +97,46 @@ final class UiPrefs {
     static void setQsTileAdded(Context context, boolean added) {
         if (isQsTileAdded(context) == added) return;
         prefs(context).edit().putBoolean(KEY_QS_TILE_ADDED, added).apply();
+    }
+
+    /** Set once every sender setup step is behind the user, so the setup card never returns. */
+    static boolean isSetupDone(Context context) {
+        return prefs(context).getBoolean(KEY_SETUP_DONE, false);
+    }
+
+    static void setSetupDone(Context context, boolean done) {
+        prefs(context).edit().putBoolean(KEY_SETUP_DONE, done).apply();
+    }
+
+    static boolean isPlanSetupSkipped(Context context) {
+        return prefs(context).getBoolean(KEY_PLAN_SETUP_SKIPPED, false);
+    }
+
+    static void setPlanSetupSkipped(Context context, boolean skipped) {
+        prefs(context).edit().putBoolean(KEY_PLAN_SETUP_SKIPPED, skipped).apply();
+    }
+
+    static boolean isTileTipDismissed(Context context) {
+        return prefs(context).getBoolean(KEY_TILE_TIP_DISMISSED, false);
+    }
+
+    static void setTileTipDismissed(Context context, boolean dismissed) {
+        prefs(context).edit().putBoolean(KEY_TILE_TIP_DISMISSED, dismissed).apply();
+    }
+
+    static boolean isMeteredNudgeDismissed(Context context, String btAddress) {
+        return prefs(context).getBoolean(meteredKey(btAddress), false);
+    }
+
+    static void setMeteredNudgeDismissed(Context context, String btAddress, boolean dismissed) {
+        SharedPreferences.Editor edit = prefs(context).edit();
+        if (dismissed) edit.putBoolean(meteredKey(btAddress), true);
+        else edit.remove(meteredKey(btAddress));
+        edit.apply();
+    }
+
+    private static String meteredKey(String btAddress) {
+        return KEY_METERED_DISMISSED_PREFIX + btAddress.trim().toUpperCase(Locale.ROOT);
     }
 
     private static SharedPreferences prefs(Context context) {

@@ -1,62 +1,221 @@
+<div align="center">
+
+<img src="docs/media/icon.png" width="128" height="128" alt="AutoHotspot app icon">
+
 # AutoHotspot
 
-Instant, targeted cross-brand Auto Hotspot for Android — wake a specific paired phone's Mobile Hotspot over encrypted Bluetooth and auto-join its Wi-Fi in one tap, with **zero root**, **zero ADB**, and **zero cloud account**.
+**Your other phone's hotspot, one tap away.**
 
-Built so non-Samsung phones (like an OPPO Find N5) can enjoy Samsung-style one-tap Auto Hotspot across multiple nearby phones (e.g. a Galaxy S24 Ultra and Galaxy Z Flip5) without ever waking the wrong phone.
+Turn on a paired Android phone's hotspot over Bluetooth, without touching it or locking yourself into one brand.
+
+<a href="https://github.com/Bruno-Alumn/AutoHotspot/releases/latest"><img src="https://img.shields.io/badge/Download_for_Android-155FE6?style=for-the-badge&logo=android&logoColor=white" alt="Download AutoHotspot for Android" height="36"></a>
+
+<a href="https://github.com/Bruno-Alumn/AutoHotspot/releases/latest"><img src="https://img.shields.io/github/v/release/Bruno-Alumn/AutoHotspot?style=flat-square&color=155FE6&label=release" alt="Latest release"></a>
+<img src="https://img.shields.io/badge/Android-12%2B-1f2937?style=flat-square&logo=android&logoColor=white" alt="Android 12 or later">
+<img src="https://img.shields.io/badge/macOS-12%2B-1f2937?style=flat-square&logo=apple&logoColor=white" alt="macOS 12 or later companion">
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-2774c8?style=flat-square" alt="GPL-3.0 license"></a>
+
+[Features](#features) · [Install](#install) · [Using AutoHotspot](#using-autohotspot) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy) · [Contribute](#contribute)
+
+</div>
+
+---
+
+AutoHotspot lets one Android phone wake and turn off another phone's hotspot
+over a direct Bluetooth link. Tap **Connect** from your Quick Settings tile,
+home screen widget or the app, and the phone in your bag turns on its hotspot
+and reports its battery, signal and remaining mobile data back to you. It works
+between different brands with no root, no cloud relay and no carrier add-on.
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/home-dark.png">
+    <img src="docs/media/home-light.png" width="340" alt="AutoHotspot on a receiver phone: two paired hotspot phones (Galaxy S24 Ultra at 81% battery with 64.2 GB left and Galaxy Z Flip5 at 54% battery with 18.6 GB left), each with a data gauge and Connect button, above a docked Connect best phone button.">
+  </picture>
+</div>
 
 ## Features
 
-- **Targeted unicast Bluetooth wake** — pick the exact phone you want to connect to; other nearby phones stay completely untouched.
-- **Live remaining GB & battery telemetry (offline)** — see each host phone's remaining prepaid data (e.g. Vodafone ES 28-day cycle) and battery % right inside the Quick Settings picker over Bluetooth *before* connecting.
-- **Works completely offline** — Bluetooth RFCOMM wake and telemetry work when the client phone has no SIM and no Wi-Fi.
-- **Quick Settings floating sheet** — pull down Quick Settings → tap **Auto Hotspot** → choose your phone → **Connect** or **Off**.
-- **Zero root / zero ADB** — on Samsung host phones, triggers Mobile Hotspot cleanly through Samsung's built-in **Modes & Routines**.
-- **Built-in GitHub Releases updater** — checks `Bruno-Alumn/AutoHotspot` for new signed releases and updates right from inside the app.
-- **Light & OLED Dark Material 3 UI** — fast, edge-to-edge, no background bloat.
+**Targeted hotspot control**
 
-## Download
+- Connects to one specific paired phone over Bluetooth RFCOMM, so waking one phone never wakes another.
+- **Connect best phone** polls all paired phones in parallel and wakes the one with the strongest combination of battery, remaining data and signal.
+- Turns the remote hotspot off by itself when you arrive at home, work or another saved Wi-Fi network, or after a turn-off timer runs out.
+- Reaches every phone from a Quick Settings tile, a 4x1 home screen widget, or a native macOS menu bar companion.
 
-Grab the latest signed APK from [Releases](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest) and install the same APK on each phone.
+**Live battery, signal and data balance**
 
-## Quick Setup
+- Tracks prepaid and monthly data locally on the hotspot phone using Android Usage Access, including tethered traffic, with a 7-day burn chart.
+- Shows each phone's remaining GB, renewal countdown, cellular network type (5G or LTE), signal bars and battery over Bluetooth with no internet needed.
+- Protects your hotspot phone with configurable battery and data limits, and sends a one-tap switch notification when the active phone runs low.
+- Tracks live session traffic and warns when Android treats the hotspot as unmetered Wi-Fi.
 
-### 1. Pair your phones over Bluetooth
-Pair your client phone (e.g. OPPO Find N5) with your host phone(s) (e.g. Galaxy S24 Ultra / Z Flip5) in standard Android Bluetooth Settings.
+**Extras over the same offline link**
 
-### 2. Enable sharing on the host phone (Samsung)
-1. Open **AutoHotspot** → turn on **Allow remote wake**.
-2. Open **Settings → Modes and Routines → Routines → +** (or tap **Open Routines** inside AutoHotspot):
-   - **If:** *Notification received* → App: **AutoHotspot** → Keyword: `HOTSPOT_ON`
-   - **Then:** *Connections* → *Mobile Hotspot* → **Turn on**
-   - *(Optional)* Add a second routine with keyword `HOTSPOT_OFF` → **Turn off**.
-3. Tap **Test hotspot** inside AutoHotspot to verify Mobile Hotspot switches on immediately.
+- Ring a paired phone at full alarm volume over Bluetooth when it is buried in a bag or couch, even on silent.
+- Optional SMS sync for Vodafone ES prepaid renewal and balance alerts, and optional offline Bluetooth forwarding for SMS login codes.
+- Optional alerts when a paired phone finishes charging to your target percentage or drops below your low-battery limit.
 
-### 3. Add the host phone on your client phone
-1. Open **AutoHotspot** → tap **+ Add phone** → choose your paired phone.
-2. Optionally enter its hotspot Wi-Fi name and password so Android auto-joins immediately once woken.
-3. Tap **Quick Settings tile → Add** for 1-tap access from your notification shade.
+## Install
 
-## Building from Source
+1. Download `AutoHotspot-<version>.apk` from the
+   [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest)
+   on each Android phone.
+2. Open the APK and allow your browser or file manager to install apps when Android asks.
+3. Open **AutoHotspot**, pick whether this phone shares or uses a hotspot, and grant **Nearby devices** when prompted.
 
-```bash
+AutoHotspot runs on Android 12 or later, requires no root, and checks GitHub Releases for updates inside the app.
+
+> **A note about signing:** Releases are signed with a consistent private release key (APK signature schemes v1, v2 and v3), so updates install in place without clearing your settings or permissions. On Android 13 or later, Android may block **Usage Access** or **SMS** for sideloaded apps until you open **App info › ⋮ › Allow restricted settings** once.
+
+## Using AutoHotspot
+
+1. **Pair the phones in Android Bluetooth settings.** Both phones need AutoHotspot installed, and each phone only talks to devices you pair and add.
+2. **Set up the hotspot phone (Sender).** Open **AutoHotspot**, choose **Share my hotspot**, turn on **Remote wake**, and follow **Settings › Sharing › Samsung Routine** so the phone toggles its hotspot when it receives a trigger notification. On Samsung phones this takes one Mode & Routine; other brands can trigger on the same notification through MacroDroid or Tasker.
+3. **Add the phone on your Receiver.** Open **AutoHotspot**, choose **Use another phone's hotspot**, tap **Add phone**, pick the paired host, and tap **Connect**.
+
+| Action | What it does |
+|:--|:--|
+| Tap **Connect** on a phone card | Wakes that phone's hotspot over Bluetooth and watches for Wi-Fi to join |
+| Tap **Connect best phone** | Polls all paired phones and wakes the highest-scoring one |
+| Tap the **Auto Hotspot** Quick Settings tile | Opens the phone picker, or wakes the best phone directly if set in **Settings › Connecting** |
+| Tap **⋮** on a phone card | Turn off the hotspot, set a turn-off timer, ring the phone, edit details or remove it |
+| Tap **Settings** in the top bar | Open **Settings** for role switching, limits, alerts, Vodafone SMS sync, SMS login codes, permissions and updates |
+
+Everything beyond daily connecting lives in **Settings** so the home screen stays focused on your phones.
+
+### Mac menu bar companion
+
+A native Swift menu bar app in [`mac-companion/`](mac-companion/README.md) lets
+a Mac (macOS 12 or later) check paired phones' battery and remaining GB and
+wake or turn off their hotspot over Bluetooth.
+
+```sh
+cd mac-companion && ./build.sh && open build/AutoHotspotBar.app
+```
+
+## Troubleshooting
+
+<details>
+<summary><strong>The wake command succeeds, but the hotspot does not turn on</strong></summary>
+
+Open **Settings › Sharing › Samsung Routine** on the hotspot phone and check that the routine matches the notification text from **AutoHotspot** exactly. Also check **Settings › Access › Background battery use** so Android does not pause the listener while the screen is off.
+</details>
+
+<details>
+<summary><strong>"Usage Access" or "SMS" switch is greyed out in Android Settings</strong></summary>
+
+Android 13 and later restrict sensitive permissions for apps installed outside a store. Open Android **Settings › Apps › AutoHotspot**, tap **⋮** in the top right, tap **Allow restricted settings**, then return to **Settings › Access** in AutoHotspot.
+</details>
+
+<details>
+<summary><strong>The phone wakes the hotspot, but does not join Wi-Fi automatically</strong></summary>
+
+Join the hotspot Wi-Fi network manually once on the receiving phone and make sure **Auto-reconnect** is enabled for that network in Android Wi-Fi settings. Android only hands off automatically to saved networks.
+</details>
+
+<details>
+<summary><strong>A paired phone does not appear in the list</strong></summary>
+
+Make sure both phones are paired in Android Bluetooth settings, Bluetooth is turned on, and **Nearby devices** is allowed in **Settings › Access**.
+</details>
+
+## Privacy
+
+AutoHotspot has no accounts, analytics or telemetry, and never sends your
+device names, balances, battery readings or SMS messages off your devices.
+Bluetooth links run directly between phones you pair, and SMS parsing for
+Vodafone alerts and login codes happens only on-device when you turn those
+switches on.
+
+The only network request AutoHotspot makes is to `api.github.com` and
+`github.com` when you check for or download an app update from this repository.
+
+### Permissions
+
+| Permission | Why it's needed |
+|:--|:--|
+| **Nearby devices** (`BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`) | Finds paired phones and opens the direct Bluetooth link to send hotspot, status, ring and login-code commands. Marked `neverForLocation`. |
+| **Notifications** (`POST_NOTIFICATIONS`) | Keeps the host listener alive on the hotspot phone, triggers the hotspot Routine, and shows low-battery, switch, ring and login-code alerts. |
+| **Wi-Fi & network state** (`ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE`) | Checks whether your phone joined Wi-Fi after waking a hotspot, detects unmetered Wi-Fi, and turns off the hotspot when you join another network. |
+| **Usage Access** (`PACKAGE_USAGE_STATS`, optional) | Reads cellular and tethered mobile data counters on the hotspot phone to calculate remaining GB and the 7-day burn chart. |
+| **Basic phone state** (`READ_BASIC_PHONE_STATE`, optional) | Reads the cellular network type (5G or LTE) and signal bar count on the hotspot phone. |
+| **Receive SMS** (`RECEIVE_SMS`, optional) | Off by default. Reads incoming SMS on the hotspot phone only when you enable Vodafone balance sync or offline SMS login-code forwarding. Message bodies are never stored or logged. |
+| **Internet & install packages** (`INTERNET`, `REQUEST_INSTALL_PACKAGES`) | Checks GitHub Releases for newer versions and lets you install a downloaded APK update inside the app. |
+| **Run at startup** (`RECEIVE_BOOT_COMPLETED`) | Restarts the Bluetooth listener after a reboot when **Remote wake** is turned on. |
+
+## Contribute
+
+- **Found something broken?** [Open an issue](https://github.com/Bruno-Alumn/AutoHotspot/issues/new) with your phone models, Android versions and what happened.
+- **Want to help?** Fork the repository, run the unit tests, and open a pull request against `main`. Say what you changed and what you tested on real phones.
+
+Much of AutoHotspot was built with AI coding agents, then compiled, tested and
+exercised on real hardware before merging.
+
+<details>
+<summary><strong>Build from source</strong></summary>
+<br>
+
+Requires JDK 17 and the Android SDK (compileSdk 36, minSdk 31, targetSdk 35).
+
+```sh
+git clone https://github.com/Bruno-Alumn/AutoHotspot.git
+cd AutoHotspot
 ./gradlew testDebugUnitTest assembleDebug
 ```
 
-For signed release builds, create a local `keystore.properties` (gitignored):
+For a signed release APK, create a local `keystore.properties` (gitignored) with
+`storeFile`, `storePassword`, `keyAlias` and `keyPassword`, then run
+`./gradlew assembleRelease`.
 
-```properties
-storeFile=path/to/your.jks
-storePassword=...
-keyAlias=...
-keyPassword=...
+To build the Mac companion on macOS 12 or later with Xcode Command Line Tools:
+
+```sh
+cd mac-companion && ./build.sh
 ```
 
-Then run:
+</details>
 
-```bash
-./gradlew assembleRelease
+<details>
+<summary><strong>Architecture</strong></summary>
+<br>
+
+```
+   Receiver phone / Mac                     Sender phone (SIM)
+   ┌────────────────────────┐               ┌──────────────────────────────┐
+   │ AutoHotspot (Client)   │  BT RFCOMM    │ HotspotHostService           │
+   │  Home / QS Tile        │◄─────────────►│  HOTSPOT_ON / OFF            │
+   │  Widget / Smart Pick   │  1:1 unicast  │  STATUS (GB, 5G/LTE, bat)    │
+   │  Auto-Off / Join watch │  UUID socket  │  RING / OTP forward          │
+   └────────────────────────┘               └──────────────┬───────────────┘
+                                                           │ notification
+                                                           ▼
+                                               Samsung Modes & Routines
+                                                  (toggles Mobile Hotspot)
 ```
 
-## License
+Because Android blocks third-party apps from toggling system tethering directly
+without root, the host posts a targeted local notification when it receives
+`HOTSPOT_ON` or `HOTSPOT_OFF`. A Samsung Mode & Routine (or equivalent
+automation rule) watches for that notification and toggles the system hotspot.
+Each RFCOMM socket connects directly to one bonded Bluetooth MAC address using
+UUID `e9d4f2a0-7b1c-4a3e-9f5d-2c8b1e4a6d90`.
 
-GPL-3.0-only
+</details>
+
+<details>
+<summary><strong>Project documentation</strong></summary>
+<br>
+
+| Document | Contents |
+|:--|:--|
+| [Changelog](CHANGELOG.md) | What changed in each release |
+| [Mac companion](mac-companion/README.md) | Building and pairing the macOS menu bar app |
+
+</details>
+
+---
+
+**GPL-3.0:** © 2026 Bruno-Alumn. See [LICENSE](LICENSE).
+
+<sub>More apps by Bruno-Alumn: [SolStream](https://github.com/Bruno-Alumn/SolStream) · [Tuckaway](https://github.com/Bruno-Alumn/Tuckaway) · [ThockBox](https://github.com/Bruno-Alumn/ThockBox) · [Rinsewrite](https://github.com/Bruno-Alumn/Rinsewrite) · [TailClip](https://github.com/Bruno-Alumn/TailClip)</sub>

@@ -70,6 +70,12 @@ final class AutoOffController {
         if (s != null) s.close();
     }
 
+    /** Stops only if this phone is the one being monitored. */
+    static void stopMonitoring(String btAddress) {
+        Session s = session;
+        if (s != null && s.peer.btAddress.equalsIgnoreCase(btAddress)) stopMonitoring();
+    }
+
     // ── Pure decisions ──
 
     /** Trimmed SSID without surrounding quotes, or "" when Android withheld it. */

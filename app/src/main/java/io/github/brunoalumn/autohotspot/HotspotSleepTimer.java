@@ -52,6 +52,14 @@ final class HotspotSleepTimer {
         arm(app, peer, delayMs, listener);
     }
 
+    /** Cancels the timer only if it belongs to this phone. */
+    static synchronized void cancelFor(Context context, String btAddress) {
+        if (btAddress != null
+                && btAddress.trim().equalsIgnoreCase(prefs(context).getString(KEY_ADDRESS, ""))) {
+            cancel(context);
+        }
+    }
+
     static synchronized void cancel(Context context) {
         disarm();
         prefs(context).edit().clear().apply();
@@ -147,7 +155,7 @@ final class HotspotSleepTimer {
         }
         // HotspotClient reports back on the main thread.
         HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_OFF, (ok, message) -> {
-            if (ok) UiPrefs.clearWake(app, peer.btAddress);
+            if (ok) PeerSession.onTurnedOff(app, peer.btAddress);
             if (listener != null) listener.onSleepTimerFired(peer, ok, message);
         });
     }

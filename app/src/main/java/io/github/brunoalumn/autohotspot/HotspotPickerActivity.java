@@ -178,7 +178,7 @@ public final class HotspotPickerActivity extends Activity
         sheet.addView(header, kit.fullWidth(0));
 
         // Wrap-content plus weight: the list only shrinks and scrolls when the sheet runs out of
-        // room, so the header and the Wi-Fi / Settings row always stay on screen.
+        // room, so the header and the Wi-Fi / Open app row always stay on screen.
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         peersContainer = kit.column();
@@ -189,7 +189,7 @@ public final class HotspotPickerActivity extends Activity
         sheet.addView(scroll, scrollLp);
 
         if (!compact) {
-            smartPickButton = kit.button("Smart pick best phone", UiKit.Style.TONAL, v -> smartPick());
+            smartPickButton = kit.button("Connect best phone", UiKit.Style.FILLED, v -> smartPick());
             smartPickButton.setIconResource(R.drawable.ic_bolt);
             smartPickButton.setVisibility(View.GONE);
             LinearLayout.LayoutParams spLp = kit.fullWidth(8);
@@ -261,7 +261,7 @@ public final class HotspotPickerActivity extends Activity
     private View buildFooter() {
         wifiButton = kit.button("Wi-Fi", UiKit.Style.NEUTRAL, v -> openWifiPanel());
         wifiButton.setIconResource(R.drawable.ic_wifi);
-        MaterialButton settings = kit.button("Settings", UiKit.Style.NEUTRAL, v -> openApp());
+        MaterialButton settings = kit.button("Open app", UiKit.Style.NEUTRAL, v -> openApp());
         if (!kit.compact) return kit.buttonPair(wifiButton, 1f, settings, 1f);
         LinearLayout footer = kit.row(); // Cover screens can't spare the height to stack.
         footer.setBaselineAligned(false);
@@ -301,8 +301,14 @@ public final class HotspotPickerActivity extends Activity
         String message = "";
         boolean error = false;
         boolean wakeActive = false;
+        boolean woken = false;
+        for (PeerUiModel m : models) woken |= m.wakeActive;
+        // After a wake the next step is joining its Wi-Fi, not waking another phone.
+        boolean bestShown = smartPickButton != null && models.size() >= 2 && !woken;
         for (PeerUiModel m : models) {
-            cards.get(m.address).bind(m);
+            PeerCardView card = cards.get(m.address);
+            card.setBestActionShown(bestShown);
+            card.bind(m);
             wakeActive |= m.wakeActive && !m.busy;
             if (!m.message.isEmpty()) {
                 message = m.message;
@@ -317,9 +323,9 @@ public final class HotspotPickerActivity extends Activity
         statusLine.setTextColor(kit.c(error ? R.color.error : R.color.on_surface_variant));
         kit.restyle(wifiButton, wakeActive ? UiKit.Style.FILLED : UiKit.Style.NEUTRAL);
         if (smartPickButton != null) {
-            smartPickButton.setVisibility(models.size() >= 2 ? View.VISIBLE : View.GONE);
+            smartPickButton.setVisibility(bestShown ? View.VISIBLE : View.GONE);
             smartPickButton.setEnabled(!pickingBest && !PeerSession.isBusy());
-            smartPickButton.setText(pickingBest ? "Finding best phone…" : "Smart pick best phone");
+            smartPickButton.setText(pickingBest ? "Finding best phone…" : "Connect best phone");
         }
     }
 
@@ -333,7 +339,7 @@ public final class HotspotPickerActivity extends Activity
             render();
             if (best == null) return;
             if (PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
-                UiKit.setTextOrGone(statusLine, "Smart pick · " + best.reason);
+                UiKit.setTextOrGone(statusLine, "Best phone · " + best.reason);
             }
         });
         if (started) {

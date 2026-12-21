@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to AutoHotspot are documented here.
+
+## 1.8.0
+
+- Moved secondary controls, role selection, thresholds, permissions, Routine setup, and app updates into a dedicated **Settings** screen.
+- Simplified the home screen: Receiver shows only your phones and a docked **Connect best phone** button; Sender shows only the **Remote wake** row and the **Mobile data** card once setup is finished.
+- Added a single attention slot on Home for permissions, updates, first-time setup steps, and the Quick Settings tile tip.
+- Added progressive-disclosure live lines on phone cards with inline sleep timer pills, Wi-Fi join status, and dismissible metered-network nudges.
+- Replaced text-glyph signal bars with a custom-drawn `SignalBarsView` and cleaned up the 7-day burn chart with a dashed daily budget line.
+- Fixed wakes triggered from the Quick Settings tile, home screen widget, and switch notification so they start session tracking and auto-off.
+- Fixed the sleep timer so turning off a hotspot also ends its active usage session.
+- Fixed the **Connect** button staying grey after a command finished.
+
+## 1.7.0
+
+- Added 1-tap **Connect best phone** parallel scoring across paired hotspot phones.
+- Added automatic hotspot turn-off when joining another Wi-Fi network, plus real Wi-Fi join confirmation.
+- Added live session data and duration tracking with a metered Wi-Fi warning.
+- Added low-battery and low-data guardrails on Sender phones and 1-tap switch notifications on Receiver phones.
+- Added an OLED home screen widget and Instant Smart-Wake mode for the Quick Settings tile.
+- Added opt-in Vodafone ES renewal/alert SMS auto-sync and offline Bluetooth SMS 2FA code forwarding.
+- Added cellular network type and signal bars telemetry, offline Bluetooth Ring My Phone, hotspot auto-sleep timer, battery alerts, and a 7-day burn chart.
+- Added the native macOS menu bar companion app in `mac-companion/`.
+
+## 1.6.0
+
+- Rebuilt the Android UI with Material 3 light and pure-black OLED dark themes, persistent phone cards, segmented data gauges with cycle-pace ticks, and drag-to-dismiss Quick Settings picker sheet.
+
+## 1.5.0
+
+- Added Receiver, Sender, and Both device role selection.
+- Fixed hairline divider and progress bar layout heights inside scroll views.
+
+## 1.4.0
+
+- Added responsive layouts for narrow cover screens, standard slab phones, and unfolded foldables.
+
+## 1.3.0
+
+- Added local prepaid mobile data tracking via Android Usage Access and offline Bluetooth status telemetry (battery, charging state, remaining GB, renewal cycle).
+
+## 1.2.0
+
+- Initial public release: offline Bluetooth RFCOMM wake and turn-off, Samsung Modes & Routines bridge, Quick Settings tile, and in-app GitHub Releases updater.

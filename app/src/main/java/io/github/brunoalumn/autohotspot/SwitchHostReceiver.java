@@ -50,13 +50,17 @@ public final class SwitchHostReceiver extends BroadcastReceiver {
                 finish.run();
                 return;
             }
-            UiPrefs.recordWake(app, target.btAddress, System.currentTimeMillis());
+            PeerSession.onWakeAccepted(app, target);
             if (old == null || old.btAddress.equals(target.btAddress)) {
                 main.postDelayed(finish, WIFI_NUDGE_MS);
                 return;
             }
             HotspotClient.sendCommand(app, old, HotspotProtocol.CMD_OFF, (offOk, offMessage) -> {
-                if (!offOk) toast(app, old.name + "'s hotspot may still be on. " + offMessage);
+                if (offOk) {
+                    PeerSession.onTurnedOff(app, old.btAddress);
+                } else {
+                    toast(app, old.name + "'s hotspot may still be on. " + offMessage);
+                }
                 main.postDelayed(finish, WIFI_NUDGE_MS);
             });
         });

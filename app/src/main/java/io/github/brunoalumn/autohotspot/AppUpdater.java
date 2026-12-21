@@ -182,7 +182,7 @@ final class AppUpdater {
                 main().post(() -> {
                     callback.onReadyToInstall();
                     try {
-                        activity.startActivity(install);
+                        app.startActivity(install);
                     } catch (Throwable t) {
                         Log.w(TAG, "Installer launch failed", t);
                         callback.onError("Downloaded update, but couldn't open the installer.");

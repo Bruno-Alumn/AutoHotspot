@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -15,17 +16,22 @@ import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 import androidx.core.content.ContextCompat;
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.progressindicator.CircularProgressIndicatorSpec;
 import com.google.android.material.progressindicator.IndeterminateDrawable;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 
-/** Shared tokens, type styles and view factories for both screens. */
+/** Shared tokens, type styles and view factories for every screen. */
 final class UiKit {
     static final int REGULAR = 400;
     static final int MEDIUM = 500;
@@ -384,8 +390,215 @@ final class UiKit {
         spec.indicatorColors = new int[] {fg};
         b.setIconTint(null);
         b.setIcon(IndeterminateDrawable.createCircularDrawable(ctx, spec));
-        b.setBackgroundTintList(ColorStateList.valueOf(c(R.color.primary_container)));
+        // Per state even though both match: a stateless background isn't told when the button is
+        // enabled again, and would keep its disabled colour after restyle.
+        int bg = c(R.color.primary_container);
+        b.setBackgroundTintList(new ColorStateList(
+                new int[][] {{-android.R.attr.state_enabled}, {}}, new int[] {bg, bg}));
         b.setTextColor(fg);
+    }
+
+    // ── Settings rows ──
+
+    /** One settings row. Setters skip the listener, so rebinding never acts like a tap. */
+    static final class Row {
+        final LinearLayout root;
+        final TextView title;
+        private final UiKit kit;
+        private final TextView subtitle;
+        private TextView value;
+        private MaterialSwitch toggle;
+        private boolean binding;
+
+        private Row(UiKit kit, String title, String subtitle) {
+            this.kit = kit;
+            root = kit.row();
+            root.setBaselineAligned(false);
+            root.setPadding(kit.dp(16), kit.dp(8), kit.dp(16), kit.dp(8));
+            LinearLayout copy = kit.column();
+            this.title = kit.text(title, 16f, R.color.on_surface, MEDIUM);
+            copy.addView(this.title, kit.fullWidth(0));
+            this.subtitle = kit.text("", 13f, R.color.on_surface_variant, REGULAR);
+            copy.addView(this.subtitle, kit.fullWidth(1));
+            root.addView(copy, kit.weighted(1f, 0));
+            setSubtitle(subtitle);
+        }
+
+        void setSubtitle(String text) {
+            setTextOrGone(subtitle, text == null ? "" : text);
+            root.setMinimumHeight(kit.dp(subtitle.getVisibility() == View.VISIBLE ? 72 : 56));
+        }
+
+        void setValue(String text) {
+            setTextOrGone(value, text == null ? "" : text);
+        }
+
+        void setChecked(boolean on) {
+            binding = true;
+            toggle.setChecked(on);
+            binding = false;
+        }
+
+        private void addValue(String text) {
+            value = kit.number("", 14f, R.color.on_surface_variant, MEDIUM);
+            if (kit.largeText) {
+                ((LinearLayout) root.getChildAt(0)).addView(value, 1, kit.fullWidth(2));
+            } else {
+                value.setMaxWidth(kit.dp(180));
+                value.setGravity(Gravity.END);
+                root.addView(value, kit.wrap(12));
+            }
+            setValue(text);
+        }
+
+        private void onTap(Runnable action) {
+            if (action == null) return;
+            root.setBackground(kit.ripple(null, 0));
+            root.setOnClickListener(v -> {
+                tick(v);
+                action.run();
+            });
+            setRole(root, Button.class);
+        }
+    }
+
+    /** A titled card of rows with inset dividers between them. */
+    LinearLayout settingsGroup(String title, View... rows) {
+        LinearLayout group = column();
+        TextView header = heading(title, 13f, SEMIBOLD);
+        header.setTextColor(c(R.color.on_surface_variant));
+        header.setPadding(dp(16), 0, dp(16), dp(8));
+        group.addView(header, fullWidth(0));
+        LinearLayout card = column();
+        card.setBackground(cardShape(R.color.surface_card, cardRadius()));
+        card.setClipToOutline(true); // Ripples of the first and last row follow the corners.
+        for (View row : rows) {
+            if (card.getChildCount() > 0) card.addView(hairline(), insetHairlineLp());
+            card.addView(row, fullWidth(0));
+        }
+        group.addView(card, fullWidth(0));
+        return group;
+    }
+
+    LinearLayout.LayoutParams insetHairlineLp() {
+        LinearLayout.LayoutParams lp = hairlineLp(0, 0);
+        lp.setMarginStart(dp(16));
+        return lp;
+    }
+
+    Row switchRow(String title, String subtitle, boolean checked, Consumer<Boolean> onChange) {
+        Row row = new Row(this, title, subtitle);
+        row.toggle = rowSwitch(row.root);
+        row.setChecked(checked);
+        row.toggle.setOnCheckedChangeListener((b, on) -> {
+            if (row.binding) return;
+            toggle(b, on);
+            onChange.accept(on);
+        });
+        return row;
+    }
+
+    /** Adds a switch that the whole row operates and speaks for. */
+    MaterialSwitch rowSwitch(LinearLayout row) {
+        MaterialSwitch toggle = new MaterialSwitch(ctx);
+        toggle.setClickable(false);
+        toggle.setFocusable(false);
+        toggle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(toggle, wrap(12));
+        row.setBackground(ripple(null, 0));
+        row.setOnClickListener(v -> toggle.toggle());
+        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(Switch.class.getName());
+                info.setCheckable(true);
+                info.setChecked(toggle.isChecked());
+            }
+        });
+        return toggle;
+    }
+
+    /** Current value at the end; tapping changes it. A null action makes it plain information. */
+    Row valueRow(String title, String subtitle, String value, Runnable action) {
+        Row row = new Row(this, title, subtitle);
+        row.addValue(value);
+        row.onTap(action);
+        return row;
+    }
+
+    /** Leads somewhere else, or acts at once when {@code endIconRes} is 0. */
+    Row actionRow(String title, String subtitle, int endIconRes, Runnable action) {
+        Row row = new Row(this, title, subtitle);
+        if (endIconRes != 0) {
+            row.root.addView(icon(endIconRes, R.color.on_surface_variant), square(24, 12));
+        }
+        row.onTap(action);
+        return row;
+    }
+
+    /** Something that is either done, shown as {@code doneLabel}, or fixed with a button. */
+    Row statusRow(String title, String subtitle, boolean done, String doneLabel,
+                  String actionLabel, Style actionStyle, Runnable action) {
+        Row row = new Row(this, title, subtitle);
+        if (done) {
+            row.addValue(doneLabel);
+        } else {
+            MaterialButton b = button(actionLabel, actionStyle, v -> action.run());
+            b.setContentDescription(actionLabel + " " + title);
+            row.root.addView(b, wrap(12));
+        }
+        return row;
+    }
+
+    /** The screen's one main action, 56dp high. */
+    MaterialButton dockButton(String label, View.OnClickListener listener) {
+        MaterialButton b = button(label, Style.FILLED, listener);
+        b.setTextSize(16f);
+        b.setMinHeight(dp(56));
+        b.setMinimumHeight(dp(56));
+        b.setCornerRadius(dp(28));
+        return b;
+    }
+
+    static void setRole(View v, Class<?> widget) {
+        v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                info.setClassName(widget.getName());
+            }
+        });
+    }
+
+    // ── Motion ──
+
+    private static final long FADE_MS = 180L;
+
+    /** Shows with a short fade and slide, hides with a fade; at once when not animating. */
+    void setShown(View v, boolean shown, boolean animate) {
+        boolean target = v.getTag(R.id.kit_shown) instanceof Boolean
+                ? (Boolean) v.getTag(R.id.kit_shown) : v.getVisibility() == View.VISIBLE;
+        if (target == shown && animate) return;
+        v.setTag(R.id.kit_shown, shown);
+        v.animate().cancel();
+        if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
+            v.setAlpha(1f);
+            v.setTranslationY(0f);
+            v.setVisibility(shown ? View.VISIBLE : View.GONE);
+        } else if (shown) {
+            if (v.getVisibility() != View.VISIBLE) {
+                v.setAlpha(0f);
+                v.setTranslationY(dp(8));
+                v.setVisibility(View.VISIBLE);
+            }
+            v.animate().alpha(1f).translationY(0f).setDuration(FADE_MS).withEndAction(null).start();
+        } else {
+            v.animate().alpha(0f).setDuration(FADE_MS).withEndAction(() -> {
+                v.setVisibility(View.GONE);
+                v.setAlpha(1f);
+            }).start();
+        }
     }
 
     // ── Haptics ──

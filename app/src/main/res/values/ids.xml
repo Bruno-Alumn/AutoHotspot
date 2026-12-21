@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Whether UiKit.setShown is showing a view, including while it still fades out. -->
+    <item name="kit_shown" type="id" />
+</resources>

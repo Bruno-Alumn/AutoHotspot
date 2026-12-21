@@ -205,7 +205,7 @@ final class HotspotClient {
             } catch (Exception e) {
                 Log.w(TAG, "RFCOMM send failed to " + peer.btAddress, e);
                 deliver(callback, false, "Couldn't reach " + peer.name
-                        + " — make sure Bluetooth and Allow remote wake are on there.");
+                        + " — make sure Bluetooth and Remote wake are on there.");
             } finally {
                 if (watchdog != null) MAIN.removeCallbacks(watchdog);
                 if (socket != null) {
