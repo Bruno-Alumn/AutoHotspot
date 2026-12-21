@@ -71,7 +71,7 @@ public final class HotspotPickerActivity extends Activity {
         Configuration cfg = getResources().getConfiguration();
         int widthDp = cfg.screenWidthDp;
         int heightDp = cfg.screenHeightDp;
-        isCompact = widthDp < 360 || heightDp < 480;
+        isCompact = widthDp < 330 || heightDp < 480;
         boolean isWide = widthDp >= 520;
 
         int surfaceCard = c(R.color.surface_card);
@@ -319,7 +319,10 @@ public final class HotspotPickerActivity extends Activity {
 
             if (!isBusy && st != null && st.hasLivePlanData()) {
                 int barColor = isLive ? dataToneColor(st) : c(R.color.outline);
-                info.addView(progressBar(st.remainingFraction(), barColor, 3.5f), margins(0, 5, 10, 0));
+                LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(3.5f));
+                barLp.setMargins(0, dp(5), dp(10), 0);
+                info.addView(progressBar(st.remainingFraction(), barColor, 3.5f), barLp);
             }
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 

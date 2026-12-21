@@ -138,13 +138,52 @@ public final class MainActivity extends Activity {
 
     private void mountAdaptiveUi() {
         int widthDp = getResources().getConfiguration().screenWidthDp;
-        isCompactWidth = widthDp < 360;
-        isWideLayout = widthDp >= 620;
+        isCompactWidth = widthDp < 330;
+        isWideLayout = widthDp >= 600;
         setContentView(buildUi());
         refreshUi();
         if (pendingRelease != null) {
             bindUpdateBanner(pendingRelease);
         }
+    }
+
+    private void selectRole(String role) {
+        HotspotPeerStore.setDeviceRole(this, role);
+        if (HotspotPeerStore.ROLE_CLIENT.equals(role) && HotspotPeerStore.isHostEnabled(this)) {
+            HotspotPeerStore.setHostEnabled(this, false);
+            HotspotHostService.stop(this);
+        }
+        mountAdaptiveUi();
+        if (!HotspotPeerStore.ROLE_HOST.equals(role)) {
+            pollAllPeerStatuses(false);
+        }
+    }
+
+    private void showRolePickerMenu(View anchor) {
+        String current = HotspotPeerStore.getDeviceRole(this);
+        PopupMenu menu = new PopupMenu(this, anchor, Gravity.END);
+        menu.getMenu().add(0, 1, 0,
+                (HotspotPeerStore.ROLE_CLIENT.equals(current) ? "✓ " : "") + "Receiver · Use hotspots");
+        menu.getMenu().add(0, 2, 1,
+                (HotspotPeerStore.ROLE_HOST.equals(current) ? "✓ " : "") + "Sender · Share hotspot");
+        menu.getMenu().add(0, 3, 2,
+                (HotspotPeerStore.ROLE_BOTH.equals(current) ? "✓ " : "") + "Both · Send & receive");
+        menu.setOnMenuItemClickListener(item -> {
+            switch (item.getItemId()) {
+                case 1:
+                    selectRole(HotspotPeerStore.ROLE_CLIENT);
+                    return true;
+                case 2:
+                    selectRole(HotspotPeerStore.ROLE_HOST);
+                    return true;
+                case 3:
+                    selectRole(HotspotPeerStore.ROLE_BOTH);
+                    return true;
+                default:
+                    return false;
+            }
+        });
+        menu.show();
     }
 
     private void requestMissingPermissions() {
@@ -205,8 +244,13 @@ public final class MainActivity extends Activity {
         rootContent = col();
         rootContent.setPadding(dp(horizontalPad), dp(18), dp(horizontalPad), dp(28));
 
+        String role = HotspotPeerStore.getDeviceRole(this);
+        boolean isRoleChosen = !HotspotPeerStore.ROLE_UNSET.equals(role);
+        boolean useTwoColumn = isWideLayout && HotspotPeerStore.ROLE_BOTH.equals(role);
+        int maxContentWidthDp = useTwoColumn ? 920 : 560;
+
         FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
-                isWideLayout ? Math.min(dp(920), getResources().getDisplayMetrics().widthPixels)
+                isWideLayout ? Math.min(dp(maxContentWidthDp), getResources().getDisplayMetrics().widthPixels)
                         : ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL);
@@ -232,16 +276,42 @@ public final class MainActivity extends Activity {
         header.addView(brandBadge, brandLp);
 
         LinearLayout titleCol = col();
-        TextView title = txt("AutoHotspot", isCompactWidth ? 20.5f : 24.5f, onSurface, Typeface.BOLD);
+        TextView title = txt("AutoHotspot", isCompactWidth ? 19.5f : (isRoleChosen ? 21.5f : 24f), onSurface, Typeface.BOLD);
         title.setLetterSpacing(-0.025f);
         title.setSingleLine(true);
         titleCol.addView(title);
-        TextView subtitle = txt("Instant hotspot across your phones",
-                isCompactWidth ? 12f : 13.5f, onSurfaceVariant, Typeface.NORMAL);
+        String headerSub = isRoleChosen ? "One-tap hotspot" : "Instant hotspot across your phones";
+        TextView subtitle = txt(headerSub, isCompactWidth ? 12f : 13f, onSurfaceVariant, Typeface.NORMAL);
         subtitle.setSingleLine(true);
         subtitle.setEllipsize(TextUtils.TruncateAt.END);
-        titleCol.addView(subtitle, margins(0, 1, 8, 0));
+        titleCol.addView(subtitle, margins(0, 1, 6, 0));
         header.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (isRoleChosen) {
+            String roleLabel = HotspotPeerStore.ROLE_CLIENT.equals(role)
+                    ? "Receiver ▾"
+                    : HotspotPeerStore.ROLE_HOST.equals(role)
+                    ? "Sender ▾"
+                    : "Both ▾";
+            int roleBg = HotspotPeerStore.ROLE_HOST.equals(role)
+                    ? c(R.color.success_container)
+                    : primaryContainer;
+            int roleFg = HotspotPeerStore.ROLE_HOST.equals(role)
+                    ? c(R.color.success)
+                    : onPrimaryContainer;
+            TextView rolePill = txt(roleLabel, 12.5f, roleFg, Typeface.BOLD);
+            rolePill.setSingleLine(true);
+            rolePill.setPadding(dp(12), dp(8), dp(12), dp(8));
+            rolePill.setBackground(rippleBg(roleBg, c(R.color.surface_subtle), 18));
+            rolePill.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+                showRolePickerMenu(v);
+            });
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMarginEnd(dp(8));
+            header.addView(rolePill, rlp);
+        }
 
         FrameLayout btIconBtn = circleActionButton(R.drawable.ic_bluetooth, c(R.color.surface_high), onSurfaceVariant,
                 "Bluetooth settings", v -> startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)));
@@ -302,21 +372,42 @@ public final class MainActivity extends Activity {
         updateBanner.addView(updateAction, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
         rootContent.addView(updateBanner, margins(0, 0, 0, 14));
 
-        // ── Adaptive Main Body: 2-column Bento on unfolded Find N5 / tablet, 1-column on phones ──
-        View clientColumn = buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer);
-        View hostColumn = buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer);
+        // ── Role-tailored Main Body ──
+        peerListContainer = null;
+        hostBadge = null;
+        hostIcon = null;
+        hostIconBg = null;
+        hostStatus = null;
+        hostSwitch = null;
+        hostPlanContainer = null;
+        guideContent = null;
+        guideChevron = null;
 
-        if (isWideLayout) {
-            LinearLayout bento = row(Gravity.TOP);
-            LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f);
-            leftLp.setMarginEnd(dp(18));
-            LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
-            bento.addView(clientColumn, leftLp);
-            bento.addView(hostColumn, rightLp);
-            rootContent.addView(bento, matchWrap());
+        if (!isRoleChosen) {
+            rootContent.addView(buildRoleOnboarding(onSurface, onSurfaceVariant, primary, primaryContainer), matchWrap());
+        } else if (HotspotPeerStore.ROLE_CLIENT.equals(role)) {
+            rootContent.addView(
+                    buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer),
+                    matchWrap());
+        } else if (HotspotPeerStore.ROLE_HOST.equals(role)) {
+            rootContent.addView(
+                    buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer),
+                    matchWrap());
         } else {
-            rootContent.addView(clientColumn, margins(0, 0, 0, isCompactWidth ? 16 : 22));
-            rootContent.addView(hostColumn, matchWrap());
+            View clientColumn = buildClientSection(onSurface, onSurfaceVariant, primary, primaryContainer, onPrimaryContainer);
+            View hostColumn = buildHostSection(onSurface, onSurfaceVariant, primaryContainer, onPrimaryContainer);
+            if (useTwoColumn) {
+                LinearLayout bento = row(Gravity.TOP);
+                LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f);
+                leftLp.setMarginEnd(dp(18));
+                LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
+                bento.addView(clientColumn, leftLp);
+                bento.addView(hostColumn, rightLp);
+                rootContent.addView(bento, matchWrap());
+            } else {
+                rootContent.addView(clientColumn, margins(0, 0, 0, isCompactWidth ? 16 : 22));
+                rootContent.addView(hostColumn, matchWrap());
+            }
         }
 
         // ── Calm Footer with Version & Update Check ──
@@ -348,6 +439,77 @@ public final class MainActivity extends Activity {
 
         scroll.addView(outer);
         return scroll;
+    }
+
+    private View buildRoleOnboarding(int onSurface, int onSurfaceVariant, int primary, int primaryContainer) {
+        LinearLayout wrap = col();
+        TextView heading = txt("How will you use this phone?", isCompactWidth ? 18f : 20f, onSurface, Typeface.BOLD);
+        heading.setLetterSpacing(-0.015f);
+        wrap.addView(heading, margins(4, 4, 4, 4));
+        TextView sub = txt("Pick a role to tailor the screen — you can switch anytime.",
+                13.5f, onSurfaceVariant, Typeface.NORMAL);
+        sub.setLineSpacing(dp(1.5f), 1.15f);
+        wrap.addView(sub, margins(4, 0, 4, 16));
+
+        wrap.addView(roleChoiceCard(
+                R.drawable.ic_wifi,
+                primaryContainer,
+                primary,
+                "Receiver · Use hotspots",
+                "Wake your other phones' hotspots over Bluetooth and see their remaining GB.",
+                () -> selectRole(HotspotPeerStore.ROLE_CLIENT)),
+                margins(0, 0, 0, 12));
+
+        wrap.addView(roleChoiceCard(
+                R.drawable.ic_bolt,
+                c(R.color.success_container),
+                c(R.color.success),
+                "Sender · Share hotspot",
+                "Let your paired phones wake this phone's hotspot and track your data plan.",
+                () -> selectRole(HotspotPeerStore.ROLE_HOST)),
+                margins(0, 0, 0, 14));
+
+        TextView bothLink = txt("Use this phone for both", 13.5f, primary, Typeface.BOLD);
+        bothLink.setGravity(Gravity.CENTER);
+        bothLink.setPadding(dp(16), dp(10), dp(16), dp(10));
+        bothLink.setBackground(rippleBg(Color.TRANSPARENT, primaryContainer, 16));
+        bothLink.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            selectRole(HotspotPeerStore.ROLE_BOTH);
+        });
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.CENTER_HORIZONTAL;
+        wrap.addView(bothLink, blp);
+
+        return wrap;
+    }
+
+    private View roleChoiceCard(int iconRes, int iconBg, int iconFg, String title,
+                                String description, Runnable onPick) {
+        MaterialCardView cv = card();
+        LinearLayout row = row(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(16), dp(16), dp(16), dp(16));
+        row.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), isCompactWidth ? 20 : 26));
+        row.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            onPick.run();
+        });
+
+        FrameLayout badge = iconCircle(iconRes, 46, 22, iconBg, iconFg, 15);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(46), dp(46));
+        blp.setMarginEnd(dp(14));
+        row.addView(badge, blp);
+
+        LinearLayout copy = col();
+        copy.addView(txt(title, 16f, c(R.color.on_surface), Typeface.BOLD));
+        TextView desc = txt(description, 13f, c(R.color.on_surface_variant), Typeface.NORMAL);
+        desc.setLineSpacing(dp(1.5f), 1.18f);
+        copy.addView(desc, margins(0, 3, 0, 0));
+        row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        cv.addView(row);
+        return cv;
     }
 
     private View buildClientSection(int onSurface, int onSurfaceVariant, int primary,
@@ -402,7 +564,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout tileCopy = col();
         tileCopy.addView(txt("Quick Settings tile", 14.5f, onSurface, Typeface.BOLD));
-        TextView tileSub = txt("Wake a phone right from your shade", 12.5f, onSurfaceVariant, Typeface.NORMAL);
+        TextView tileSub = txt("Wake a phone from your shade", 12.5f, onSurfaceVariant, Typeface.NORMAL);
         tileSub.setSingleLine(true);
         tileSub.setEllipsize(TextUtils.TruncateAt.END);
         tileCopy.addView(tileSub, margins(0, 1, 8, 0));
@@ -478,12 +640,12 @@ public final class MainActivity extends Activity {
         hostBody.addView(hostRow, matchWrap());
 
         // Host Mobile Data Plan
-        hostBody.addView(hairline(), margins(0, 14, 0, 12));
+        hostBody.addView(hairline(), heightMargins(Math.max(1, dp(0.75f)), 0, 14, 0, 12));
         hostPlanContainer = col();
         hostBody.addView(hostPlanContainer, matchWrap());
 
         // Collapsible Samsung Routine Guide
-        hostBody.addView(hairline(), margins(0, 14, 0, 10));
+        hostBody.addView(hairline(), heightMargins(Math.max(1, dp(0.75f)), 0, 14, 0, 10));
         LinearLayout guideToggle = row(Gravity.CENTER_VERTICAL);
         guideToggle.setPadding(dp(4), dp(4), dp(4), dp(4));
         guideToggle.setBackground(rippleBg(Color.TRANSPARENT, c(R.color.surface_high), 12));
@@ -770,7 +932,7 @@ public final class MainActivity extends Activity {
         top.addView(syncBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
         planBox.addView(top, matchWrap());
 
-        planBox.addView(progressBar(live.remainingFraction(), tone, 6), margins(0, 10, 0, 0));
+        planBox.addView(progressBar(live.remainingFraction(), tone, 6), heightMargins(dp(6), 0, 10, 0, 0));
         hostPlanContainer.addView(planBox, matchWrap());
 
         if (!usageOk) {
@@ -862,6 +1024,7 @@ public final class MainActivity extends Activity {
     }
 
     private void pollAllPeerStatuses(boolean manual) {
+        if (HotspotPeerStore.ROLE_HOST.equals(HotspotPeerStore.getDeviceRole(this))) return;
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
         if (peers.isEmpty()) return;
         for (HotspotPeerStore.Peer p : peers) {
@@ -930,7 +1093,8 @@ public final class MainActivity extends Activity {
 
         for (int i = 0; i < peers.size(); i++) {
             if (i > 0) {
-                peerListContainer.addView(hairline(), margins(isCompactWidth ? 16 : 70, 0, 16, 0));
+                peerListContainer.addView(hairline(),
+                        heightMargins(Math.max(1, dp(0.75f)), isCompactWidth ? 16 : 70, 0, 16, 0));
             }
             peerListContainer.addView(buildPeerRow(peers.get(i)), matchWrap());
         }
@@ -949,19 +1113,19 @@ public final class MainActivity extends Activity {
         boolean isLive = livePeerAddresses.contains(key);
 
         LinearLayout row = row(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(isCompactWidth ? 12 : 16), dp(13), dp(8), dp(13));
+        row.setPadding(dp(isCompactWidth ? 12 : 14), dp(13), dp(6), dp(13));
 
         if (!isCompactWidth) {
             int badgeBg = c(isWoken ? R.color.success_container : R.color.primary_container);
             int badgeFg = c(isWoken ? R.color.success : R.color.primary);
-            FrameLayout avatar = iconCircle(R.drawable.ic_hotspot_tile, 42, 20, badgeBg, badgeFg, 21);
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(42), dp(42));
-            avLp.setMarginEnd(dp(12));
+            FrameLayout avatar = iconCircle(R.drawable.ic_hotspot_tile, 38, 19, badgeBg, badgeFg, 19);
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+            avLp.setMarginEnd(dp(10));
             row.addView(avatar, avLp);
         }
 
         LinearLayout info = col();
-        TextView nameTv = txt(peer.name, isCompactWidth ? 14.5f : 15.5f, c(R.color.on_surface), Typeface.BOLD);
+        TextView nameTv = txt(peer.name, isCompactWidth ? 14.5f : 15f, c(R.color.on_surface), Typeface.BOLD);
         nameTv.setSingleLine(true);
         nameTv.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(nameTv);
@@ -998,7 +1162,7 @@ public final class MainActivity extends Activity {
 
         if (!isBusy && status != null && status.hasLivePlanData()) {
             int barColor = isLive ? dataToneColor(status) : c(R.color.outline);
-            info.addView(progressBar(status.remainingFraction(), barColor, 4), margins(0, 6, 12, 0));
+            info.addView(progressBar(status.remainingFraction(), barColor, 4), heightMargins(dp(4), 0, 6, 12, 0));
         }
         row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -1008,22 +1172,22 @@ public final class MainActivity extends Activity {
                 c(isBusy ? R.color.on_primary_container : R.color.on_primary));
         connectBtn.setEnabled(!isBusy);
         connectBtn.setSingleLine(true);
-        connectBtn.setTextSize(isCompactWidth ? 12f : 13f);
+        connectBtn.setTextSize(isCompactWidth ? 12f : 12.8f);
         connectBtn.setCornerRadius(dp(19));
-        connectBtn.setMinWidth(dp(isCompactWidth ? 72 : 84));
-        connectBtn.setPadding(dp(isCompactWidth ? 11 : 14), 0, dp(isCompactWidth ? 11 : 14), 0);
+        connectBtn.setMinWidth(dp(isCompactWidth ? 70 : 76));
+        connectBtn.setPadding(dp(isCompactWidth ? 10 : 12), 0, dp(isCompactWidth ? 10 : 12), 0);
         connectBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
             sendPeerCmd(peer, HotspotProtocol.CMD_ON);
         });
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(isCompactWidth ? 36 : 38));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(isCompactWidth ? 35 : 37));
         cLp.setMarginEnd(dp(2));
         row.addView(connectBtn, cLp);
 
         FrameLayout moreBtn = circleActionButton(R.drawable.ic_more_vert, Color.TRANSPARENT,
                 c(R.color.on_surface_variant), "More options", v -> showPeerMenu(v, peer));
-        row.addView(moreBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        row.addView(moreBtn, new LinearLayout.LayoutParams(dp(32), dp(36)));
 
         return row;
     }
@@ -1408,6 +1572,13 @@ public final class MainActivity extends Activity {
 
     private LinearLayout.LayoutParams margins(int l, int t, int r, int b) {
         LinearLayout.LayoutParams lp = matchWrap();
+        lp.setMargins(dp(l), dp(t), dp(r), dp(b));
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams heightMargins(int heightPx, int l, int t, int r, int b) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, heightPx);
         lp.setMargins(dp(l), dp(t), dp(r), dp(b));
         return lp;
     }

@@ -12,7 +12,13 @@ final class HotspotPeerStore {
     private static final String PREFS = "autohotspot_prefs";
     private static final String KEY_PEERS = "peers_json";
     private static final String KEY_HOST_ENABLED = "host_enabled";
+    private static final String KEY_DEVICE_ROLE = "device_role";
     private static final String KEY_STATUS_PREFIX = "peer_status_";
+
+    static final String ROLE_UNSET = "";
+    static final String ROLE_CLIENT = "client";
+    static final String ROLE_HOST = "host";
+    static final String ROLE_BOTH = "both";
 
     static final class Peer {
         final String name;
@@ -36,6 +42,16 @@ final class HotspotPeerStore {
 
     static void setHostEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_HOST_ENABLED, enabled).apply();
+    }
+
+    static String getDeviceRole(Context context) {
+        return prefs(context).getString(KEY_DEVICE_ROLE, ROLE_UNSET);
+    }
+
+    static void setDeviceRole(Context context, String role) {
+        String safe = (ROLE_CLIENT.equals(role) || ROLE_HOST.equals(role) || ROLE_BOTH.equals(role))
+                ? role : ROLE_UNSET;
+        prefs(context).edit().putString(KEY_DEVICE_ROLE, safe).apply();
     }
 
     static List<Peer> loadPeers(Context context) {
