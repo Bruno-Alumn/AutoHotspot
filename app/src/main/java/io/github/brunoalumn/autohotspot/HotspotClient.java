@@ -28,13 +28,79 @@ import java.util.concurrent.Executors;
 final class HotspotClient {
     private static final String TAG = "AutoHotspotClient";
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(3);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     interface Callback {
         void onComplete(boolean ok, String message);
     }
 
+    interface StatusCallback {
+        void onStatus(HotspotProtocol.HostStatus status, boolean live);
+    }
+
     private HotspotClient() {}
+
+    static void queryStatus(Context context, HotspotPeerStore.Peer peer, StatusCallback callback) {
+        Context app = context.getApplicationContext();
+        STATUS_POOL.execute(() -> {
+            if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED) {
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                return;
+            }
+            BluetoothManager bm = app.getSystemService(BluetoothManager.class);
+            BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+            if (adapter == null || !adapter.isEnabled()) {
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                return;
+            }
+            BluetoothDevice target;
+            try {
+                target = adapter.getRemoteDevice(peer.btAddress);
+            } catch (IllegalArgumentException e) {
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                return;
+            }
+            if (target.getBondState() != BluetoothDevice.BOND_BONDED) {
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                return;
+            }
+
+            BluetoothSocket socket = null;
+            try {
+                socket = target.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID);
+                socket.connect();
+
+                OutputStream out = socket.getOutputStream();
+                out.write((HotspotProtocol.CMD_STATUS + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                String reply = reader.readLine();
+                HotspotProtocol.HostStatus parsed =
+                        HotspotProtocol.parseStatusResponse(reply, System.currentTimeMillis());
+                if (parsed != null) {
+                    HotspotPeerStore.savePeerStatus(app, peer.btAddress, parsed);
+                    deliverStatus(callback, parsed, true);
+                } else {
+                    deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                }
+            } catch (Exception e) {
+                Log.d(TAG, "STATUS poll skipped for " + peer.btAddress + ": " + e.getMessage());
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Throwable ignored) {}
+                }
+            }
+        });
+    }
+
+    private static void deliverStatus(StatusCallback cb, HotspotProtocol.HostStatus status, boolean live) {
+        if (cb != null) MAIN.post(() -> cb.onStatus(status, live));
+    }
 
     static void sendCommand(Context context, HotspotPeerStore.Peer peer, String command, Callback callback) {
         Context app = context.getApplicationContext();

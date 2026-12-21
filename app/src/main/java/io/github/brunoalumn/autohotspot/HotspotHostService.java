@@ -169,12 +169,18 @@ public final class HotspotHostService extends Service {
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
             String cmd = HotspotProtocol.normalizeCommand(reader.readLine());
-            String resp = HotspotProtocol.responseFor(cmd, adapter.getName());
-
-            if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
-                final String finalSender = senderName;
-                main.post(() -> postTriggerNotification(getApplicationContext(), cmd, finalSender));
-                Log.i(TAG, "Triggered " + cmd + " from bonded peer " + senderName);
+            String resp;
+            if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
+                HotspotProtocol.HostStatus status = DataPlanTracker.buildLiveStatus(
+                        getApplicationContext(), adapter.getName());
+                resp = HotspotProtocol.formatStatusResponse(status);
+            } else {
+                resp = HotspotProtocol.responseFor(cmd, adapter.getName());
+                if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
+                    final String finalSender = senderName;
+                    main.post(() -> postTriggerNotification(getApplicationContext(), cmd, finalSender));
+                    Log.i(TAG, "Triggered " + cmd + " from bonded peer " + senderName);
+                }
             }
             OutputStream out = s.getOutputStream();
             out.write((resp + "\n").getBytes(StandardCharsets.UTF_8));

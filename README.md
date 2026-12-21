@@ -7,7 +7,8 @@ Built so non-Samsung phones (like an OPPO Find N5) can enjoy Samsung-style one-t
 ## Features
 
 - **Targeted unicast Bluetooth wake** — pick the exact phone you want to connect to; other nearby phones stay completely untouched.
-- **Works completely offline** — Bluetooth RFCOMM wake works when the client phone has no SIM and no Wi-Fi.
+- **Live remaining GB & battery telemetry (offline)** — see each host phone's remaining prepaid data (e.g. Vodafone ES 28-day cycle) and battery % right inside the Quick Settings picker over Bluetooth *before* connecting.
+- **Works completely offline** — Bluetooth RFCOMM wake and telemetry work when the client phone has no SIM and no Wi-Fi.
 - **Quick Settings floating sheet** — pull down Quick Settings → tap **Auto Hotspot** → choose your phone → **Connect** or **Off**.
 - **Zero root / zero ADB** — on Samsung host phones, triggers Mobile Hotspot cleanly through Samsung's built-in **Modes & Routines**.
 - **Built-in GitHub Releases updater** — checks `Bruno-Alumn/AutoHotspot` for new signed releases and updates right from inside the app.

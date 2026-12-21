@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import java.util.Locale;
 import java.util.UUID;
+import org.json.JSONObject;
 
 /**
- * Unicast Bluetooth RFCOMM protocol for targeted remote hotspot waking.
- * Every request is addressed strictly to one paired peer's Bluetooth MAC address,
- * so nearby third devices are never awakened redundantly.
+ * Minimal, strictly unicast Bluetooth RFCOMM wire protocol between paired devices.
+ *
+ * Client connects directly to one chosen bonded device's MAC address and sends a single
+ * newline-terminated command (HOTSPOT_ON, HOTSPOT_OFF, PING, or STATUS). Because RFCOMM
+ * is point-to-point to one MAC, choosing Z Flip5 vs S24 Ultra can never wake the other phone.
  */
 final class HotspotProtocol {
     static final String SERVICE_NAME = "AutoHotspot";
@@ -15,39 +19,129 @@ final class HotspotProtocol {
     static final String CMD_ON = "HOTSPOT_ON";
     static final String CMD_OFF = "HOTSPOT_OFF";
     static final String CMD_PING = "PING";
+    static final String CMD_STATUS = "STATUS";
 
-    static final String RESP_OK_ON = "OK:HOTSPOT_ON";
-    static final String RESP_OK_OFF = "OK:HOTSPOT_OFF";
+    static final String RESP_OK_ON = "OK:" + CMD_ON;
+    static final String RESP_OK_OFF = "OK:" + CMD_OFF;
     static final String RESP_PONG_PREFIX = "PONG:";
+    static final String RESP_STATUS_PREFIX = "STATUS:";
     static final String RESP_ERR_PREFIX = "ERR:";
+
+    static final class HostStatus {
+        final String hostName;
+        final boolean planEnabled;
+        final boolean usageAccessGranted;
+        final double remainingGb;
+        final double totalGb;
+        final int daysLeft;
+        final int batteryPct;
+        final boolean charging;
+        final long updatedAtMs;
+
+        HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
+                   double remainingGb, double totalGb, int daysLeft,
+                   int batteryPct, boolean charging, long updatedAtMs) {
+            this.hostName = hostName == null ? "" : hostName;
+            this.planEnabled = planEnabled;
+            this.usageAccessGranted = usageAccessGranted;
+            this.remainingGb = Math.max(0.0, remainingGb);
+            this.totalGb = Math.max(0.0, totalGb);
+            this.daysLeft = Math.max(0, daysLeft);
+            this.batteryPct = batteryPct;
+            this.charging = charging;
+            this.updatedAtMs = updatedAtMs;
+        }
+
+        boolean hasLivePlanData() {
+            return planEnabled && usageAccessGranted && totalGb > 0.0;
+        }
+
+        double remainingFraction() {
+            if (totalGb <= 0.0) return 0.0;
+            return Math.max(0.0, Math.min(1.0, remainingGb / totalGb));
+        }
+
+        String formattedGbLeft() {
+            if (remainingGb >= 100.0) {
+                return String.format(Locale.US, "%.0f GB", remainingGb);
+            }
+            return String.format(Locale.US, "%.1f GB", remainingGb);
+        }
+    }
 
     private HotspotProtocol() {}
 
     static String normalizeCommand(String raw) {
         if (raw == null) return "";
-        String trimmed = raw.trim();
-        if (CMD_ON.equals(trimmed) || CMD_OFF.equals(trimmed) || CMD_PING.equals(trimmed)) {
-            return trimmed;
+        String cleaned = raw.trim().toUpperCase(Locale.US);
+        if (CMD_ON.equals(cleaned) || CMD_OFF.equals(cleaned)
+                || CMD_PING.equals(cleaned) || CMD_STATUS.equals(cleaned)) {
+            return cleaned;
         }
         return "";
     }
 
-    static String responseFor(String command, String deviceName) {
-        if (CMD_ON.equals(command)) return RESP_OK_ON;
-        if (CMD_OFF.equals(command)) return RESP_OK_OFF;
-        if (CMD_PING.equals(command)) {
-            String safe = deviceName == null ? "Host" : deviceName.replace('\n', ' ').trim();
-            return RESP_PONG_PREFIX + (safe.isEmpty() ? "Host" : safe);
+    static String responseFor(String rawCommand, String hostName) {
+        String cmd = normalizeCommand(rawCommand);
+        String safeHost = (hostName == null || hostName.trim().isEmpty()) ? "Host" : hostName.trim();
+        switch (cmd) {
+            case CMD_ON:
+                return RESP_OK_ON;
+            case CMD_OFF:
+                return RESP_OK_OFF;
+            case CMD_PING:
+                return RESP_PONG_PREFIX + safeHost;
+            default:
+                return RESP_ERR_PREFIX + "UNKNOWN_COMMAND";
         }
-        return RESP_ERR_PREFIX + "UNKNOWN";
+    }
+
+    static String formatStatusResponse(HostStatus status) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("host", status.hostName);
+            o.put("plan", status.planEnabled);
+            o.put("usage", status.usageAccessGranted);
+            o.put("remGb", Math.round(status.remainingGb * 100.0) / 100.0);
+            o.put("totGb", Math.round(status.totalGb * 100.0) / 100.0);
+            o.put("days", status.daysLeft);
+            o.put("bat", status.batteryPct);
+            o.put("chg", status.charging);
+            return RESP_STATUS_PREFIX + o.toString();
+        } catch (Throwable ignored) {
+            return RESP_ERR_PREFIX + "STATUS_ENCODE";
+        }
+    }
+
+    static HostStatus parseStatusResponse(String line, long nowMs) {
+        if (line == null) return null;
+        String t = line.trim();
+        if (!t.startsWith(RESP_STATUS_PREFIX)) return null;
+        try {
+            JSONObject o = new JSONObject(t.substring(RESP_STATUS_PREFIX.length()).trim());
+            return new HostStatus(
+                    o.optString("host", ""),
+                    o.optBoolean("plan", false),
+                    o.optBoolean("usage", false),
+                    o.optDouble("remGb", 0.0),
+                    o.optDouble("totGb", 0.0),
+                    o.optInt("days", 0),
+                    o.optInt("bat", -1),
+                    o.optBoolean("chg", false),
+                    nowMs);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     static boolean isSuccessResponse(String command, String response) {
         if (response == null) return false;
-        String trimmed = response.trim();
-        if (CMD_ON.equals(command)) return RESP_OK_ON.equals(trimmed);
-        if (CMD_OFF.equals(command)) return RESP_OK_OFF.equals(trimmed);
-        if (CMD_PING.equals(command)) return trimmed.startsWith(RESP_PONG_PREFIX);
+        String r = response.trim();
+        String c = normalizeCommand(command);
+        if (CMD_ON.equals(c)) return RESP_OK_ON.equals(r);
+        if (CMD_OFF.equals(c)) return RESP_OK_OFF.equals(r);
+        if (CMD_PING.equals(c)) return r.startsWith(RESP_PONG_PREFIX);
+        if (CMD_STATUS.equals(c)) return r.startsWith(RESP_STATUS_PREFIX);
         return false;
     }
 }

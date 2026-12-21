@@ -26,7 +26,12 @@ import android.widget.TextView;
 import androidx.core.content.ContextCompat;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Compact, native-feeling floating sheet launched from the Quick Settings tile.
@@ -38,6 +43,8 @@ public final class HotspotPickerActivity extends Activity {
     private MaterialCardView sheet;
     private String busyAddress;
     private String wokenAddress;
+    private final Map<String, HotspotProtocol.HostStatus> peerStatuses = new HashMap<>();
+    private final Set<String> liveAddresses = new HashSet<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -89,6 +96,7 @@ public final class HotspotPickerActivity extends Activity {
         peersContainer = col();
         body.addView(peersContainer, matchWrap());
         renderPeers();
+        pollStatuses();
 
         // Subtle divider + footer
         View divider = new View(this);
@@ -207,15 +215,38 @@ public final class HotspotPickerActivity extends Activity {
             nameTv.setEllipsize(TextUtils.TruncateAt.END);
             info.addView(nameTv);
 
-            String subText = isBusy
-                    ? "Waking hotspot…"
-                    : (peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid);
-            TextView subTv = txt(subText, 12.5f,
-                    c(isBusy ? R.color.primary : (isWoken ? R.color.success : R.color.on_surface_variant)),
-                    Typeface.NORMAL);
+            String key = peer.btAddress.toUpperCase(Locale.US);
+            HotspotProtocol.HostStatus st = peerStatuses.get(key);
+            if (st == null) {
+                st = HotspotPeerStore.loadPeerStatus(this, peer.btAddress);
+                if (st != null) peerStatuses.put(key, st);
+            }
+            boolean isLive = liveAddresses.contains(key);
+
+            String subText;
+            int subColor;
+            if (isBusy) {
+                subText = "Waking hotspot…";
+                subColor = c(R.color.primary);
+            } else if (st != null) {
+                subText = formatTelemetry(st, isLive);
+                subColor = isLive && st.hasLivePlanData()
+                        ? dataToneColor(st)
+                        : c(isWoken ? R.color.success : R.color.on_surface_variant);
+            } else {
+                subText = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
+                subColor = c(isWoken ? R.color.success : R.color.on_surface_variant);
+            }
+            TextView subTv = txt(subText, 12.5f, subColor,
+                    st != null && st.hasLivePlanData() && isLive ? Typeface.BOLD : Typeface.NORMAL);
             subTv.setSingleLine(true);
             subTv.setEllipsize(TextUtils.TruncateAt.END);
             info.addView(subTv, margins(0, 1, 8, 0));
+
+            if (!isBusy && st != null && st.hasLivePlanData()) {
+                int barColor = isLive ? dataToneColor(st) : c(R.color.outline);
+                info.addView(progressBar(st.remainingFraction(), barColor, 3.5f), margins(0, 5, 10, 0));
+            }
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             // Compact circular "Turn off" icon button
@@ -252,6 +283,71 @@ public final class HotspotPickerActivity extends Activity {
 
             peersContainer.addView(row, margins(0, i == 0 ? 0 : 8, 0, 0));
         }
+    }
+
+    private void pollStatuses() {
+        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
+        for (HotspotPeerStore.Peer p : peers) {
+            String key = p.btAddress.toUpperCase(Locale.US);
+            HotspotClient.queryStatus(this, p, (status, live) -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (status != null) peerStatuses.put(key, status);
+                if (live) liveAddresses.add(key);
+                else liveAddresses.remove(key);
+                renderPeers();
+            });
+        }
+    }
+
+    private int dataToneColor(HotspotProtocol.HostStatus status) {
+        if (status.remainingGb < 1.0 || status.remainingFraction() < 0.08) {
+            return c(R.color.error);
+        }
+        if (status.remainingFraction() < 0.22) {
+            return c(R.color.warning);
+        }
+        return c(R.color.success);
+    }
+
+    private String formatTelemetry(HotspotProtocol.HostStatus s, boolean live) {
+        StringBuilder sb = new StringBuilder();
+        if (s.hasLivePlanData()) {
+            sb.append(s.formattedGbLeft()).append(" left");
+            if (s.daysLeft > 0) sb.append(" · ").append(s.daysLeft).append("d");
+        }
+        if (s.batteryPct >= 0) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(s.batteryPct).append("%");
+            if (s.charging) sb.append("⚡");
+        }
+        if (!live && s.updatedAtMs > 0L) {
+            long ageMin = Math.max(0L, (System.currentTimeMillis() - s.updatedAtMs) / 60000L);
+            if (ageMin >= 1L) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(ageMin < 60L ? ageMin + "m ago" : (ageMin / 60L) + "h ago");
+            }
+        }
+        return sb.length() == 0 ? (live ? "Nearby & ready" : "Paired via Bluetooth") : sb.toString();
+    }
+
+    private View progressBar(double fraction, int fillColor, float heightDp) {
+        double clamped = Math.max(0.0, Math.min(1.0, fraction));
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(pillBg(c(R.color.surface_subtle), heightDp / 2f));
+        track.setClipToOutline(true);
+        track.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
+        float fillWeight = (float) Math.max(0.02, clamped);
+        float restWeight = (float) Math.max(0.0, 1.0 - fillWeight);
+        View fill = new View(this);
+        fill.setBackground(pillBg(fillColor, heightDp / 2f));
+        track.addView(fill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fillWeight));
+        if (restWeight > 0.001f) {
+            View rest = new View(this);
+            track.addView(rest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, restWeight));
+        }
+        return track;
     }
 
     private void sendCommand(HotspotPeerStore.Peer peer, String cmd) {

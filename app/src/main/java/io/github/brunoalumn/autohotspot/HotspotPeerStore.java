@@ -12,6 +12,7 @@ final class HotspotPeerStore {
     private static final String PREFS = "autohotspot_prefs";
     private static final String KEY_PEERS = "peers_json";
     private static final String KEY_HOST_ENABLED = "host_enabled";
+    private static final String KEY_STATUS_PREFIX = "peer_status_";
 
     static final class Peer {
         final String name;
@@ -102,6 +103,37 @@ final class HotspotPeerStore {
             } catch (Throwable ignored) {}
         }
         return arr.toString();
+    }
+
+    static void savePeerStatus(Context context, String btAddress, HotspotProtocol.HostStatus status) {
+        if (btAddress == null || btAddress.isEmpty() || status == null) return;
+        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase();
+        try {
+            JSONObject o = new JSONObject();
+            o.put("line", HotspotProtocol.formatStatusResponse(status));
+            o.put("ts", status.updatedAtMs);
+            prefs(context).edit().putString(key, o.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    static HotspotProtocol.HostStatus loadPeerStatus(Context context, String btAddress) {
+        if (btAddress == null || btAddress.isEmpty()) return null;
+        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase();
+        String raw = prefs(context).getString(key, null);
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JSONObject o = new JSONObject(raw);
+            String line = o.optString("line", "");
+            long ts = o.optLong("ts", 0L);
+            return HotspotProtocol.parseStatusResponse(line, ts);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static void clearPeerStatus(Context context, String btAddress) {
+        if (btAddress == null || btAddress.isEmpty()) return;
+        prefs(context).edit().remove(KEY_STATUS_PREFIX + btAddress.trim().toUpperCase()).apply();
     }
 
     private static void savePeers(Context context, List<Peer> peers) {

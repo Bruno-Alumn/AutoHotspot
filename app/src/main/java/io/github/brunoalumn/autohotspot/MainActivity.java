@@ -24,7 +24,11 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.InputType;
 import android.text.TextUtils;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -85,6 +89,7 @@ public final class MainActivity extends Activity {
     private FrameLayout hostIconBg;
     private TextView hostStatus;
     private MaterialSwitch hostSwitch;
+    private LinearLayout hostPlanContainer;
 
     private LinearLayout guideContent;
     private ImageView guideChevron;
@@ -92,6 +97,8 @@ public final class MainActivity extends Activity {
 
     private String busyPeerAddress;
     private String lastAwakenedAddress;
+    private final Map<String, HotspotProtocol.HostStatus> peerStatuses = new HashMap<>();
+    private final Set<String> livePeerAddresses = new HashSet<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -108,6 +115,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshUi();
+        pollAllPeerStatuses(false);
     }
 
     @Override
@@ -251,6 +259,15 @@ public final class MainActivity extends Activity {
         TextView phonesTitle = txt("Your phones", 15, onSurface, Typeface.BOLD);
         phonesHeader.addView(phonesTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        FrameLayout refreshBtn = circleActionButton(R.drawable.ic_refresh, Color.TRANSPARENT, onSurfaceVariant,
+                "Refresh phone status", v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+                    pollAllPeerStatuses(true);
+                });
+        LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        rfLp.setMarginEnd(dp(4));
+        phonesHeader.addView(refreshBtn, rfLp);
+
         MaterialButton addPhoneMini = btn("+ Add phone", primaryContainer, onPrimaryContainer);
         addPhoneMini.setTextSize(13f);
         addPhoneMini.setCornerRadius(dp(18));
@@ -350,6 +367,11 @@ public final class MainActivity extends Activity {
         });
         hostRow.addView(hostSwitch);
         hostBody.addView(hostRow, matchWrap());
+
+        // ── Host Mobile Data Plan (Vodafone Prepago 28-day tracker) ──
+        hostBody.addView(hairline(), margins(0, 14, 0, 12));
+        hostPlanContainer = col();
+        hostBody.addView(hostPlanContainer, matchWrap());
 
         // ── Divider ──
         hostBody.addView(hairline(), margins(0, 14, 0, 10));
@@ -599,6 +621,179 @@ public final class MainActivity extends Activity {
             hostIconBg.setBackground(pillBg(c(hostOn ? R.color.success_container : R.color.surface_high), 22));
             hostIcon.setColorFilter(c(hostOn ? R.color.success : R.color.on_surface_variant));
         }
+        refreshHostPlanUi();
+    }
+
+    private void refreshHostPlanUi() {
+        if (hostPlanContainer == null) return;
+        hostPlanContainer.removeAllViews();
+
+        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(this);
+        boolean usageOk = DataPlanTracker.hasUsageAccess(this);
+
+        if (!cfg.enabled || cfg.totalGb <= 0.0) {
+            LinearLayout setupRow = row(Gravity.CENTER_VERTICAL);
+            LinearLayout copy = col();
+            copy.addView(txt("Mobile data plan", 14.5f, c(R.color.on_surface), Typeface.BOLD));
+            copy.addView(txt("Share remaining GB with your other phone", 12.5f,
+                    c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 2, 8, 0));
+            setupRow.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            MaterialButton setupBtn = btn("Set up", c(R.color.surface_high), c(R.color.on_surface));
+            setupBtn.setTextSize(13f);
+            setupBtn.setCornerRadius(dp(18));
+            setupBtn.setPadding(dp(14), 0, dp(14), 0);
+            setupBtn.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+                showDataPlanDialog();
+            });
+            setupRow.addView(setupBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+            hostPlanContainer.addView(setupRow, matchWrap());
+            return;
+        }
+
+        HotspotProtocol.HostStatus live = DataPlanTracker.buildLiveStatus(this, "");
+        int tone = dataToneColor(live);
+
+        LinearLayout top = row(Gravity.CENTER_VERTICAL);
+        LinearLayout info = col();
+        String headline = live.formattedGbLeft() + " left";
+        info.addView(txt(headline, 15.5f, tone, Typeface.BOLD));
+        String meta = String.format(Locale.US, "of %.0f GB · %dd left · %d-day cycle",
+                cfg.totalGb, live.daysLeft, cfg.cycleDays);
+        info.addView(txt(meta, 12.5f, c(R.color.on_surface_variant), Typeface.NORMAL), margins(0, 1, 8, 0));
+        top.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        MaterialButton syncBtn = btn("Sync GB", c(R.color.primary_container), c(R.color.on_primary_container));
+        syncBtn.setTextSize(12.5f);
+        syncBtn.setCornerRadius(dp(18));
+        syncBtn.setPadding(dp(13), 0, dp(13), 0);
+        syncBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+            showDataPlanDialog();
+        });
+        top.addView(syncBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        hostPlanContainer.addView(top, matchWrap());
+
+        hostPlanContainer.addView(progressBar(live.remainingFraction(), tone, 5), margins(0, 10, 0, 0));
+
+        if (!usageOk) {
+            LinearLayout permRow = row(Gravity.CENTER_VERTICAL);
+            permRow.setPadding(dp(12), dp(9), dp(10), dp(9));
+            permRow.setBackground(pillBg(c(R.color.warning_container), 14));
+            TextView warn = txt("Allow Usage Access so Android counts hotspot GB automatically.",
+                    12f, c(R.color.warning), Typeface.BOLD);
+            warn.setLineSpacing(dp(1), 1.15f);
+            permRow.addView(warn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            MaterialButton grant = btn("Allow", c(R.color.warning), Color.WHITE);
+            grant.setTextSize(12f);
+            grant.setCornerRadius(dp(16));
+            grant.setPadding(dp(12), 0, dp(12), 0);
+            grant.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+            permRow.addView(grant, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+            hostPlanContainer.addView(permRow, margins(0, 10, 0, 0));
+        }
+    }
+
+    private void showDataPlanDialog() {
+        DataPlanTracker.PlanConfig cur = DataPlanTracker.loadConfig(this);
+        HotspotProtocol.HostStatus currentLive = DataPlanTracker.buildLiveStatus(this, "");
+
+        String defaultTotal = cur.totalGb > 0 ? trimZero(cur.totalGb) : "150";
+        String defaultRem = cur.enabled && cur.totalGb > 0
+                ? trimZero(Math.round(currentLive.remainingGb * 10.0) / 10.0)
+                : defaultTotal;
+        String defaultDays = cur.enabled && currentLive.daysLeft > 0
+                ? String.valueOf(currentLive.daysLeft)
+                : String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
+        String defaultCycle = String.valueOf(cur.cycleDays > 0 ? cur.cycleDays : DataPlanTracker.DEFAULT_CYCLE_DAYS);
+
+        LinearLayout form = col();
+        form.setPadding(dp(22), dp(12), dp(22), dp(4));
+
+        TextInputLayout totalField = numericField("Plan allowance (GB)", defaultTotal,
+                "Total GB included each renewal", true);
+        TextInputLayout remField = numericField("GB left right now", defaultRem,
+                "Check Mi Vodafone once — tracks automatically from here", true);
+        TextInputLayout daysField = numericField("Days until renewal", defaultDays,
+                "Days remaining in this cycle", false);
+        TextInputLayout cycleField = numericField("Cycle length (days)", defaultCycle,
+                "Vodafone ES Prepago renews every 28 days", false);
+
+        form.addView(totalField, margins(0, 0, 0, 10));
+        form.addView(remField, margins(0, 0, 0, 10));
+        form.addView(daysField, margins(0, 0, 0, 10));
+        form.addView(cycleField, matchWrap());
+
+        MaterialAlertDialogBuilder dlg = new MaterialAlertDialogBuilder(this)
+                .setTitle(cur.enabled ? "Sync mobile data plan" : "Set up mobile data plan")
+                .setView(form)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", (d, w) -> {
+                    double total = parseDoubleOr(fieldText(totalField), 150.0);
+                    double rem = parseDoubleOr(fieldText(remField), total);
+                    int cycle = Math.max(1, (int) Math.round(parseDoubleOr(fieldText(cycleField), 28.0)));
+                    int days = Math.max(1, (int) Math.round(parseDoubleOr(fieldText(daysField), cycle)));
+                    DataPlanTracker.saveConfig(this, total, rem, days, cycle, System.currentTimeMillis());
+                    refreshHostPlanUi();
+                    if (!DataPlanTracker.hasUsageAccess(this)) {
+                        showFeedback("Plan saved — tap Allow Usage Access so GB updates automatically.", true, false);
+                    } else {
+                        showFeedback("Synced data plan (" + trimZero(rem) + " GB left).", true, false);
+                    }
+                });
+        if (cur.enabled) {
+            dlg.setNeutralButton("Turn off", (d, w) -> {
+                DataPlanTracker.clearConfig(this);
+                refreshHostPlanUi();
+                showFeedback("Mobile data tracking turned off.", true, false);
+            });
+        }
+        dlg.show();
+    }
+
+    private TextInputLayout numericField(String hint, String value, String helper, boolean decimal) {
+        TextInputLayout til = textField(hint, value, helper);
+        if (til.getEditText() != null) {
+            til.getEditText().setInputType(decimal
+                    ? (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL)
+                    : InputType.TYPE_CLASS_NUMBER);
+        }
+        return til;
+    }
+
+    private void pollAllPeerStatuses(boolean manual) {
+        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
+        if (peers.isEmpty()) return;
+        for (HotspotPeerStore.Peer p : peers) {
+            String key = p.btAddress.toUpperCase(Locale.US);
+            HotspotProtocol.HostStatus cached = HotspotPeerStore.loadPeerStatus(this, p.btAddress);
+            if (cached != null && !peerStatuses.containsKey(key)) {
+                peerStatuses.put(key, cached);
+            }
+            HotspotClient.queryStatus(this, p, (status, live) -> {
+                if (status != null) {
+                    peerStatuses.put(key, status);
+                }
+                if (live) {
+                    livePeerAddresses.add(key);
+                } else {
+                    livePeerAddresses.remove(key);
+                }
+                refreshPeersUi();
+            });
+        }
+        refreshPeersUi();
+        if (manual) {
+            showFeedback("Refreshing nearby phones over Bluetooth…", true, true);
+            mainHandler.postDelayed(() -> {
+                if (feedbackPill != null && feedbackPill.getVisibility() == View.VISIBLE
+                        && feedbackText != null
+                        && feedbackText.getText().toString().startsWith("Refreshing")) {
+                    hideFeedback();
+                }
+            }, 2600L);
+        }
     }
 
     private void refreshPeersUi() {
@@ -666,14 +861,38 @@ public final class MainActivity extends Activity {
         nameTv.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(nameTv);
 
-        String sub = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
-        if (isBusy) sub = "Waking hotspot…";
-        TextView subTv = txt(sub, 12.5f,
-                c(isBusy ? R.color.primary : (isWoken ? R.color.success : R.color.on_surface_variant)),
-                Typeface.NORMAL);
+        String key = peer.btAddress.toUpperCase(Locale.US);
+        HotspotProtocol.HostStatus status = peerStatuses.get(key);
+        if (status == null) {
+            status = HotspotPeerStore.loadPeerStatus(this, peer.btAddress);
+            if (status != null) peerStatuses.put(key, status);
+        }
+        boolean isLive = livePeerAddresses.contains(key);
+
+        String sub;
+        int subColor;
+        if (isBusy) {
+            sub = "Waking hotspot…";
+            subColor = c(R.color.primary);
+        } else if (status != null) {
+            sub = formatPeerTelemetry(status, isLive);
+            subColor = isLive && status.hasLivePlanData()
+                    ? dataToneColor(status)
+                    : c(isWoken ? R.color.success : R.color.on_surface_variant);
+        } else {
+            sub = peer.ssid.isEmpty() ? "Paired via Bluetooth" : "Wi-Fi · " + peer.ssid;
+            subColor = c(isWoken ? R.color.success : R.color.on_surface_variant);
+        }
+        TextView subTv = txt(sub, 12.5f, subColor,
+                status != null && status.hasLivePlanData() && isLive ? Typeface.BOLD : Typeface.NORMAL);
         subTv.setSingleLine(true);
         subTv.setEllipsize(TextUtils.TruncateAt.END);
         info.addView(subTv, margins(0, 2, 8, 0));
+
+        if (!isBusy && status != null && status.hasLivePlanData()) {
+            int barColor = isLive ? dataToneColor(status) : c(R.color.outline);
+            info.addView(progressBar(status.remainingFraction(), barColor, 4), margins(0, 6, 12, 0));
+        }
         row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         MaterialButton connectBtn = btn(
@@ -719,6 +938,9 @@ public final class MainActivity extends Activity {
                     return true;
                 case 4:
                     HotspotPeerStore.removePeer(this, peer.btAddress);
+                    HotspotPeerStore.clearPeerStatus(this, peer.btAddress);
+                    peerStatuses.remove(peer.btAddress.toUpperCase(Locale.US));
+                    livePeerAddresses.remove(peer.btAddress.toUpperCase(Locale.US));
                     if (peer.btAddress.equalsIgnoreCase(lastAwakenedAddress)) {
                         lastAwakenedAddress = null;
                     }
@@ -1083,6 +1305,79 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(dp(l), dp(t), dp(r), dp(b));
         return lp;
+    }
+
+    private int dataToneColor(HotspotProtocol.HostStatus status) {
+        if (status.remainingGb < 1.0 || status.remainingFraction() < 0.08) {
+            return c(R.color.error);
+        }
+        if (status.remainingFraction() < 0.22) {
+            return c(R.color.warning);
+        }
+        return c(R.color.success);
+    }
+
+    private String formatPeerTelemetry(HotspotProtocol.HostStatus s, boolean live) {
+        StringBuilder sb = new StringBuilder();
+        if (s.hasLivePlanData()) {
+            sb.append(s.formattedGbLeft()).append(" left");
+            if (s.daysLeft > 0) sb.append(" · ").append(s.daysLeft).append("d");
+        } else if (s.planEnabled && !s.usageAccessGranted) {
+            sb.append("Allow Usage Access on host");
+        }
+        if (s.batteryPct >= 0) {
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append(s.batteryPct).append("%");
+            if (s.charging) sb.append("⚡");
+        }
+        if (!live && s.updatedAtMs > 0L) {
+            long ageMin = Math.max(0L, (System.currentTimeMillis() - s.updatedAtMs) / 60000L);
+            if (ageMin >= 1L) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(ageMin < 60L ? ageMin + "m ago" : (ageMin / 60L) + "h ago");
+            }
+        }
+        if (sb.length() == 0) {
+            return live ? "Nearby & ready" : "Paired via Bluetooth";
+        }
+        return sb.toString();
+    }
+
+    private View progressBar(double fraction, int fillColor, int heightDp) {
+        double clamped = Math.max(0.0, Math.min(1.0, fraction));
+        LinearLayout track = new LinearLayout(this);
+        track.setOrientation(LinearLayout.HORIZONTAL);
+        track.setBackground(pillBg(c(R.color.surface_subtle), heightDp / 2f));
+        track.setClipToOutline(true);
+        track.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp)));
+
+        float fillWeight = (float) Math.max(0.02, clamped);
+        float restWeight = (float) Math.max(0.0, 1.0 - fillWeight);
+        View fill = new View(this);
+        fill.setBackground(pillBg(fillColor, heightDp / 2f));
+        track.addView(fill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fillWeight));
+        if (restWeight > 0.001f) {
+            View rest = new View(this);
+            track.addView(rest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, restWeight));
+        }
+        return track;
+    }
+
+    private static double parseDoubleOr(String raw, double fallback) {
+        if (raw == null || raw.trim().isEmpty()) return fallback;
+        try {
+            return Double.parseDouble(raw.trim().replace(',', '.'));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static String trimZero(double v) {
+        if (Math.abs(v - Math.rint(v)) < 0.001) {
+            return String.format(Locale.US, "%.0f", v);
+        }
+        return String.format(Locale.US, "%.1f", v);
     }
 
     private int c(int res) {
