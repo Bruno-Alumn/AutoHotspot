@@ -8,7 +8,7 @@ import android.content.Intent;
 public final class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        if (HotspotPeerStore.isHostEnabled(context)) {
+        if (HotspotHostService.shouldListen(context)) {
             try {
                 HotspotHostService.start(context);
             } catch (Throwable ignored) {}

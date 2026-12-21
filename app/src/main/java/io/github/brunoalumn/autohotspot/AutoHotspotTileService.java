@@ -21,6 +21,10 @@ public final class AutoHotspotTileService extends TileService {
     @Override
     public void onStartListening() {
         super.onStartListening();
+        refreshTile();
+    }
+
+    private void refreshTile() {
         Tile tile = getQsTile();
         if (tile == null) return;
         UiPrefs.setQsTileAdded(this, true);
@@ -80,6 +84,10 @@ public final class AutoHotspotTileService extends TileService {
     @Override
     public void onClick() {
         super.onClick();
+        if (TileActionMode.isInstantSmartWake(this)
+                && TileActionMode.handleInstantSmartWake(this, this::refreshTile)) {
+            return;
+        }
         Intent intent = new Intent(this, HotspotPickerActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (Build.VERSION.SDK_INT >= 34) {

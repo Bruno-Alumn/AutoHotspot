@@ -44,6 +44,10 @@ public final class HotspotHostService extends Service {
     private Thread acceptThread;
     private final Handler main = new Handler(Looper.getMainLooper());
 
+    static boolean shouldListen(Context context) {
+        return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context);
+    }
+
     static void start(Context context) {
         Intent i = new Intent(context, HotspotHostService.class);
         context.startForegroundService(i);
@@ -92,7 +96,7 @@ public final class HotspotHostService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!HotspotPeerStore.isHostEnabled(this)) {
+        if (!shouldListen(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -100,10 +104,13 @@ public final class HotspotHostService extends Service {
         PendingIntent openApp = PendingIntent.getActivity(
                 this, 0, new Intent(this, MainActivity.class),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        boolean hosting = HotspotPeerStore.isHostEnabled(this);
         Notification fg = new Notification.Builder(this, CHANNEL_SERVICE)
                 .setSmallIcon(R.drawable.ic_hotspot_tile)
                 .setContentTitle("AutoHotspot ready")
-                .setContentText("Paired phones can wake your hotspot")
+                .setContentText(hosting
+                        ? "Paired phones can wake your hotspot"
+                        : "Ready to receive SMS codes over Bluetooth")
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build();
@@ -168,18 +175,39 @@ public final class HotspotHostService extends Service {
 
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-            String cmd = HotspotProtocol.normalizeCommand(reader.readLine());
+            String line = reader.readLine();
+            String cmd = HotspotProtocol.normalizeCommand(line);
             String resp;
-            if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
+            if (line != null && line.startsWith(OtpForwarder.CMD_OTP_PREFIX)) {
+                OtpForwarder.OtpPayload otp = OtpForwarder.isOtpForwardEnabled(this)
+                        ? OtpForwarder.parseOtpCommand(line, System.currentTimeMillis()) : null;
+                if (otp != null) OtpForwarder.postOtpNotification(getApplicationContext(), otp);
+                resp = otp != null ? OtpForwarder.RESP_OK_OTP : HotspotProtocol.RESP_ERR_PREFIX + "OTP";
+            } else if (!HotspotPeerStore.isHostEnabled(this)) {
+                resp = HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED";
+            } else if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
                 HotspotProtocol.HostStatus status = DataPlanTracker.buildLiveStatus(
                         getApplicationContext(), adapter.getName());
                 resp = HotspotProtocol.formatStatusResponse(status);
             } else {
-                resp = HotspotProtocol.responseFor(cmd, adapter.getName());
-                if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
-                    final String finalSender = senderName;
-                    main.post(() -> postTriggerNotification(getApplicationContext(), cmd, finalSender));
-                    Log.i(TAG, "Triggered " + cmd + " from bonded peer " + senderName);
+                HostGuardrailManager.GuardResult guard = HotspotProtocol.CMD_ON.equals(cmd)
+                        ? HostGuardrailManager.checkSenderGuardrail(getApplicationContext(),
+                                DataPlanTracker.buildLiveStatus(getApplicationContext(), adapter.getName()))
+                        : null;
+                if (guard != null && guard.blocked) {
+                    resp = HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
+                    Log.i(TAG, "Refused wake: " + guard.reason);
+                } else {
+                    resp = HotspotProtocol.responseFor(cmd, adapter.getName());
+                    if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
+                        final String finalSender = senderName;
+                        main.post(() -> postTriggerNotification(getApplicationContext(), cmd, finalSender));
+                        Log.i(TAG, "Triggered " + cmd + " from bonded peer " + senderName);
+                    } else if (PhoneRinger.CMD_RING.equals(cmd)) {
+                        final String requester = senderName;
+                        main.post(() -> PhoneRinger.startRinging(getApplicationContext(), requester));
+                        Log.i(TAG, "Ringing for bonded peer " + senderName);
+                    }
                 }
             }
             OutputStream out = s.getOutputStream();

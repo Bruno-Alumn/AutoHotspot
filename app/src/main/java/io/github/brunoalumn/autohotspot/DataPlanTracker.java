@@ -208,11 +208,13 @@ final class DataPlanTracker {
         long now = System.currentTimeMillis();
         int batteryPct = readBatteryPercent(context);
         boolean charging = isCharging(context);
+        CellularSignalReader.SignalInfo signal = CellularSignalReader.read(context);
         PlanConfig cfg = loadConfig(context);
 
         if (!cfg.enabled || cfg.totalGb <= 0.0) {
             return new HotspotProtocol.HostStatus(
-                    hostName, false, hasUsageAccess(context), 0.0, 0.0, 0, batteryPct, charging, now);
+                    hostName, false, hasUsageAccess(context), 0.0, 0.0, 0, batteryPct, charging, now,
+                    DEFAULT_CYCLE_DAYS, signal.netType, signal.bars);
         }
 
         boolean usageOk = hasUsageAccess(context);
@@ -246,7 +248,9 @@ final class DataPlanTracker {
                 batteryPct,
                 charging,
                 now,
-                cfg.cycleDays);
+                cfg.cycleDays,
+                signal.netType,
+                signal.bars);
     }
 
     private static int readBatteryPercent(Context context) {

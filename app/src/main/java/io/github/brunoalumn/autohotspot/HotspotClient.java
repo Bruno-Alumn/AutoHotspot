@@ -181,7 +181,9 @@ final class HotspotClient {
                         new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
                 String reply = reader.readLine();
                 if (!HotspotProtocol.isSuccessResponse(command, reply)) {
-                    deliver(callback, false, peer.name + " didn't respond as expected.");
+                    String blocked = HostGuardrailManager.describeBlockedReply(peer.name, reply);
+                    deliver(callback, false, blocked != null ? blocked
+                            : peer.name + " didn't respond as expected.");
                     return;
                 }
 
@@ -195,6 +197,8 @@ final class HotspotClient {
                     deliver(callback, true, msg);
                 } else if (HotspotProtocol.CMD_OFF.equals(command)) {
                     deliver(callback, true, "Turn-off requested on " + peer.name + ".");
+                } else if (PhoneRinger.CMD_RING.equals(command)) {
+                    deliver(callback, true, peer.name + " is ringing.");
                 } else {
                     deliver(callback, true, peer.name + " is nearby and ready.");
                 }

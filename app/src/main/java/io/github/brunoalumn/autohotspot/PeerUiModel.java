@@ -63,6 +63,8 @@ final class PeerUiModel {
     final String chipText;
     final String batteryText;
     final boolean charging;
+    final String signalText;
+    final String signalQuality;
     final boolean busy;
     final boolean actionsEnabled;
     final boolean wakeActive;
@@ -105,6 +107,9 @@ final class PeerUiModel {
 
         batteryText = s != null && s.batteryPct >= 0 ? s.batteryPct + "%" : "";
         charging = s != null && s.batteryPct >= 0 && s.charging;
+        signalText = live ? CellularSignalReader.formatBadge(
+                new CellularSignalReader.SignalInfo(s.netType, s.signalBars)) : "";
+        signalQuality = live ? CellularSignalReader.signalQualityLabel(s.signalBars) : "";
 
         boolean plan = s != null && s.planEnabled && s.totalGb > 0.0;
         boolean renewed = plan && !live && hasRenewedSince(s, nowMs);
@@ -214,6 +219,7 @@ final class PeerUiModel {
     static String busyLabel(String command) {
         if (HotspotProtocol.CMD_ON.equals(command)) return "Waking…";
         if (HotspotProtocol.CMD_OFF.equals(command)) return "Turning off…";
+        if (PhoneRinger.CMD_RING.equals(command)) return "Ringing…";
         return "Checking…";
     }
 

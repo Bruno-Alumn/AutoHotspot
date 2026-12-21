@@ -62,8 +62,10 @@ public final class HotspotPickerActivity extends Activity
     private LinearLayout sheet;
     private LinearLayout peersContainer;
     private TextView statusLine;
+    private MaterialButton smartPickButton;
     private MaterialButton wifiButton;
     private View emptyState;
+    private boolean pickingBest;
     private boolean dismissing;
 
     @Override
@@ -186,6 +188,17 @@ public final class HotspotPickerActivity extends Activity
         scrollLp.weight = 1f;
         sheet.addView(scroll, scrollLp);
 
+        if (!compact) {
+            smartPickButton = kit.button("Smart pick best phone", UiKit.Style.TONAL, v -> smartPick());
+            smartPickButton.setIconResource(R.drawable.ic_bolt);
+            smartPickButton.setVisibility(View.GONE);
+            LinearLayout.LayoutParams spLp = kit.fullWidth(8);
+            spLp.setMargins(padH, kit.dp(8), padH, 0);
+            sheet.addView(smartPickButton, spLp);
+        } else {
+            smartPickButton = null;
+        }
+
         sheet.addView(kit.hairline(), kit.hairlineLp(compact ? 2 : 12, compact ? 4 : 10));
         View footer = buildFooter();
         LinearLayout.LayoutParams footerLp = kit.fullWidth(0);
@@ -303,6 +316,30 @@ public final class HotspotPickerActivity extends Activity
         UiKit.setTextOrGone(statusLine, message);
         statusLine.setTextColor(kit.c(error ? R.color.error : R.color.on_surface_variant));
         kit.restyle(wifiButton, wakeActive ? UiKit.Style.FILLED : UiKit.Style.NEUTRAL);
+        if (smartPickButton != null) {
+            smartPickButton.setVisibility(models.size() >= 2 ? View.VISIBLE : View.GONE);
+            smartPickButton.setEnabled(!pickingBest && !PeerSession.isBusy());
+            smartPickButton.setText(pickingBest ? "Finding best phone…" : "Smart pick best phone");
+        }
+    }
+
+    private void smartPick() {
+        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
+        if (peers.isEmpty() || PeerSession.isBusy() || pickingBest) return;
+        android.content.Context app = getApplicationContext();
+        boolean started = SmartHostPicker.pick(app, peers, best -> {
+            pickingBest = false;
+            if (isFinishing() || isDestroyed()) return;
+            render();
+            if (best == null) return;
+            if (PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
+                UiKit.setTextOrGone(statusLine, "Smart pick · " + best.reason);
+            }
+        });
+        if (started) {
+            pickingBest = true;
+            render();
+        }
     }
 
     private void layoutPeers(List<String> addresses) {

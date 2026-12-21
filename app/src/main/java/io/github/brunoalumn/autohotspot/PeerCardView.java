@@ -31,6 +31,7 @@ final class PeerCardView extends LinearLayout {
     private LinearLayout battery;
     private ImageView batteryIcon;
     private TextView batteryText;
+    private TextView signalText;
     private LinearLayout dataRow;
     private TextView gb;
     private TextView gbLabel;
@@ -40,6 +41,8 @@ final class PeerCardView extends LinearLayout {
     private TextView headline;
     private DataGaugeView gauge;
     private TextView message;
+    private TextView session;
+    private MaterialButton meteredFix;
     private MaterialButton connect;
     private MaterialButton offButton;
     private ImageButton offIcon;
@@ -81,8 +84,11 @@ final class PeerCardView extends LinearLayout {
         top.addView(identity(17f), kit.weighted(1f, 0));
 
         battery = kit.row();
+        signalText = kit.number("", 12f, R.color.on_surface_variant, UiKit.MEDIUM);
+        signalText.setVisibility(GONE);
+        battery.addView(signalText, kit.wrap(0));
         batteryIcon = kit.icon(R.drawable.ic_battery, R.color.on_surface_variant);
-        battery.addView(batteryIcon, kit.square(16, 0));
+        battery.addView(batteryIcon, kit.square(16, 6));
         batteryText = kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
         battery.addView(batteryText, kit.wrap(3));
         battery.setScreenReaderFocusable(true);
@@ -132,6 +138,14 @@ final class PeerCardView extends LinearLayout {
         message.setPadding(kit.dp(12), kit.dp(9), kit.dp(12), kit.dp(9));
         message.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
         addInset(message, 12);
+
+        session = kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
+        addInset(session, 10);
+        meteredFix = kit.button("Set Wi-Fi as metered", UiKit.Style.TEXT,
+                v -> SessionUsageTracker.openWifiDetails(getContext()));
+        addInset(meteredFix, 4);
+        session.setVisibility(GONE);
+        meteredFix.setVisibility(GONE);
 
         connect.setMinHeight(kit.dp(52));
         connect.setMinimumHeight(kit.dp(52));
@@ -278,11 +292,17 @@ final class PeerCardView extends LinearLayout {
 
     private void bindFull(PeerUiModel m) {
         bindStatus(m);
-        battery.setVisibility(m.batteryText.isEmpty() ? GONE : VISIBLE);
+        boolean hasSignal = !m.signalText.isEmpty();
+        boolean hasBattery = !m.batteryText.isEmpty();
+        battery.setVisibility(hasSignal || hasBattery ? VISIBLE : GONE);
+        UiKit.setTextOrGone(signalText, m.signalText);
+        batteryIcon.setVisibility(hasBattery ? VISIBLE : GONE);
+        batteryText.setVisibility(hasBattery ? VISIBLE : GONE);
         kit.setIcon(batteryIcon, m.charging ? R.drawable.ic_battery_charging : R.drawable.ic_battery,
                 m.charging ? R.color.success : R.color.on_surface_variant);
         batteryText.setText(m.batteryText);
-        battery.setContentDescription("Battery " + m.batteryText + (m.charging ? ", charging" : ""));
+        battery.setContentDescription((hasSignal ? "Signal " + m.signalText + (hasBattery ? ", " : "") : "")
+                + (hasBattery ? "Battery " + m.batteryText + (m.charging ? ", charging" : "") : ""));
         more.setContentDescription("More options for " + m.name);
         more.setEnabled(m.actionsEnabled);
 
@@ -304,6 +324,14 @@ final class PeerCardView extends LinearLayout {
         }
         UiKit.setTextOrGone(message, m.message);
         bindOff(offButton, m, m.wakeActive);
+    }
+
+    void bindSession(SessionUsageTracker.SessionStats s) {
+        if (session == null) return;
+        UiKit.setTextOrGone(session, s == null ? "" : SessionUsageTracker.formatSummary(s));
+        session.setTextColor(kit.c(s != null && s.highBurnRate
+                ? R.color.warning : R.color.on_surface_variant));
+        meteredFix.setVisibility(s != null && s.activeWifiUnmetered ? VISIBLE : GONE);
     }
 
     private void bindSheet(PeerUiModel m) {

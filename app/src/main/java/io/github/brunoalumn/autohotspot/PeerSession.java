@@ -52,8 +52,33 @@ final class PeerSession {
     private static String busyAddress;
     private static String busyCommand;
     private static int commandCount;
+    private static String joinAddress;
+    private static String joinLabel = "";
 
     private PeerSession() {}
+
+    private static void stopJoinWatch() {
+        WifiJoinMonitor.cancel();
+        joinAddress = null;
+    }
+
+    private static void onJoinState(String key, WifiJoinMonitor.State state, String label) {
+        if (state.isFinal()) {
+            joinAddress = null;
+            MESSAGES.put(key, new Message(label, false, System.currentTimeMillis()));
+            MAIN.postDelayed(PeerSession::notifyChanged, INFO_TTL_MS + 50L);
+        } else {
+            joinAddress = key;
+            joinLabel = label;
+        }
+        notifyChanged();
+    }
+
+    private static void endUsageSession(Context context, String key) {
+        if (SessionUsageTracker.getActiveSession(context, key) != null) {
+            SessionUsageTracker.endSession(context);
+        }
+    }
 
     static void addListener(Listener listener) {
         LISTENERS.add(listener);
@@ -82,6 +107,11 @@ final class PeerSession {
                     return;
                 }
                 if (status != null) STATUSES.put(key, status);
+                if (live && status != null) {
+                    BatteryAlertManager.onLiveStatus(app, key, peer.name, status);
+                    HostGuardrailManager.maybeSuggestSwitch(app);
+                }
+                AutoHotspotWidgetProvider.updateAllWidgets(app);
                 if (startedAt != commandCount) {
                     // A command ran since; its result says more about this phone than this check.
                     if (live) REACHABLE.add(key);
@@ -109,6 +139,10 @@ final class PeerSession {
         busyAddress = key;
         busyCommand = command;
         commandCount++;
+        if (!HotspotProtocol.CMD_PING.equals(command)) {
+            stopJoinWatch();
+            AutoOffController.stopMonitoring();
+        }
         MESSAGES.clear();
         notifyChanged();
         HotspotClient.sendCommand(app, peer, command, (ok, text) -> {
@@ -117,8 +151,16 @@ final class PeerSession {
             busyCommand = null;
             if (ok && HotspotProtocol.CMD_ON.equals(command)) {
                 UiPrefs.recordWake(app, key, now);
+                SessionUsageTracker.startSession(app, key);
+                AutoOffController.startMonitoring(app, peer, (p, offOk, msg) -> {
+                    if (offOk) endUsageSession(app, p.btAddress);
+                    MESSAGES.put(p.btAddress, new Message(msg, !offOk, System.currentTimeMillis()));
+                    AutoHotspotWidgetProvider.updateAllWidgets(app);
+                    notifyChanged();
+                });
             } else if (ok && HotspotProtocol.CMD_OFF.equals(command)) {
                 UiPrefs.clearWake(app, key);
+                endUsageSession(app, key);
             }
             if (ok) {
                 REACHABLE.add(key);
@@ -126,6 +168,10 @@ final class PeerSession {
                 REACHABLE.remove(key);
             }
             MESSAGES.put(key, new Message(text, !ok, now));
+            if (ok && HotspotProtocol.CMD_ON.equals(command)) {
+                WifiJoinMonitor.startWatching(app, key, PeerSession::onJoinState);
+            }
+            AutoHotspotWidgetProvider.updateAllWidgets(app);
             MAIN.postDelayed(PeerSession::notifyChanged, (ok ? INFO_TTL_MS : ERROR_TTL_MS) + 50L);
             notifyChanged();
             for (Listener l : LISTENERS) l.onCommandFinished(ok);
@@ -156,12 +202,19 @@ final class PeerSession {
                 in.message = m.text;
                 in.messageIsError = m.error;
             }
+            if (key.equals(joinAddress)) {
+                in.message = joinLabel;
+                in.messageIsError = false;
+            }
             inputs.add(in);
         }
         return PeerUiModel.build(inputs, nowMs);
     }
 
     static void forget(Context context, String btAddress) {
+        if (btAddress.equals(joinAddress)) stopJoinWatch();
+        AutoOffController.stopMonitoring();
+        endUsageSession(context, btAddress);
         STATUSES.remove(btAddress);
         REACHABLE.remove(btAddress);
         MESSAGES.remove(btAddress);

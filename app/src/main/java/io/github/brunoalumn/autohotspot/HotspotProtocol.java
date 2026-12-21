@@ -41,17 +41,27 @@ final class HotspotProtocol {
         final boolean charging;
         final long updatedAtMs;
         final int cycleDays;
+        final String netType;
+        final int signalBars;
 
         HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
                    double remainingGb, double totalGb, int daysLeft,
                    int batteryPct, boolean charging, long updatedAtMs) {
             this(hostName, planEnabled, usageAccessGranted, remainingGb, totalGb, daysLeft,
-                    batteryPct, charging, updatedAtMs, DEFAULT_CYCLE_DAYS);
+                    batteryPct, charging, updatedAtMs, DEFAULT_CYCLE_DAYS, "", -1);
         }
 
         HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
                    double remainingGb, double totalGb, int daysLeft,
                    int batteryPct, boolean charging, long updatedAtMs, int cycleDays) {
+            this(hostName, planEnabled, usageAccessGranted, remainingGb, totalGb, daysLeft,
+                    batteryPct, charging, updatedAtMs, cycleDays, "", -1);
+        }
+
+        HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
+                   double remainingGb, double totalGb, int daysLeft,
+                   int batteryPct, boolean charging, long updatedAtMs, int cycleDays,
+                   String netType, int signalBars) {
             this.hostName = hostName == null ? "" : hostName;
             this.planEnabled = planEnabled;
             this.usageAccessGranted = usageAccessGranted;
@@ -62,6 +72,8 @@ final class HotspotProtocol {
             this.charging = charging;
             this.updatedAtMs = updatedAtMs;
             this.cycleDays = cycleDays > 0 ? cycleDays : DEFAULT_CYCLE_DAYS;
+            this.netType = netType == null ? "" : netType.trim();
+            this.signalBars = CellularSignalReader.clampBars(signalBars);
         }
 
         boolean hasLivePlanData() {
@@ -86,6 +98,7 @@ final class HotspotProtocol {
     static String normalizeCommand(String raw) {
         if (raw == null) return "";
         String cleaned = raw.trim().toUpperCase(Locale.US);
+        if (PhoneRinger.isRingCommand(cleaned)) return PhoneRinger.CMD_RING;
         if (CMD_ON.equals(cleaned) || CMD_OFF.equals(cleaned)
                 || CMD_PING.equals(cleaned) || CMD_STATUS.equals(cleaned)) {
             return cleaned;
@@ -103,6 +116,8 @@ final class HotspotProtocol {
                 return RESP_OK_OFF;
             case CMD_PING:
                 return RESP_PONG_PREFIX + safeHost;
+            case PhoneRinger.CMD_RING:
+                return PhoneRinger.RESP_OK_RING;
             default:
                 return RESP_ERR_PREFIX + "UNKNOWN_COMMAND";
         }
@@ -120,6 +135,8 @@ final class HotspotProtocol {
             o.put("bat", status.batteryPct);
             o.put("chg", status.charging);
             o.put("cyc", status.cycleDays);
+            if (!status.netType.isEmpty()) o.put("net", status.netType);
+            if (status.signalBars >= 0) o.put("sig", status.signalBars);
             return RESP_STATUS_PREFIX + o.toString();
         } catch (Throwable ignored) {
             return RESP_ERR_PREFIX + "STATUS_ENCODE";
@@ -142,7 +159,9 @@ final class HotspotProtocol {
                     o.optInt("bat", -1),
                     o.optBoolean("chg", false),
                     nowMs,
-                    o.optInt("cyc", DEFAULT_CYCLE_DAYS));
+                    o.optInt("cyc", DEFAULT_CYCLE_DAYS),
+                    o.optString("net", ""),
+                    o.optInt("sig", -1));
         } catch (Throwable ignored) {
             return null;
         }
@@ -156,6 +175,7 @@ final class HotspotProtocol {
         if (CMD_OFF.equals(c)) return RESP_OK_OFF.equals(r);
         if (CMD_PING.equals(c)) return r.startsWith(RESP_PONG_PREFIX);
         if (CMD_STATUS.equals(c)) return r.startsWith(RESP_STATUS_PREFIX);
+        if (PhoneRinger.CMD_RING.equals(c)) return PhoneRinger.RESP_OK_RING.equals(r);
         return false;
     }
 }

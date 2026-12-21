@@ -80,6 +80,8 @@ import java.util.function.Consumer;
 public final class MainActivity extends Activity
         implements PeerSession.Listener, PeerCardView.Actions {
     private static final int REQ_PERMS = 2001;
+    private static final int REQ_SMS_VODAFONE = 2002;
+    private static final int REQ_SMS_OTP = 2003;
     private static final String SAMSUNG_ROUTINES_PKG = "com.samsung.android.app.routines";
     private static final long TICK_MS = 30_000L;
     private static final long NO_PROMPT_MS = 300L;
@@ -141,7 +143,9 @@ public final class MainActivity extends Activity
     private MaterialButton checkUpdateButton;
 
     private LinearLayout peersContainer;
-    private View tileCard;
+    private MaterialButton smartPickButton;
+    private boolean pickingBest;
+    private View tileAddButton;
     private boolean peersMounted;
 
     private LinearLayout hostPanel;
@@ -155,6 +159,14 @@ public final class MainActivity extends Activity
     private String planShape = "";
     private Consumer<HotspotProtocol.HostStatus> planBinder;
     private LinearLayout routineCard;
+    private MaterialSwitch smsSwitch;
+    private TextView smsStatus;
+    private boolean bindingSms;
+    private MaterialSwitch otpSenderSwitch;
+    private MaterialSwitch otpReceiverSwitch;
+    private boolean bindingOtp;
+    private boolean receiverAutoOpen;
+    private boolean senderAutoOpen;
 
     private int restoredScroll;
     private boolean routineOpen;
@@ -201,6 +213,7 @@ public final class MainActivity extends Activity
                 new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED);
         if (missingPermissions().isEmpty()) permissionsBlocked = false;
         if (DataPlanTracker.hasUsageAccess(this)) usageRequested = false;
+        HotspotSleepTimer.restoreIfPending(this, MainActivity::onSleepTimerFired);
         startHostServiceIfAllowed();
         refreshAll();
         pollPeers();
@@ -248,6 +261,25 @@ public final class MainActivity extends Activity
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQ_SMS_VODAFONE) {
+            boolean ok = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+            VodafoneSmsReceiver.setSmsSyncEnabled(this, ok);
+            if (!ok && !shouldShowRequestPermissionRationale(Manifest.permission.RECEIVE_SMS)) {
+                openAppInfo();
+            }
+            refreshSmsSync();
+            return;
+        }
+        if (requestCode == REQ_SMS_OTP) {
+            boolean ok = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+            OtpForwarder.setOtpForwardEnabled(this, ok);
+            if (ok) startHostServiceIfAllowed();
+            else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECEIVE_SMS)) {
+                openAppInfo();
+            }
+            refreshOtpSwitches();
+            return;
+        }
         if (requestCode != REQ_PERMS || results.length == 0) return;
         for (int i = 0; i < permissions.length; i++) {
             if (results[i] == PackageManager.PERMISSION_GRANTED
@@ -293,8 +325,10 @@ public final class MainActivity extends Activity
         if (!granted(Manifest.permission.BLUETOOTH_SCAN)) {
             needed.add(Manifest.permission.BLUETOOTH_SCAN);
         }
-        // Only a sender posts notifications: they are what triggers the Samsung Routine.
-        if (Build.VERSION.SDK_INT >= 33 && isSender()
+        // Notifications are needed for Sender triggers, OTP copy alerts, and multi-phone switch/battery nudges.
+        boolean needsNotifs = isSender() || OtpForwarder.isOtpForwardEnabled(this)
+                || HotspotPeerStore.loadPeers(this).size() > 1;
+        if (Build.VERSION.SDK_INT >= 33 && needsNotifs
                 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
@@ -349,7 +383,7 @@ public final class MainActivity extends Activity
     }
 
     private void startHostServiceIfAllowed() {
-        if (!HotspotPeerStore.isHostEnabled(this)
+        if (!HotspotHostService.shouldListen(this)
                 || !granted(Manifest.permission.BLUETOOTH_CONNECT)) return;
         try {
             HotspotHostService.start(this);
@@ -394,15 +428,20 @@ public final class MainActivity extends Activity
         kit = new UiKit(this, getResources().getConfiguration().screenWidthDp
                 < UiKit.COMPACT_WIDTH_DP);
         peersContainer = null;
+        smartPickButton = null;
         peersMounted = false;
         peerCards.clear();
-        tileCard = null;
+        tileAddButton = null;
         hostPanel = null;
         planCard = null;
         planGauge = null;
         planShape = "";
         planBinder = null;
         routineCard = null;
+        smsSwitch = null;
+        smsStatus = null;
+        otpSenderSwitch = null;
+        otpReceiverSwitch = null;
 
         String role = role();
         boolean unset = HotspotPeerStore.ROLE_UNSET.equals(role);
@@ -859,7 +898,9 @@ public final class MainActivity extends Activity
         HotspotPeerStore.setDeviceRole(this, role);
         if (stopsSharing) {
             HotspotPeerStore.setHostEnabled(this, false);
-            HotspotHostService.stop(this);
+            if (!OtpForwarder.isOtpForwardEnabled(this)) {
+                HotspotHostService.stop(this);
+            }
         }
         restoredScroll = 0;
         mount();
@@ -883,11 +924,87 @@ public final class MainActivity extends Activity
         if (titled) {
             section.addView(kit.heading("Your phones", 17f, UiKit.SEMIBOLD), kit.fullWidth(0));
         }
+        smartPickButton = kit.button("Smart pick best phone", UiKit.Style.TONAL, v -> smartPick());
+        smartPickButton.setIconResource(R.drawable.ic_bolt);
+        smartPickButton.setVisibility(View.GONE);
+        section.addView(smartPickButton, kit.fullWidth(titled ? 10 : 0));
+
         peersContainer = kit.column();
-        section.addView(peersContainer, kit.fullWidth(titled ? 10 : 0));
-        tileCard = buildTileCard();
-        section.addView(tileCard, kit.fullWidth(12));
+        section.addView(peersContainer, kit.fullWidth(10));
+        section.addView(buildTileCard(), kit.fullWidth(12));
+        section.addView(buildReceiverAutomationCard(), kit.fullWidth(12));
         return section;
+    }
+
+    private void smartPick() {
+        List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
+        if (peers.isEmpty() || PeerSession.isBusy() || pickingBest) return;
+        Context app = getApplicationContext();
+        boolean started = SmartHostPicker.pick(app, peers, best -> {
+            pickingBest = false;
+            if (isDestroyed()) return;
+            refreshPeers();
+            if (best == null) return;
+            if (PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
+                showFeedback("Smart pick · " + best.reason, false);
+            }
+        });
+        if (started) {
+            pickingBest = true;
+            refreshPeers();
+        }
+    }
+
+    private View buildReceiverAutomationCard() {
+        LinearLayout card = kit.card();
+        int pad = kit.cardPadDp();
+        card.setPadding(0, kit.dp(4), 0, kit.dp(4));
+
+        LinearLayout body = kit.column();
+        body.setPadding(kit.dp(pad), 0, kit.dp(pad), kit.dp(pad - 4));
+        body.setVisibility(receiverAutoOpen ? View.VISIBLE : View.GONE);
+        card.addView(disclosure("Automation & alerts", pad, receiverAutoOpen, body,
+                open -> receiverAutoOpen = open), kit.fullWidth(0));
+        card.addView(body, kit.fullWidth(0));
+
+        MaterialSwitch autoOff = new MaterialSwitch(this);
+        autoOff.setText("Auto-off on home or café Wi-Fi");
+        autoOff.setChecked(AutoOffController.isAutoOffEnabled(this));
+        autoOff.setOnCheckedChangeListener((b, on) -> {
+            UiKit.toggle(b, on);
+            AutoOffController.setAutoOffEnabled(this, on);
+            if (!on) AutoOffController.stopMonitoring();
+        });
+        body.addView(autoOff, kit.fullWidth(0));
+        body.addView(kit.text("Automatically turns off your host phone's hotspot once this phone joins regular Wi-Fi.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        MaterialSwitch batAlert = new MaterialSwitch(this);
+        batAlert.setText("Battery & power-bank alerts");
+        batAlert.setChecked(BatteryAlertManager.isAlertsEnabled(this));
+        batAlert.setOnCheckedChangeListener((b, on) -> {
+            UiKit.toggle(b, on);
+            BatteryAlertManager.setAlertsEnabled(this, on);
+        });
+        body.addView(batAlert, kit.fullWidth(12));
+        body.addView(kit.text("Notify when a charging host reaches "
+                + BatteryAlertManager.getChargeTargetPct(this) + "% or drops below "
+                + BatteryAlertManager.getLowBatteryPct(this) + "%.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        otpReceiverSwitch = new MaterialSwitch(this);
+        otpReceiverSwitch.setText("Receive SMS 2FA codes over Bluetooth");
+        otpReceiverSwitch.setChecked(OtpForwarder.isOtpForwardEnabled(this));
+        otpReceiverSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (bindingOtp) return;
+            UiKit.toggle(b, on);
+            toggleOtpForwarding(on, false);
+        });
+        body.addView(otpReceiverSwitch, kit.fullWidth(12));
+        body.addView(kit.text("Lets your Sender phones beam login verification codes here with a 1-tap Copy button.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        return card;
     }
 
     private void pollPeers() {
@@ -896,13 +1013,24 @@ public final class MainActivity extends Activity
 
     private void refreshPeers() {
         if (peersContainer == null) return;
-        tileCard.setVisibility(UiPrefs.isQsTileAdded(this) ? View.GONE : View.VISIBLE);
+        if (tileAddButton != null) {
+            tileAddButton.setVisibility(UiPrefs.isQsTileAdded(this) ? View.GONE : View.VISIBLE);
+        }
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(this);
         List<PeerUiModel> models = PeerSession.models(this, peers, System.currentTimeMillis());
+        if (smartPickButton != null) {
+            smartPickButton.setVisibility(models.size() >= 2 ? View.VISIBLE : View.GONE);
+            smartPickButton.setEnabled(!pickingBest && !PeerSession.isBusy());
+            smartPickButton.setText(pickingBest ? "Finding best phone…" : "Smart pick best phone");
+        }
         List<String> wanted = new ArrayList<>();
         for (PeerUiModel m : models) wanted.add(m.address);
         if (!peersMounted || !wanted.equals(new ArrayList<>(peerCards.keySet()))) layoutPeers(wanted);
-        for (PeerUiModel m : models) peerCards.get(m.address).bind(m);
+        for (PeerUiModel m : models) {
+            PeerCardView card = peerCards.get(m.address);
+            card.bind(m);
+            card.bindSession(SessionUsageTracker.getActiveSession(this, m.address));
+        }
     }
 
     /** Runs only when phones are added or removed; polls rebind the existing cards. */
@@ -980,20 +1108,39 @@ public final class MainActivity extends Activity
     }
 
     private View buildTileCard() {
-        LinearLayout card = kit.row();
+        LinearLayout card = kit.column();
         float radius = kit.cardRadius();
         card.setBackground(kit.cardShape(R.color.surface_card, radius));
-        card.setPaddingRelative(kit.dp(kit.cardPadDp()), kit.dp(10), kit.dp(10), kit.dp(10));
-        card.addView(kit.icon(R.drawable.ic_tile, R.color.on_surface_variant), kit.square(24, 0));
+        int pad = kit.cardPadDp();
+        card.setPadding(kit.dp(pad), kit.dp(12), kit.dp(pad), kit.dp(12));
+
+        LinearLayout top = kit.row();
+        top.addView(kit.icon(R.drawable.ic_tile, R.color.on_surface_variant), kit.square(24, 0));
         LinearLayout copy = kit.column();
         copy.addView(kit.text("Quick Settings tile", 15f, R.color.on_surface, UiKit.SEMIBOLD),
                 kit.fullWidth(0));
         copy.addView(kit.text("Wake a phone from any screen", 13f, R.color.on_surface_variant,
                 UiKit.REGULAR), kit.fullWidth(1));
-        card.addView(copy, kit.weighted(1f, 12));
+        top.addView(copy, kit.weighted(1f, 12));
         MaterialButton add = kit.button("Add", UiKit.Style.TONAL, v -> requestAddTile());
         add.setContentDescription("Add Quick Settings tile");
-        card.addView(add, kit.wrap(8));
+        top.addView(add, kit.wrap(8));
+        tileAddButton = add;
+        card.addView(top, kit.fullWidth(0));
+
+        TextView modeHint = kit.text(TileActionMode.descriptionForMode(
+                TileActionMode.getMode(this)), 13f, R.color.on_surface_variant, UiKit.REGULAR);
+        MaterialSwitch smartWake = new MaterialSwitch(this);
+        smartWake.setText(TileActionMode.labelForMode(TileActionMode.MODE_SMART_WAKE));
+        smartWake.setChecked(TileActionMode.isInstantSmartWake(this));
+        smartWake.setOnCheckedChangeListener((b, checked) -> {
+            UiKit.toggle(b, checked);
+            String mode = checked ? TileActionMode.MODE_SMART_WAKE : TileActionMode.MODE_PICKER;
+            TileActionMode.setMode(this, mode);
+            modeHint.setText(TileActionMode.descriptionForMode(mode));
+        });
+        card.addView(smartWake, kit.fullWidth(8));
+        card.addView(modeHint, kit.fullWidth(2));
         return card;
     }
 
@@ -1055,6 +1202,19 @@ public final class MainActivity extends Activity
         menu.setForceShowIcon(true);
         addMenuItem(menu, "Turn off hotspot", R.drawable.ic_power, R.color.on_surface_variant,
                 () -> send(address, HotspotProtocol.CMD_OFF));
+        long offIn = HotspotSleepTimer.getActiveTimerForPeer(this, address, System.currentTimeMillis());
+        if (offIn > 0L) {
+            addMenuItem(menu, "Cancel timer (" + HotspotSleepTimer.formatRemaining(offIn) + ")",
+                    R.drawable.ic_power, R.color.warning, () -> {
+                        HotspotSleepTimer.cancel(this);
+                        showFeedback("Auto-off timer cancelled", false);
+                    });
+        } else {
+            addMenuItem(menu, "Auto-off timer…", R.drawable.ic_power, R.color.on_surface_variant,
+                    () -> showSleepTimerDialog(peer));
+        }
+        addMenuItem(menu, "Ring phone", R.drawable.ic_phone, R.color.on_surface_variant,
+                () -> send(address, PhoneRinger.CMD_RING));
         addMenuItem(menu, "Check connection", R.drawable.ic_bluetooth, R.color.on_surface_variant,
                 () -> send(address, HotspotProtocol.CMD_PING));
         addMenuItem(menu, "Edit details", R.drawable.ic_edit, R.color.on_surface_variant,
@@ -1062,6 +1222,28 @@ public final class MainActivity extends Activity
         addMenuItem(menu, "Remove phone", R.drawable.ic_delete, R.color.error,
                 () -> confirmRemove(peer));
         menu.show();
+    }
+
+    private void showSleepTimerDialog(HotspotPeerStore.Peer peer) {
+        int[] presets = HotspotSleepTimer.PRESET_MINUTES;
+        String[] labels = new String[presets.length];
+        for (int i = 0; i < presets.length; i++) labels[i] = "Turn off in " + presets[i] + "m";
+        show(new MaterialAlertDialogBuilder(this)
+                .setTitle("Auto-off timer")
+                .setItems(labels, (d, which) -> {
+                    HotspotSleepTimer.schedule(this, peer, presets[which],
+                            MainActivity::onSleepTimerFired);
+                    showFeedback(peer.name + ": hotspot turns off in " + presets[which] + "m", false);
+                })
+                .setNegativeButton("Cancel", null)
+                .create());
+    }
+
+    private static void onSleepTimerFired(HotspotPeerStore.Peer peer, boolean ok, String message) {
+        MainActivity a = current.get();
+        if (a == null || a.isDestroyed()) return;
+        a.refreshPeers();
+        a.showFeedback(message, !ok);
     }
 
     private void addMenuItem(PopupMenu menu, String title, int iconRes, int tintRes, Runnable action) {
@@ -1081,8 +1263,13 @@ public final class MainActivity extends Activity
                         + "The Bluetooth pairing stays.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Remove", (d, w) -> {
+                    if (HotspotSleepTimer.getActiveTimerForPeer(this, peer.btAddress,
+                            System.currentTimeMillis()) > 0L) {
+                        HotspotSleepTimer.cancel(this);
+                    }
                     HotspotPeerStore.removePeer(this, peer.btAddress);
                     PeerSession.forget(this, peer.btAddress);
+                    AutoHotspotWidgetProvider.updateAllWidgets(this);
                     refreshPeers();
                     showFeedback("Removed " + peer.name, false);
                 })
@@ -1213,6 +1400,7 @@ public final class MainActivity extends Activity
             if (focusFirstError(name, ssid, password)) return false;
             HotspotPeerStore.savePeer(this, new HotspotPeerStore.Peer(
                     newName, peer.btAddress, newSsid, newPassword));
+            AutoHotspotWidgetProvider.updateAllWidgets(this);
             refreshPeers();
             pollPeers();
             showFeedback((adding ? "Added " : "Saved ") + newName, false);
@@ -1230,6 +1418,7 @@ public final class MainActivity extends Activity
         section.addView(buildHostPanel(), kit.fullWidth(titled ? 10 : 0));
         planCard = kit.card();
         section.addView(planCard, kit.fullWidth(12));
+        section.addView(buildSenderAutomationCard(), kit.fullWidth(12));
         if (isSamsungDevice() || isRoutinesInstalled()) {
             routineCard = kit.card();
             section.addView(routineCard, kit.fullWidth(12));
@@ -1296,9 +1485,120 @@ public final class MainActivity extends Activity
             startHostServiceIfAllowed();
             requestMissingPermissions();
         } else {
-            HotspotHostService.stop(this);
+            if (!OtpForwarder.isOtpForwardEnabled(this)) {
+                HotspotHostService.stop(this);
+            }
         }
         refreshHost();
+    }
+
+    private View buildSenderAutomationCard() {
+        LinearLayout card = kit.card();
+        int pad = kit.cardPadDp();
+        card.setPadding(0, kit.dp(4), 0, kit.dp(4));
+
+        LinearLayout body = kit.column();
+        body.setPadding(kit.dp(pad), 0, kit.dp(pad), kit.dp(pad - 4));
+        body.setVisibility(senderAutoOpen ? View.VISIBLE : View.GONE);
+        card.addView(disclosure("Guardrails & SMS sync", pad, senderAutoOpen, body,
+                open -> senderAutoOpen = open), kit.fullWidth(0));
+        card.addView(body, kit.fullWidth(0));
+
+        MaterialSwitch batGuard = new MaterialSwitch(this);
+        batGuard.setText("Battery floor (" + HostGuardrailManager.getMinBatteryPct(this) + "%)");
+        batGuard.setChecked(HostGuardrailManager.isBatteryGuardEnabled(this));
+        batGuard.setOnCheckedChangeListener((b, on) -> {
+            UiKit.toggle(b, on);
+            HostGuardrailManager.setBatteryGuard(this, on, HostGuardrailManager.getMinBatteryPct(this));
+        });
+        body.addView(batGuard, kit.fullWidth(0));
+        body.addView(kit.text("Refuses remote wake below this level unless charging.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        MaterialSwitch dataGuard = new MaterialSwitch(this);
+        dataGuard.setText("Data floor (" + PeerUiModel.trimZero(HostGuardrailManager.getMinRemainingGb(this)) + " GB)");
+        dataGuard.setChecked(HostGuardrailManager.isDataGuardEnabled(this));
+        dataGuard.setOnCheckedChangeListener((b, on) -> {
+            UiKit.toggle(b, on);
+            HostGuardrailManager.setDataGuard(this, on, HostGuardrailManager.getMinRemainingGb(this));
+        });
+        body.addView(dataGuard, kit.fullWidth(12));
+        body.addView(kit.text("Refuses remote wake when remaining GB drops below this limit.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        smsSwitch = new MaterialSwitch(this);
+        smsSwitch.setText("Auto-sync from Vodafone SMS");
+        smsSwitch.setOnCheckedChangeListener((b, checked) -> {
+            if (bindingSms) return;
+            UiKit.toggle(b, checked);
+            if (checked && !granted(Manifest.permission.RECEIVE_SMS)) {
+                requestPermissions(new String[] {Manifest.permission.RECEIVE_SMS}, REQ_SMS_VODAFONE);
+            } else {
+                VodafoneSmsReceiver.setSmsSyncEnabled(this, checked);
+            }
+            refreshSmsSync();
+        });
+        body.addView(smsSwitch, kit.fullWidth(12));
+        smsStatus = kit.text("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
+        body.addView(smsStatus, kit.fullWidth(2));
+        refreshSmsSync();
+
+        otpSenderSwitch = new MaterialSwitch(this);
+        otpSenderSwitch.setText("Forward SMS 2FA codes to paired phones");
+        otpSenderSwitch.setChecked(OtpForwarder.isOtpForwardEnabled(this));
+        otpSenderSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (bindingOtp) return;
+            UiKit.toggle(b, on);
+            toggleOtpForwarding(on, true);
+        });
+        body.addView(otpSenderSwitch, kit.fullWidth(12));
+        body.addView(kit.text("Beams incoming login codes over Bluetooth to phones saved in AutoHotspot.",
+                13f, R.color.on_surface_variant, UiKit.REGULAR), kit.fullWidth(2));
+
+        return card;
+    }
+
+    private void refreshSmsSync() {
+        if (smsSwitch == null || smsStatus == null) return;
+        boolean on = VodafoneSmsReceiver.isSmsSyncEnabled(this)
+                && granted(Manifest.permission.RECEIVE_SMS);
+        bindingSms = true;
+        smsSwitch.setChecked(on);
+        bindingSms = false;
+        String last = VodafoneSmsReceiver.getLastSyncSummary(this);
+        smsStatus.setText(!on
+                ? "Off. Turn on to update GB left and renewals from Vodafone's texts."
+                : !DataPlanTracker.loadConfig(this).enabled
+                ? "Set up a data plan first."
+                : last.isEmpty() ? "On. Waiting for the next Vodafone SMS." : last);
+    }
+
+    private void toggleOtpForwarding(boolean on, boolean needsSmsPermission) {
+        if (on && needsSmsPermission && !granted(Manifest.permission.RECEIVE_SMS)) {
+            requestPermissions(new String[] {Manifest.permission.RECEIVE_SMS}, REQ_SMS_OTP);
+            refreshOtpSwitches();
+            return;
+        }
+        OtpForwarder.setOtpForwardEnabled(this, on);
+        if (on) {
+            requestMissingPermissions();
+            startHostServiceIfAllowed();
+        } else if (!HotspotPeerStore.isHostEnabled(this)) {
+            HotspotHostService.stop(this);
+        }
+        refreshOtpSwitches();
+    }
+
+    private void refreshOtpSwitches() {
+        boolean on = OtpForwarder.isOtpForwardEnabled(this);
+        bindingOtp = true;
+        if (otpSenderSwitch != null) {
+            otpSenderSwitch.setChecked(on && granted(Manifest.permission.RECEIVE_SMS));
+        }
+        if (otpReceiverSwitch != null) {
+            otpReceiverSwitch.setChecked(on);
+        }
+        bindingOtp = false;
     }
 
     private void refreshHost() {
@@ -1339,6 +1639,7 @@ public final class MainActivity extends Activity
         if (!cfg.enabled || cfg.totalGb <= 0.0) {
             if (!"setup".equals(planShape)) buildPlanSetup();
             planShape = "setup";
+            refreshSmsSync();
             return;
         }
         HotspotProtocol.HostStatus status = DataPlanTracker.buildLiveStatus(this, "");
@@ -1347,6 +1648,7 @@ public final class MainActivity extends Activity
         if (!shape.equals(planShape)) buildPlanHero(status.usageAccessGranted);
         planShape = shape;
         planBinder.accept(status);
+        refreshSmsSync();
     }
 
     private void buildPlanSetup() {
@@ -1382,6 +1684,13 @@ public final class MainActivity extends Activity
         TextView detail = kit.number("", 14f, R.color.on_surface_variant, UiKit.REGULAR);
         planCard.addView(detail, kit.fullWidth(4));
 
+        DailyBurnChartView burnChart = new DailyBurnChartView(this);
+        burnChart.setVisibility(View.GONE);
+        planCard.addView(burnChart, kit.fullWidth(14));
+        TextView burnCaption = kit.number("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
+        burnCaption.setVisibility(View.GONE);
+        planCard.addView(burnCaption, kit.fullWidth(6));
+
         if (!usageOk) planCard.addView(buildUsageAccessBanner(), kit.fullWidth(12));
 
         MaterialButton sync = kit.button("Sync GB", UiKit.Style.TONAL, v -> showSyncDialog());
@@ -1412,7 +1721,23 @@ public final class MainActivity extends Activity
             UiKit.setTextOrGone(detail, usageOk && s.daysLeft > 0
                     ? "About " + PeerUiModel.formatGb(s.remainingGb / s.daysLeft)
                     + " GB/day until then" : "");
+            if (usageOk) refreshBurn(burnChart, burnCaption, s.remainingGb, s.daysLeft, now);
         };
+    }
+
+    private void refreshBurn(DailyBurnChartView chart, TextView caption,
+                             double remainingGb, int daysLeft, long now) {
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            DailyBurnStore.BurnSummary burn =
+                    DailyBurnStore.queryLast7Days(app, remainingGb, daysLeft, now);
+            handler.post(() -> {
+                boolean known = !burn.days.isEmpty();
+                chart.setVisibility(known ? View.VISIBLE : View.GONE);
+                if (known) chart.setData(burn);
+                UiKit.setTextOrGone(caption, known ? DailyBurnStore.formatCaption(burn) : "");
+            });
+        }, "daily-burn").start();
     }
 
     private View buildUsageAccessBanner() {
