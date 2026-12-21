@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.brunoalumn.autohotspot;
+
+import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothSocket;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.net.wifi.WifiManager;
+import android.net.wifi.WifiNetworkSuggestion;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Sends a targeted unicast Bluetooth RFCOMM command to a single paired host phone
+ * and nudges Wi-Fi to join its hotspot automatically.
+ */
+final class HotspotClient {
+    private static final String TAG = "AutoHotspotClient";
+    private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    interface Callback {
+        void onComplete(boolean ok, String message);
+    }
+
+    private HotspotClient() {}
+
+    static void sendCommand(Context context, HotspotPeerStore.Peer peer, String command, Callback callback) {
+        Context app = context.getApplicationContext();
+        IO.execute(() -> {
+            if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    != PackageManager.PERMISSION_GRANTED) {
+                deliver(callback, false, "Bluetooth permission required");
+                return;
+            }
+            BluetoothManager bm = app.getSystemService(BluetoothManager.class);
+            BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+            if (adapter == null || !adapter.isEnabled()) {
+                deliver(callback, false, "Turn on Bluetooth first");
+                return;
+            }
+
+            BluetoothDevice target;
+            try {
+                target = adapter.getRemoteDevice(peer.btAddress);
+            } catch (IllegalArgumentException e) {
+                deliver(callback, false, "Invalid Bluetooth address");
+                return;
+            }
+            if (target.getBondState() != BluetoothDevice.BOND_BONDED) {
+                deliver(callback, false, "Pair " + peer.name + " in Bluetooth Settings first");
+                return;
+            }
+
+            try {
+                if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                        == PackageManager.PERMISSION_GRANTED && adapter.isDiscovering()) {
+                    adapter.cancelDiscovery();
+                }
+            } catch (Throwable ignored) {}
+
+            BluetoothSocket socket = null;
+            try {
+                socket = target.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID);
+                socket.connect();
+
+                OutputStream out = socket.getOutputStream();
+                out.write((command + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+                String reply = reader.readLine();
+                if (!HotspotProtocol.isSuccessResponse(command, reply)) {
+                    deliver(callback, false, peer.name + " didn't respond as expected.");
+                    return;
+                }
+
+                if (HotspotProtocol.CMD_ON.equals(command)) {
+                    nudgeWifi(app, peer);
+                    String msg = peer.ssid.isEmpty()
+                            ? peer.name + "'s hotspot is waking up — Wi-Fi will connect shortly."
+                            : peer.name + "'s hotspot (" + peer.ssid + ") is waking up — connecting…";
+                    deliver(callback, true, msg);
+                } else if (HotspotProtocol.CMD_OFF.equals(command)) {
+                    deliver(callback, true, "Turned off " + peer.name + "'s hotspot.");
+                } else {
+                    deliver(callback, true, peer.name + " is nearby and ready.");
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "RFCOMM send failed to " + peer.btAddress, e);
+                deliver(callback, false, "Couldn't reach " + peer.name
+                        + " — make sure Bluetooth and Allow remote wake are on there.");
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Throwable ignored) {}
+                }
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void nudgeWifi(Context app, HotspotPeerStore.Peer peer) {
+        try {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm == null) return;
+            if (!peer.ssid.isEmpty()) {
+                WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder()
+                        .setSsid(peer.ssid)
+                        .setIsAppInteractionRequired(false);
+                if (!peer.password.isEmpty()) {
+                    b.setWpa2Passphrase(peer.password);
+                }
+                wm.addNetworkSuggestions(Collections.singletonList(b.build()));
+            }
+            // Trigger immediate scans after 2s and 5s so Android auto-joins the newly raised AP.
+            MAIN.postDelayed(() -> {
+                try { wm.startScan(); } catch (Throwable ignored) {}
+            }, 2200L);
+            MAIN.postDelayed(() -> {
+                try { wm.startScan(); } catch (Throwable ignored) {}
+            }, 5200L);
+        } catch (Throwable t) {
+            Log.w(TAG, "Wi-Fi nudge skipped", t);
+        }
+    }
+
+    private static void deliver(Callback cb, boolean ok, String msg) {
+        if (cb != null) MAIN.post(() -> cb.onComplete(ok, msg));
+    }
+}
