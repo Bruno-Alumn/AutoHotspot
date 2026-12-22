@@ -44,11 +44,14 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     /// An answer this recent is as good as asking again.
     private static let pickReuse: TimeInterval = 10
     private static let idleSymbol = "personalhotspot"
+    private static let readoutKey = "showBestPhoneInMenuBar"
 
     let menu = NSMenu()
     private let pinMenu = NSMenu()
     private let store: PhoneStore
     private let courier: PhoneCourier
+    private let updater: UpdateChecker
+    private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem?
     /// Used only for the permission prompt and on/off state; IOBluetooth does the talking.
     private var central: CBCentralManager?
@@ -59,6 +62,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private var pick: PickRun?
     private var offTimers: [String: Timer] = [:]
     private var countdown: Timer?
+    private var readoutTimer: Timer?
+    /// What is written next to the icon, kept so that it is only set when it changes.
+    private var shownTitle = ""
     private var flashCount = 0
     private var iconIsAtRest = true
     private let messageItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -66,9 +72,23 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
                                       keyEquivalent: "b")
     private let refreshItem = NSMenuItem(title: "Refresh All", action: #selector(refreshAll),
                                          keyEquivalent: "r")
+    private let readoutItem = NSMenuItem(title: "Show Best Phone in Menu Bar",
+                                         action: #selector(toggleReadout), keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Launch at Login",
+                                       action: #selector(toggleLoginItem), keyEquivalent: "")
+    private let updateItem = NSMenuItem(title: "", action: #selector(openUpdate),
+                                        keyEquivalent: "")
+    private let checkUpdatesItem = NSMenuItem(title: "Check for Updates…",
+                                              action: #selector(checkForUpdates),
+                                              keyEquivalent: "")
+    private let autoUpdateItem = NSMenuItem(title: "Check for Updates Automatically",
+                                            action: #selector(toggleAutoUpdate),
+                                            keyEquivalent: "")
 
-    init(store: PhoneStore = PhoneStore(secrets: KeychainSecretStore())) {
+    init(store: PhoneStore = PhoneStore(secrets: KeychainSecretStore()),
+         updater: UpdateChecker = UpdateChecker()) {
         self.store = store
+        self.updater = updater
         courier = PhoneCourier(store: store, localName: Host.current().localizedName ?? "Mac")
         super.init()
         menu.delegate = self
@@ -80,7 +100,17 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         bestItem.image = MenuStyle.menuImage("wand.and.stars")
         refreshItem.target = self
         refreshItem.image = MenuStyle.menuImage("arrow.clockwise")
+        for item in [readoutItem, loginItem, updateItem, checkUpdatesItem, autoUpdateItem] {
+            item.target = self
+        }
+        readoutItem.toolTip = "Shows the battery and the data left of the phone Connect Best "
+            + "Phone would choose, such as 81% · 64G. Your phones are asked every five minutes "
+            + "while this is on."
+        updateItem.image = MenuStyle.menuImage("arrow.down.circle.fill")
+        autoUpdateItem.toolTip = "Asks GitHub once a day whether a newer version is out. "
+            + "While this is off, the app contacts nothing but your phones."
         courier.onLinksChanged = { [weak self] in self?.render() }
+        updater.onChange = { [weak self] in self?.render() }
         render()
     }
 
@@ -93,6 +123,8 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         statusItem = item
         setIcon(Self.idleSymbol, "AutoHotspot")
         restoreOffTimers()
+        armReadoutTimer()
+        updater.start()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         central = CBCentralManager(delegate: self, queue: .main,
@@ -340,11 +372,18 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         render()
     }
 
+    /// For how long after its answer over Bluetooth a phone counts as near. While the readout
+    /// shows, the phones are asked again before this runs out, so the best phone doesn't change
+    /// between two checks just because its answer has aged.
+    private var liveWindow: TimeInterval {
+        showsReadout ? BarReadout.refreshEvery + 60 : 2 * 60
+    }
+
     /// What Connect Best Phone would choose from what is known right now.
     private func likelyBest(_ phones: [Phone], now: Date) -> SmartPick.Pick? {
         let candidates = phones.map { phone -> SmartPick.Candidate in
             let state = states[phone.address] ?? PhoneState()
-            let isRecent = now.timeIntervalSince(state.lastCheck ?? .distantPast) < 2 * 60
+            let isRecent = now.timeIntervalSince(state.lastCheck ?? .distantPast) < liveWindow
             return SmartPick.Candidate(
                 address: phone.address, name: phone.name, status: state.status,
                 live: isRecent && !state.isStale && state.route == .bluetooth)
@@ -387,7 +426,10 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     /// have had a moment to come back.
     @objc private func didWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleAfterWake) { [weak self] in
-            self?.restoreOffTimers()
+            guard let self else { return }
+            self.restoreOffTimers()
+            self.refreshForReadout()
+            self.updater.checkIfDue()
         }
     }
 
@@ -489,6 +531,135 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         render()
     }
 
+    // MARK: Readout in the menu bar
+
+    /// Off unless the user asked for it: the icon alone takes the least room.
+    private var showsReadout: Bool {
+        get { defaults.bool(forKey: Self.readoutKey) }
+        set { defaults.set(newValue, forKey: Self.readoutKey) }
+    }
+
+    @objc private func toggleReadout() {
+        showsReadout.toggle()
+        armReadoutTimer()
+        refreshForReadout()
+        render()
+    }
+
+    /// The menu only asks the phones when it opens, which is too seldom for figures that are on
+    /// show all the time.
+    private func armReadoutTimer() {
+        readoutTimer?.invalidate()
+        readoutTimer = nil
+        guard showsReadout else { return }
+        let tick = Timer(timeInterval: BarReadout.refreshEvery, repeats: true) { [weak self] _ in
+            self?.refreshForReadout()
+        }
+        tick.tolerance = 30
+        RunLoop.main.add(tick, forMode: .common)
+        readoutTimer = tick
+    }
+
+    /// Asks the phones in the menu, and no others, unless they were asked a moment ago.
+    private func refreshForReadout() {
+        guard showsReadout else { return }
+        for phone in store.pinned {
+            let last = states[phone.address]?.lastCheck ?? .distantPast
+            if Date().timeIntervalSince(last) > Self.recheckAfter { checkStatus(phone) }
+        }
+        // Also drops figures that have grown too old to show.
+        render()
+    }
+
+    // MARK: Launch at login
+
+    @objc private func toggleLoginItem() {
+        let enable = !LoginItem.isEnabled
+        do {
+            try LoginItem.setEnabled(enable)
+        } catch where !LoginItem.needsApproval {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = enable ? "Couldn't turn on Launch at Login"
+                : "Couldn't turn off Launch at Login"
+            alert.informativeText = error.localizedDescription
+            show(alert)
+        } catch {
+            // macOS says more below: the user has to allow it first.
+        }
+        if enable, LoginItem.needsApproval {
+            let alert = NSAlert()
+            alert.messageText = "Allow AutoHotspot to open at login"
+            alert.informativeText = "macOS has turned this off for AutoHotspot. Turn it back on "
+                + "under System Settings > General > Login Items."
+            alert.addButton(withTitle: "Open Login Items")
+            alert.addButton(withTitle: "Not Now")
+            if show(alert) == .alertFirstButtonReturn { LoginItem.openSettings() }
+        }
+        render()
+    }
+
+    // MARK: Updates
+
+    @objc private func checkForUpdates() {
+        updater.check { [weak self] result in self?.showUpdateResult(result) }
+    }
+
+    @objc private func toggleAutoUpdate() {
+        updater.checksAutomatically.toggle()
+        render()
+    }
+
+    @objc private func openUpdate() {
+        if let update = updater.available { NSWorkspace.shared.open(update.downloadURL) }
+    }
+
+    /// The answer to Check for Updates. The daily look says nothing: what it finds shows up in
+    /// the menu.
+    private func showUpdateResult(_ result: Result<UpdateOutcome, UpdateError>) {
+        let current = updater.current.map { "\($0)" } ?? "an unknown version"
+        let alert = NSAlert()
+        switch result {
+        case .success(.available(let update)):
+            alert.messageText = "AutoHotspot \(update.version) is available"
+            if update.isDirectDownload {
+                alert.informativeText = "You have \(current). The download is a zip with the new "
+                    + "app: quit AutoHotspot, then put the new app in place of the old one."
+                alert.addButton(withTitle: "Download")
+                alert.addButton(withTitle: "Later")
+                alert.addButton(withTitle: "Release Notes")
+            } else {
+                alert.informativeText = "You have \(current). The release's page says how to get "
+                    + "the new version."
+                alert.addButton(withTitle: "Open Release Page")
+                alert.addButton(withTitle: "Later")
+            }
+            switch show(alert) {
+            case .alertFirstButtonReturn: NSWorkspace.shared.open(update.downloadURL)
+            case .alertThirdButtonReturn: NSWorkspace.shared.open(update.pageURL)
+            default: break
+            }
+        case .success(.upToDate(let latest)):
+            alert.messageText = "AutoHotspot is up to date"
+            alert.informativeText = updater.current.map { $0 > latest } == true
+                ? "You have \(current), which is newer than the latest release, \(latest)."
+                : "\(current) is the newest version."
+            show(alert)
+        case .failure(let error):
+            alert.alertStyle = .warning
+            alert.messageText = "Couldn't check for updates"
+            alert.informativeText = error.message
+            show(alert)
+        }
+    }
+
+    /// The app has no windows and stays in the background, so an alert has to be brought forward.
+    @discardableResult
+    private func show(_ alert: NSAlert) -> NSApplication.ModalResponse {
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+
     // MARK: Icon
 
     private func setIcon(_ symbol: String, _ description: String) {
@@ -514,17 +685,26 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         }
     }
 
-    /// Dims the icon when no phone can be reached, and shows the next turn-off beside it.
+    /// Dims the icon when no phone can be reached. Beside it go the best phone's figures, for
+    /// those who turned them on, and the time until the next turn-off.
     private func renderStatusItem(_ phones: [Phone], now: Date) {
         guard let button = statusItem?.button else { return }
         let nowMs = Clock.nowMs()
         button.appearsDisabled = !phones.isEmpty && !phones.contains { courier.canReach($0.address) }
+        let best = likelyBest(phones, now: now)
         let next = phones.compactMap { offTimerRemainingMs($0.address, nowMs: nowMs) }.min()
-        button.attributedTitle = MenuStyle.statusBarTitle(
-            next.map { " " + OffTimer.short(remainingMs: $0) } ?? "")
+        let title = BarReadout.title(
+            readout: showsReadout ? BarReadout.text(best?.candidate.status, nowMs: nowMs) : "",
+            countdown: next.map { OffTimer.short(remainingMs: $0) } ?? "")
+        // The item is as wide as its title, and every change of width moves its neighbours in
+        // the menu bar. So the title is only touched when it reads differently.
+        if title != shownTitle {
+            shownTitle = title
+            button.attributedTitle = MenuStyle.statusBarTitle(title)
+        }
         // A result or "contacting" keeps its own description for as long as it shows.
         guard iconIsAtRest else { return }
-        if let best = likelyBest(phones, now: now) {
+        if let best {
             button.toolTip = "AutoHotspot – " + best.reason
         } else {
             button.toolTip = "AutoHotspot"
@@ -590,6 +770,16 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             row.testLink.isEnabled = link.isUsable
             row.sync.isEnabled = courier.bluetoothIsOn
         }
+
+        readoutItem.state = showsReadout ? .on : .off
+        // A dash while macOS waits for the user to allow it in System Settings.
+        loginItem.state = LoginItem.isEnabled ? .on : LoginItem.needsApproval ? .mixed : .off
+        updateItem.title = updater.available?.menuTitle ?? ""
+        updateItem.isHidden = updater.available == nil
+        checkUpdatesItem.title = updater.isChecking ? "Checking for Updates…"
+            : "Check for Updates…"
+        checkUpdatesItem.isEnabled = !updater.isChecking
+        autoUpdateItem.state = updater.checksAutomatically ? .on : .off
         renderStatusItem(phones, now: now)
     }
 
@@ -687,6 +877,14 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         choose.submenu = pinMenu
         menu.addItem(choose)
         menu.addItem(.separator())
+        menu.addItem(readoutItem)
+        if LoginItem.isSupported { menu.addItem(loginItem) }
+        menu.addItem(.separator())
+        // Without a version of its own, as when run outside its bundle, there is nothing to
+        // compare a release with.
+        if updater.current != nil {
+            [updateItem, checkUpdatesItem, autoUpdateItem, .separator()].forEach(menu.addItem)
+        }
         let quit = NSMenuItem(title: "Quit AutoHotspot",
                               action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp

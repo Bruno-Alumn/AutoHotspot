@@ -55,6 +55,10 @@ final class CallRelayManager {
     static final int NOTIF_CALL_RING_ID = 1010;
     static final int NOTIF_CALL_MISSED_ID = 1011;
     static final long RING_TIMEOUT_MS = 60_000L;
+    /** Long enough to hear it and try a button. */
+    static final long TEST_RING_MS = 20_000L;
+    /** Where a phone's address goes on a real ring, so a test never replaces one. */
+    private static final String TEST_TAG = "test";
 
     private static final String TAG = "AutoHotspotCall";
     private static final String PREFS = "autohotspot_relay";
@@ -608,33 +612,14 @@ final class CallRelayManager {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         ensureChannels(nm);
-        String title = "Incoming call · " + call.host;
-        String text = error == null ? call.caller() : error;
-        PendingIntent answer = action(context, CallActionReceiver.ACTION_ANSWER, call, false);
-        PendingIntent speaker = action(context, CallActionReceiver.ACTION_SPEAKER, call, false);
-
-        RemoteViews row = new RemoteViews(context.getPackageName(), R.layout.notif_call);
-        row.setTextViewText(R.id.call_title, title);
-        row.setTextViewText(R.id.call_text, text);
-        row.setOnClickPendingIntent(R.id.call_answer, answer);
-        row.setOnClickPendingIntent(R.id.call_speaker, speaker);
-
-        Notification.Builder b = new Notification.Builder(context, CHANNEL_INCOMING)
-                .setSmallIcon(R.drawable.ic_phone)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(new Notification.DecoratedCustomViewStyle())
-                .setCustomContentView(row)
-                .setCustomBigContentView(row)
-                .setCustomHeadsUpContentView(row)
-                .setCategory(Notification.CATEGORY_CALL)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+        Notification.Builder b = ringBuilder(context, "Incoming call · " + call.host,
+                error == null ? call.caller() : error,
+                action(context, CallActionReceiver.ACTION_ANSWER, call, false),
+                action(context, CallActionReceiver.ACTION_SPEAKER, call, false),
+                action(context, CallActionReceiver.ACTION_DECLINE, call, false))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
-                .setTimeoutAfter(RING_TIMEOUT_MS)
-                .addAction(new Notification.Action.Builder(
-                        Icon.createWithResource(context, R.drawable.ic_close), "Decline",
-                        action(context, CallActionReceiver.ACTION_DECLINE, call, false)).build());
+                .setTimeoutAfter(RING_TIMEOUT_MS);
         if (SmsRelayManager.isTextable(call.num)) {
             RemoteInput.Builder reply = new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
                     .setLabel("Decline with a text");
@@ -648,6 +633,70 @@ final class CallRelayManager {
                     .build());
         }
         nm.notify(call.hostMac, NOTIF_CALL_RING_ID, b.build());
+    }
+
+    /** What a real ring and a test of one have in common, so the test looks and sounds the same. */
+    private static Notification.Builder ringBuilder(Context context, String title, String text,
+                                                    PendingIntent answer, PendingIntent speaker,
+                                                    PendingIntent decline) {
+        RemoteViews row = new RemoteViews(context.getPackageName(), R.layout.notif_call);
+        row.setTextViewText(R.id.call_title, title);
+        row.setTextViewText(R.id.call_text, text);
+        row.setOnClickPendingIntent(R.id.call_answer, answer);
+        row.setOnClickPendingIntent(R.id.call_speaker, speaker);
+        return new Notification.Builder(context, CHANNEL_INCOMING)
+                .setSmallIcon(R.drawable.ic_phone)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.DecoratedCustomViewStyle())
+                .setCustomContentView(row)
+                .setCustomBigContentView(row)
+                .setCustomHeadsUpContentView(row)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .addAction(new Notification.Action.Builder(
+                        Icon.createWithResource(context, R.drawable.ic_close), "Decline",
+                        decline).build());
+    }
+
+    // ── A test ring ──
+
+    /**
+     * A ring that nobody is behind: the channel, sound and buttons of a real one, except that a
+     * button only says that it works. It goes away by itself, and every test sounds again.
+     */
+    static void postTestRing(Context context, String host, String detail) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        ensureChannels(nm);
+        nm.notify(TEST_TAG, NOTIF_CALL_RING_ID, ringBuilder(context, "Test call · " + host, detail,
+                testAction(context, "Answer"), testAction(context, "Speaker"),
+                testAction(context, "Decline"))
+                .setTimeoutAfter(TEST_RING_MS)
+                .setAutoCancel(true)
+                .build());
+    }
+
+    /** A button of the test ring was tapped. Returns what to tell the user. */
+    static String onTestButton(Context context, String button) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(TEST_TAG, NOTIF_CALL_RING_ID);
+        return testButtonText(button);
+    }
+
+    static String testButtonText(String button) {
+        String name = RelayWire.clean(button, 20);
+        return (name.isEmpty() ? "The button" : name) + " works. This was only a test.";
+    }
+
+    private static PendingIntent testAction(Context context, String button) {
+        return PendingIntent.getBroadcast(context, NOTIF_CALL_RING_ID,
+                new Intent(context, CallActionReceiver.class)
+                        .setAction(CallActionReceiver.ACTION_TEST)
+                        .setIdentifier(TEST_TAG + "|" + button)
+                        .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                        .putExtra(CallActionReceiver.EXTRA_BUTTON, button),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     /** {@code status} replaces the time of day once a reply was sent or failed. */

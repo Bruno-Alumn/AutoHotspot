@@ -16,7 +16,8 @@ swiftc -swift-version 5 -warnings-as-errors -module-name AutoHotspotTests \
     -target "$(uname -m)-apple-macos12.0" \
     Sources/HotspotProtocol.swift Sources/PhoneText.swift Sources/SmartPick.swift \
     Sources/WifiCrypto.swift Sources/WifiLink.swift Sources/WifiTransport.swift \
-    Sources/PhoneStore.swift Tests/*.swift -o "$OUT/AutoHotspotTests"
+    Sources/PhoneStore.swift Sources/UpdateChecker.swift Tests/*.swift \
+    -o "$OUT/AutoHotspotTests"
 
 first() { for f in "$@"; do [ -e "$f" ] && { echo "$f"; return; }; done; echo ""; }
 

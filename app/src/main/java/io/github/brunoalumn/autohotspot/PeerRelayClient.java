@@ -167,6 +167,19 @@ final class PeerRelayClient {
      */
     static Result exchange(Context context, String mac, String line, boolean sticky, long budgetMs) {
         Context app = context.getApplicationContext();
+        Result r = attempt(app, mac, line, sticky, budgetMs);
+        RelayLog.Kind kind = RelayLog.kindOf(line);
+        if (kind != null) {
+            // Which link a call, a text or a code took, and never what it said.
+            RelayLog.shared().record(RelayLog.Direction.OUT, kind,
+                    WifiPeerStore.displayName(app, mac, ""), r.route,
+                    System.currentTimeMillis(), r.reply);
+        }
+        return r;
+    }
+
+    private static Result attempt(Context app, String mac, String line, boolean sticky,
+                                  long budgetMs) {
         String key = WifiPeerStore.normalizeMac(mac);
         BluetoothAdapter adapter = adapter(app);
         Problem problem = bluetoothProblem(app, adapter, key);

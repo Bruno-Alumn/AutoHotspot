@@ -189,7 +189,8 @@ public final class HotspotHostService extends Service {
                 () -> WifiPeerStore.peerKeys(app), () -> PeerRelayClient.localName(app), replays(app),
                 (peer, fromName, payload, remoteIp) -> {
                     PeerRelayClient.noteWifi(app, peer.mac, remoteIp);
-                    return dispatch(app, payload, peer.mac, fromName, false);
+                    return dispatch(app, payload, peer.mac, fromName,
+                            PeerRelayClient.Route.ofRemoteIp(remoteIp));
                 });
         wifiServer.start();
         discovery = new LanDiscovery(app);
@@ -365,7 +366,8 @@ public final class HotspotHostService extends Service {
             String line = WifiPeerTransport.readLine(s.getInputStream(),
                     WifiPeerTransport.MAX_LINE_BYTES, PeerRelayClient.COMMAND_BUDGET_MS);
             PeerRelayClient.noteBluetooth(remote.getAddress());
-            String resp = dispatch(getApplicationContext(), line, remote.getAddress(), senderName, true);
+            String resp = dispatch(getApplicationContext(), line, remote.getAddress(), senderName,
+                    PeerRelayClient.Route.BLUETOOTH);
             if (line != null && line.startsWith(WifiPeerStore.CMD_WIFI_SYNC_PREFIX)) {
                 // The first key makes this phone worth finding on the Wi-Fi.
                 LanDiscovery.refreshActive();
@@ -383,18 +385,35 @@ public final class HotspotHostService extends Service {
 
     // ── Commands, whichever link they came over ──
 
-    /** {@code mac} is proven by the Bluetooth bond or by the key that opened the frame. */
+    /**
+     * {@code mac} is proven by the Bluetooth bond or by the key that opened the frame, and
+     * {@code route} is the link the line came over.
+     */
     private static String dispatch(Context app, String line, String mac, String senderName,
-                                   boolean overBluetooth) {
+                                   PeerRelayClient.Route route) {
         if (line == null) return HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND";
         String event = RelayWire.eventKey(line);
-        if (event.isEmpty()) return handle(app, line, mac, senderName, overBluetooth);
+        if (event.isEmpty()) return handleNoted(app, line, mac, senderName, route);
         return EVENTS.run(WifiPeerStore.normalizeMac(mac) + "|" + event, System.currentTimeMillis(),
-                () -> handle(app, line, mac, senderName, overBluetooth));
+                () -> handleNoted(app, line, mac, senderName, route));
+    }
+
+    /** Handles the line and notes a call, a text or a code in the list of recent activity. */
+    private static String handleNoted(Context app, String line, String mac, String senderName,
+                                      PeerRelayClient.Route route) {
+        String reply = handle(app, line, mac, senderName, route);
+        RelayLog.Kind kind = RelayLog.kindOf(line);
+        if (kind != null) {
+            RelayLog.shared().record(RelayLog.Direction.IN, kind,
+                    WifiPeerStore.displayName(app, mac, senderName), route,
+                    System.currentTimeMillis(), reply);
+        }
+        return reply;
     }
 
     private static String handle(Context app, String line, String mac, String senderName,
-                                 boolean overBluetooth) {
+                                 PeerRelayClient.Route route) {
+        boolean overBluetooth = route == PeerRelayClient.Route.BLUETOOTH;
         if (line.startsWith(WifiPeerStore.CMD_WIFI_SYNC_PREFIX)) {
             // Keys are only ever agreed over the bonded link.
             String reply = !overBluetooth ? null : WifiPeerStore.answerSync(app, mac, line,
@@ -412,6 +431,13 @@ public final class HotspotHostService extends Service {
         }
         if (line.startsWith("CALL_") || line.startsWith("SMS_")) {
             return handleRelay(app, line, mac, senderName);
+        }
+        if (line.startsWith(RelayTest.CMD_PREFIX)) {
+            // Whoever may send this phone a call may send it a test of one.
+            boolean allowed = CallRelayManager.isRelayEnabled(app)
+                    && WifiPeerStore.mayRelay(app, mac);
+            return RelayTest.onPing(app, line, allowed, mac,
+                    WifiPeerStore.displayName(app, mac, senderName), route);
         }
         if (!HotspotPeerStore.isHostEnabled(app)) {
             return HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED";

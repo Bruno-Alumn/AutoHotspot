@@ -9,6 +9,8 @@ cryptoTests()
 linkTests()
 smartPickTests()
 transportTests()
+updateTests()
+readoutTests()
 interopTests()
 
 print("\n\(TestKit.tests) tests, \(TestKit.checks) checks, \(TestKit.failures.count) failed"
