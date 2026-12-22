@@ -2,6 +2,17 @@
 
 All notable changes to AutoHotspot are documented here.
 
+## 2.1.0
+
+**Android**
+- Added **Send text** in each paired phone's `⋮` menu on Receiver so you can compose and send brand-new SMS messages through a synced Samsung phone's SIM over Bluetooth, Home Wi-Fi, or Tailscale, with a contact picker that requires no extra `READ_CONTACTS` permission and safe retry deduplication.
+- Added **Recent activity** (`RelayLog`) under **Settings › Calls & texts**: a 10-entry memory-only ring buffer showing recent relayed calls, texts, codes, and sent texts with their route (`Bluetooth`, `Home Wi-Fi`, `Tailscale`) and outcome (never storing message bodies).
+- Added **Send test alert** (`RELAY_TEST`) under **Settings › Calls & texts** to test incoming call and text alerts end-to-end across paired phones or preview locally in one tap.
+
+**macOS menu bar companion (`AutoHotspotBar.app`)**
+- Built as a universal `arm64 + x86_64` binary with a custom build-time vector `AppIcon.icns`.
+- Added **Launch at Login** (`SMAppService.mainApp`), a built-in GitHub Releases update checker (**Check for Updates…** and opt-in automatic daily checks), and an optional **Show Best Phone in Menu Bar** live readout (`81% · 64G`).
+
 ## 2.0.0
 
 **Android**

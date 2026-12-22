@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
+import android.text.format.DateUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
@@ -65,6 +66,8 @@ public final class SettingsActivity extends KitActivity {
     private UiKit.Row relayRow;
     private UiKit.Row quickRow;
     private UiKit.Row wifiRow;
+    private UiKit.Row testRow;
+    private UiKit.Row activityRow;
     private AlertDialog shareQuestion;
     private UiKit.Row updateRow;
     private LinearLayout accessSlot;
@@ -115,6 +118,8 @@ public final class SettingsActivity extends KitActivity {
         relayRow = null;
         quickRow = null;
         wifiRow = null;
+        testRow = null;
+        activityRow = null;
         updateRow = null;
         accessSlot = null;
         accessKey = null;
@@ -170,7 +175,12 @@ public final class SettingsActivity extends KitActivity {
                 this::showQuickReplies);
         wifiRow = kit.actionRow("Wi-Fi / Tailscale link", null, R.drawable.ic_chevron_right,
                 this::showWifiSheet);
-        addGroup(body, "Calls & texts", otpRow.root, relayRow.root, quickRow.root, wifiRow.root);
+        testRow = kit.actionRow("Send test alert", null, R.drawable.ic_chevron_right,
+                this::showTestSheet);
+        activityRow = kit.valueRow("Recent activity", "Which link each call, text and code took",
+                "", this::showActivitySheet);
+        addGroup(body, "Calls & texts", otpRow.root, relayRow.root, quickRow.root, wifiRow.root,
+                testRow.root, activityRow.root);
 
         accessSlot = kit.column();
         addGroup(body, "Access", accessSlot);
@@ -201,6 +211,10 @@ public final class SettingsActivity extends KitActivity {
         refreshRelay();
         quickRow.setValue(QuickReplies.summary(QuickReplies.load(this)));
         refreshWifi();
+        testRow.setSubtitle(CallRelayManager.isRelayEnabled(this)
+                ? "Hear the sound and try the buttons without a real call"
+                : "Preview an alert. Turn on Share calls & texts to send one.");
+        activityRow.setValue(RelayLog.summary(RelayLog.shared().size()));
         refreshAccess();
         refreshUpdate();
         askToShare();
@@ -830,6 +844,178 @@ public final class SettingsActivity extends KitActivity {
         }
         if (!outdated.isEmpty()) return "Update AutoHotspot on " + String.join(" and ", outdated) + ".";
         return total == 1 ? "Synced" : "Synced " + total + " phones";
+    }
+
+    // ── Test alert ──
+
+    private void showTestSheet() {
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Send test alert");
+        boolean sharing = CallRelayManager.isRelayEnabled(this);
+        // On a phone that shows other phones' calls, the alert worth testing is its own.
+        boolean echo = isReceiver();
+        Map<String, String> phones = new LinkedHashMap<>();
+        if (sharing) {
+            for (String mac : WifiPeerStore.relayTargets(this)) {
+                phones.put(mac, WifiPeerStore.displayName(this, mac, ""));
+            }
+        }
+        list.addView(sheetNote(!sharing
+                ? "Turn on Share calls & texts to test with your other phones. A preview works "
+                        + "without it."
+                : phones.isEmpty() ? "No phone shares calls and texts with this one yet."
+                : echo ? "Asks a phone to alert this one over the link its calls and texts take. "
+                        + "Nobody is called or texted."
+                : "Alerts another of your phones over the link this phone's calls and texts "
+                        + "take. Nobody is called or texted."), kit.fullWidth(0));
+        for (Map.Entry<String, String> phone : phones.entrySet()) {
+            String mac = phone.getKey();
+            String name = phone.getValue();
+            list.addView(testAlertRow(echo ? "From " + name : "To " + name,
+                    echo ? "Asking " + name + "…" : "Sending to " + name + "…",
+                    (kind, onDone) -> runTest(mac, name, kind, echo, onDone)), kit.fullWidth(4));
+        }
+        list.addView(testAlertRow("Preview on this phone", "", (kind, onDone) -> {
+            RelayTest.show(getApplicationContext(), kind, "this phone", "",
+                    PeerRelayClient.Route.NONE);
+            onDone.accept(new RelayTest.Outcome(true, "Shown. Check the sound and the buttons."));
+        }), kit.fullWidth(4));
+        showSheet(sheet, list);
+    }
+
+    private interface TestRun {
+        /** Tells {@code onDone} on the main thread how it went, at once if there is no wait. */
+        void start(String kind, Consumer<RelayTest.Outcome> onDone);
+    }
+
+    private void runTest(String mac, String name, String kind, boolean echo,
+                         Consumer<RelayTest.Outcome> onDone) {
+        Context app = getApplicationContext();
+        PeerRelayClient.execute(() -> {
+            RelayTest.Outcome outcome;
+            try {
+                outcome = RelayTest.run(app, mac, name, kind, echo);
+            } catch (RuntimeException e) {
+                outcome = new RelayTest.Outcome(false, RelayTest.describeError(name, null));
+            }
+            RelayTest.Outcome shown = outcome;
+            handler.post(() -> {
+                if (!isDestroyed()) onDone.accept(shown);
+            });
+        });
+    }
+
+    /** A title, "Test call" and "Test text", and a line that says how the last one went. */
+    private View testAlertRow(String title, String waiting, TestRun run) {
+        LinearLayout box = kit.column();
+        box.setPadding(kit.dp(20), kit.dp(4), kit.dp(20), kit.dp(4));
+        box.addView(kit.text(title, 16f, R.color.on_surface, UiKit.SEMIBOLD), kit.fullWidth(0));
+        TextView result = kit.text("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
+        result.setVisibility(View.GONE);
+        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        MaterialButton call = kit.button("Test call", UiKit.Style.TONAL, null);
+        MaterialButton text = kit.button("Test text", UiKit.Style.TONAL, null);
+        call.setContentDescription("Test call, " + title);
+        text.setContentDescription("Test text, " + title);
+        MaterialButton[] buttons = {call, text};
+        for (MaterialButton button : buttons) {
+            String kind = button == call ? RelayTest.KIND_CALL : RelayTest.KIND_SMS;
+            button.setOnClickListener(v -> {
+                // An alert nobody can see or hear tests nothing.
+                if (notificationsMissing()) {
+                    requestNotifications();
+                    return;
+                }
+                UiKit.tick(v);
+                for (MaterialButton b : buttons) b.setEnabled(false);
+                result.setTextColor(kit.c(R.color.on_surface_variant));
+                UiKit.setTextOrGone(result, waiting);
+                run.start(kind, outcome -> {
+                    for (MaterialButton b : buttons) b.setEnabled(true);
+                    result.setTextColor(kit.c(outcome.ok ? R.color.success : R.color.error));
+                    UiKit.setTextOrGone(result, outcome.text);
+                    refresh();
+                });
+            });
+        }
+        box.addView(kit.buttonPair(call, 1f, text, 1f), kit.fullWidth(6));
+        box.addView(result, kit.fullWidth(6));
+        return box;
+    }
+
+    // ── Recent activity ──
+
+    private void showActivitySheet() {
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Recent activity");
+        list.addView(sheetNote("The last " + RelayLog.MAX_ENTRIES + " calls, texts and codes "
+                + "this phone passed on or received, and the link each took. Kept in memory "
+                + "until AutoHotspot restarts, never with a number or a message."),
+                kit.fullWidth(0));
+        LinearLayout rows = kit.column();
+        list.addView(rows, kit.fullWidth(4));
+        fillActivity(rows);
+        // New entries show up while the sheet is open, as when a test alert arrives.
+        Runnable refill = () -> {
+            if (!isDestroyed() && sheet.isShowing()) fillActivity(rows);
+        };
+        RelayLog log = RelayLog.shared();
+        log.setListener(() -> handler.post(refill));
+        sheet.setOnDismissListener(d -> {
+            log.setListener(null);
+            if (!isDestroyed()) refresh();
+        });
+        showSheet(sheet, list);
+    }
+
+    private void fillActivity(LinearLayout rows) {
+        rows.removeAllViews();
+        List<RelayLog.Entry> entries = RelayLog.shared().recent();
+        if (entries.isEmpty()) {
+            rows.addView(sheetNote("Nothing yet. Send a test alert to see how it arrives."),
+                    kit.fullWidth(8));
+            return;
+        }
+        for (RelayLog.Entry entry : entries) rows.addView(activityRow(entry), kit.fullWidth(0));
+        LinearLayout foot = kit.column();
+        foot.setPadding(kit.dp(20), kit.dp(8), kit.dp(20), 0);
+        foot.addView(kit.button("Clear", UiKit.Style.TEXT, v -> RelayLog.shared().clear()),
+                kit.fullWidth(0));
+        rows.addView(foot, kit.fullWidth(0));
+    }
+
+    private View activityRow(RelayLog.Entry entry) {
+        int tint = entry.isOk() ? R.color.on_surface_variant : R.color.error;
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.dp(56));
+        row.setPadding(kit.dp(20), kit.dp(8), kit.dp(20), kit.dp(8));
+        row.addView(kit.icon(activityIcon(entry.kind), tint), kit.square(24, 0));
+        String when = DateUtils.formatDateTime(this, entry.atMs, DateUtils.FORMAT_SHOW_TIME
+                | (DateUtils.isToday(entry.atMs) ? 0
+                : DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_MONTH));
+        String detail = entry.routeLabel() + " · " + when + " · " + entry.outcome;
+        LinearLayout copy = kit.column();
+        copy.addView(kit.text(entry.title(), 16f, R.color.on_surface, UiKit.SEMIBOLD),
+                kit.fullWidth(0));
+        copy.addView(kit.number(detail, 13f, tint, UiKit.REGULAR), kit.fullWidth(1));
+        row.addView(copy, kit.weighted(1f, 16));
+        // Read as one sentence rather than two fragments.
+        row.setScreenReaderFocusable(true);
+        row.setContentDescription(entry.title() + ", " + detail);
+        return row;
+    }
+
+    private static int activityIcon(RelayLog.Kind kind) {
+        switch (kind) {
+            case CALL:
+                return R.drawable.ic_phone;
+            case OTP:
+                return R.drawable.ic_copy;
+            case TEST:
+                return R.drawable.ic_bolt;
+            default:
+                return R.drawable.ic_sms;
+        }
     }
 
     // ── Access ──

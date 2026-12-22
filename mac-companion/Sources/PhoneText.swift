@@ -168,6 +168,44 @@ enum PhoneText {
     }
 }
 
+/// The few characters next to the menu-bar icon, for those who turned them on.
+enum BarReadout {
+    /// How often the phones are asked while the readout shows, so it stays worth reading.
+    static let refreshEvery: TimeInterval = 5 * 60
+    /// Figures older than this are left out instead of shown as if they were current. Three
+    /// checks fit in, so one that fails doesn't make the readout come and go.
+    static let maxAgeMs: Int64 = 15 * 60_000
+    private static let locale = Locale(identifier: "en_US_POSIX")
+
+    /// "64G", or "4.2G" under 10 GB, where the tenths still matter.
+    static func gb(_ value: Double) -> String {
+        let safe = max(0, value)
+        return String(format: safe >= 9.95 ? "%.0fG" : "%.1fG", locale: locale, safe)
+    }
+
+    /// "81% · 64G": the phone's battery and the data it has left. Either part is left out when
+    /// the phone doesn't measure it, and the result is empty when there is nothing current to
+    /// show. With digits of equal width, it only changes width when a number gains or loses a
+    /// digit.
+    static func text(_ status: HostStatus?, nowMs: Int64) -> String {
+        guard let status, status.updatedAtMs > 0, nowMs - status.updatedAtMs < maxAgeMs else {
+            return ""
+        }
+        var parts: [String] = []
+        if status.batteryPct >= 0 { parts.append("\(min(100, status.batteryPct))%") }
+        // A number the phone only got from a manual sync isn't worth a place in the menu bar.
+        if status.hasLivePlanData { parts.append(gb(status.remainingGb)) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Everything next to the icon: the readout, then the time until the next turn-off. A space
+    /// in front keeps it off the icon; empty when there is nothing to show.
+    static func title(readout: String, countdown: String) -> String {
+        let parts = [readout, countdown].filter { !$0.isEmpty }
+        return parts.isEmpty ? "" : " " + parts.joined(separator: " · ")
+    }
+}
+
 /// A local countdown that turns one phone's hotspot off, following HotspotSleepTimer.java.
 enum OffTimer {
     static let presetMinutes = [30, 60]

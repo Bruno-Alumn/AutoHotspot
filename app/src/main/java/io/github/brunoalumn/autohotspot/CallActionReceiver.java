@@ -17,11 +17,19 @@ public final class CallActionReceiver extends BroadcastReceiver {
     static final String ACTION_SPEAKER = PREFIX + "CALL_ANSWER_SPEAKER";
     static final String ACTION_DECLINE = PREFIX + "CALL_DECLINE";
     static final String ACTION_DECLINE_SMS = PREFIX + "CALL_DECLINE_SMS";
+    /** A button of a test ring, which acts on no call. */
+    static final String ACTION_TEST = PREFIX + "CALL_TEST";
     static final String EXTRA_CALL = "call";
+    static final String EXTRA_BUTTON = "button";
 
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null) return;
+        if (ACTION_TEST.equals(intent.getAction())) {
+            toast(context.getApplicationContext(), CallRelayManager.onTestButton(context,
+                    intent.getStringExtra(EXTRA_BUTTON)));
+            return;
+        }
         CallRelayManager.CallEvent call =
                 CallRelayManager.parseRing(intent.getStringExtra(EXTRA_CALL));
         if (call == null || call.hostMac.isEmpty()) return;

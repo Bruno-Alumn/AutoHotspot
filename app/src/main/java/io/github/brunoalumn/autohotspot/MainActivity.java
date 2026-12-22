@@ -100,6 +100,7 @@ public final class MainActivity extends KitActivity
             };
     private boolean watchingNetwork;
     private final Map<String, PeerCardView> peerCards = new LinkedHashMap<>();
+    private final SmsComposeDialog compose = new SmsComposeDialog(this);
 
     private String mountedRole = "";
     private boolean firstBind;
@@ -778,6 +779,11 @@ public final class MainActivity extends KitActivity
         }
         addMenuItem(menu, "Ring phone", R.drawable.ic_phone, R.color.on_surface_variant,
                 () -> send(address, PhoneRinger.CMD_RING));
+        if (SmsCompose.isOffered(CallRelayManager.isRelayEnabled(this),
+                WifiPeerStore.mayRelay(this, address))) {
+            addMenuItem(menu, "Send text", R.drawable.ic_sms, R.color.on_surface_variant,
+                    () -> compose.show(peer.btAddress, peer.name));
+        }
         addMenuItem(menu, "Edit details", R.drawable.ic_edit, R.color.on_surface_variant,
                 () -> showEditPhoneDialog(peer, false));
         addMenuItem(menu, "Remove phone", R.drawable.ic_delete, R.color.error,
