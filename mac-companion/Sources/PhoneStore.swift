@@ -2,20 +2,40 @@
 import Foundation
 
 struct Phone: Equatable {
+    /// The Bluetooth address as macOS writes it, "aa-bb-cc-dd-ee-ff".
     let address: String
     var name: String
 }
 
-/// Remembers which paired phones appear in the menu. Phones running AutoHotspot are added when
-/// found, unless the user has removed them.
+/// Where the keys shared with the phones are kept. The app uses the login keychain.
+protocol SecretStore {
+    /// Phone address to base64 key. Empty when nothing was saved or it can't be read.
+    func loadKeys() -> [String: String]
+    /// False when the keys couldn't be saved; they then last until the app quits.
+    @discardableResult
+    func saveKeys(_ keys: [String: String]) -> Bool
+}
+
+/// Remembers which paired phones appear in the menu, how to reach each one without Bluetooth,
+/// and any turn-off timers. Phones running AutoHotspot are added when found, unless the user has
+/// removed them.
 final class PhoneStore {
     private let defaults: UserDefaults
+    private let secrets: SecretStore
+    /// Read once, so the keychain is asked at most once per launch.
+    private lazy var keys: [String: String] = secrets.loadKeys()
+
     private static let pinnedKey = "pinnedPhones"
     private static let hiddenKey = "hiddenPhones"
+    private static let linksKey = "wifiLinks"
+    private static let timersKey = "offTimers"
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, secrets: SecretStore) {
         self.defaults = defaults
+        self.secrets = secrets
     }
+
+    // MARK: Phones in the menu
 
     var pinned: [Phone] {
         let saved = defaults.dictionary(forKey: Self.pinnedKey) as? [String: String] ?? [:]
@@ -37,12 +57,78 @@ final class PhoneStore {
         defaults.set(hidden.filter { $0 != phone.address }, forKey: Self.hiddenKey)
     }
 
+    /// Also forgets the phone's key, addresses and timer.
     func unpin(_ address: String) {
         var saved = defaults.dictionary(forKey: Self.pinnedKey) as? [String: String] ?? [:]
         saved[address] = nil
         defaults.set(saved, forKey: Self.pinnedKey)
         if !isHidden(address) { defaults.set(hidden + [address], forKey: Self.hiddenKey) }
+        removeLink(address)
+        setOffTimer(nil, for: address)
     }
 
     private var hidden: [String] { defaults.stringArray(forKey: Self.hiddenKey) ?? [] }
+
+    // MARK: Wi-Fi and Tailscale links
+
+    func link(for address: String) -> WifiLink {
+        var link = WifiLink()
+        link.key = keys[address] ?? ""
+        guard let saved = savedLinks[address] else { return link }
+        link.name = saved["name"] as? String ?? ""
+        link.selfMac = saved["selfMac"] as? String ?? ""
+        link.tailscaleIp = saved["tailscaleIp"] as? String ?? ""
+        link.lanIp = saved["lanIp"] as? String ?? ""
+        link.customHost = saved["customHost"] as? String ?? ""
+        link.port = saved["port"] as? Int ?? WifiLink.defaultPort
+        link.syncedAtMs = (saved["syncedAt"] as? NSNumber)?.int64Value ?? 0
+        return link
+    }
+
+    /// Changes one phone's link, creating it if needed, and returns the saved result.
+    @discardableResult
+    func updateLink(_ address: String, _ change: (inout WifiLink) -> Void) -> WifiLink {
+        let before = link(for: address)
+        var link = before
+        change(&link)
+        guard link != before else { return link }
+        var links = savedLinks
+        links[address] = ["name": link.name, "selfMac": link.selfMac,
+                          "tailscaleIp": link.tailscaleIp, "lanIp": link.lanIp,
+                          "customHost": link.customHost, "port": link.port,
+                          "syncedAt": NSNumber(value: link.syncedAtMs)]
+        defaults.set(links, forKey: Self.linksKey)
+        if link.key != before.key {
+            keys[address] = link.key.isEmpty ? nil : link.key
+            secrets.saveKeys(keys)
+        }
+        return link
+    }
+
+    func removeLink(_ address: String) {
+        var links = savedLinks
+        if links.removeValue(forKey: address) != nil { defaults.set(links, forKey: Self.linksKey) }
+        if keys.removeValue(forKey: address) != nil { secrets.saveKeys(keys) }
+    }
+
+    /// Pinned phones the Mac shares a confirmed key with.
+    var syncedPhones: [Phone] { pinned.filter { link(for: $0.address).isSynced } }
+
+    private var savedLinks: [String: [String: Any]] {
+        defaults.dictionary(forKey: Self.linksKey) as? [String: [String: Any]] ?? [:]
+    }
+
+    // MARK: Turn-off timers
+
+    /// When each phone's hotspot is due to be turned off, in milliseconds since 1970.
+    var offTimers: [String: Int64] {
+        let saved = defaults.dictionary(forKey: Self.timersKey) as? [String: NSNumber] ?? [:]
+        return saved.mapValues(\.int64Value)
+    }
+
+    func setOffTimer(_ fireAtMs: Int64?, for address: String) {
+        var saved = defaults.dictionary(forKey: Self.timersKey) as? [String: NSNumber] ?? [:]
+        saved[address] = fireAtMs.map { NSNumber(value: $0) }
+        defaults.set(saved, forKey: Self.timersKey)
+    }
 }

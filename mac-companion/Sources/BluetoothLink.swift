@@ -4,6 +4,7 @@ import IOBluetooth
 
 enum LinkError: Error {
     case notPaired
+    case bluetoothOff
     case unreachable
     case serviceMissing
     case timedOut
@@ -12,6 +13,7 @@ enum LinkError: Error {
     var message: String {
         switch self {
         case .notPaired: return "Not paired. Pair it in Bluetooth settings first."
+        case .bluetoothOff: return "Bluetooth is off, and this phone isn't linked over Wi-Fi yet."
         case .unreachable: return "Couldn't connect. It may be out of range or have Bluetooth off."
         case .serviceMissing: return "AutoHotspot isn't listening. Turn on Allow remote wake there."
         case .timedOut: return "No answer. Move closer and try again."
@@ -20,9 +22,10 @@ enum LinkError: Error {
     }
 }
 
+/// The line the phone answered with, whatever it says.
 typealias LinkResult = Result<String, LinkError>
 
-/// One command to one phone: SDP query, RFCOMM open, write a line, read a line, close.
+/// One line to one phone: SDP query, RFCOMM open, write a line, read a line, close.
 /// IOBluetooth is not thread safe, so everything here runs on the main thread.
 private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private static let timeout: TimeInterval = 20
@@ -33,21 +36,19 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private static var lingering = Set<LinkSession>()
 
     private let address: String
-    private let command: HotspotCommand
     private var completion: ((LinkSession, LinkResult) -> Void)?
     private var device: IOBluetoothDevice?
     private var channel: IOBluetoothRFCOMMChannel?
     private var timer: Timer?
     private var received = Data()
     private let outgoing: NSMutableData
+    private var written = 0
     private(set) var isOpeningChannel = false
 
-    init(address: String, command: HotspotCommand,
-         completion: @escaping (LinkSession, LinkResult) -> Void) {
+    init(address: String, line: String, completion: @escaping (LinkSession, LinkResult) -> Void) {
         self.address = address
-        self.command = command
         self.completion = completion
-        outgoing = NSMutableData(data: command.wireData)
+        outgoing = NSMutableData(data: Data((line + "\n").utf8))
     }
 
     func start() {
@@ -113,9 +114,19 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
             return
         }
         channel = opened
-        if opened.writeAsync(outgoing.mutableBytes, length: UInt16(outgoing.length),
-                             refcon: nil) != kIOReturnSuccess {
+        writeNext()
+    }
+
+    /// A key exchange is longer than the smallest packet a phone may accept, so the line goes
+    /// out in pieces, each sent once the one before it is through.
+    private func writeNext() {
+        guard let channel, written < outgoing.length else { return }
+        let size = min(outgoing.length - written, max(1, Int(channel.getMTU())))
+        if channel.writeAsync(outgoing.mutableBytes + written, length: UInt16(size),
+                              refcon: nil) != kIOReturnSuccess {
             finish(.failure(.unreachable))
+        } else {
+            written += size
         }
     }
 
@@ -132,7 +143,12 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelWriteComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!,
                                     refcon: UnsafeMutableRawPointer!, status error: IOReturn) {
-        if error != kIOReturnSuccess { finish(.failure(.unreachable)) }
+        guard completion != nil else { return }
+        if error != kIOReturnSuccess {
+            finish(.failure(.unreachable))
+        } else {
+            writeNext()
+        }
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
@@ -148,7 +164,7 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func finishWithReply(_ bytes: Data) {
         let reply = String(decoding: bytes, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        finish(command.isSuccess(reply) ? .success(reply) : .failure(.badReply))
+        finish(reply.isEmpty ? .failure(.badReply) : .success(reply))
     }
 
     private func finish(_ result: LinkResult) {
@@ -174,60 +190,102 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 }
 
-/// Runs one session at a time. Wake and turn-off go ahead of status checks.
+/// Runs one session at a time. What the user asked for goes ahead of background checks.
 final class BluetoothLink {
-    private struct Job {
-        let address: String
-        let command: HotspotCommand
-        let completion: (LinkResult) -> Void
+    enum Priority {
+        /// A tap: wake, turn off, ring.
+        case user
+        /// Status checks and key exchanges.
+        case background
     }
 
-    private var queue: [Job] = []
-    private var active: (job: Job, session: LinkSession)?
+    /// Lets the sender take back a line that is waiting or on its way.
+    final class Ticket {
+        fileprivate let address: String
+        fileprivate let line: String
+        fileprivate let priority: Priority
+        fileprivate var started: (() -> Void)?
+        fileprivate var completion: ((LinkResult) -> Void)?
 
-    /// Returns false when the same command is already waiting or running for this phone.
-    @discardableResult
-    func send(_ command: HotspotCommand, to address: String,
-              completion: @escaping (LinkResult) -> Void) -> Bool {
-        let pending = queue + (active.map { [$0.job] } ?? [])
-        guard !pending.contains(where: { $0.address == address && $0.command == command }) else {
-            return false
+        fileprivate init(address: String, line: String, priority: Priority,
+                         started: (() -> Void)?, completion: @escaping (LinkResult) -> Void) {
+            self.address = address
+            self.line = line
+            self.priority = priority
+            self.started = started
+            self.completion = completion
         }
-        let job = Job(address: address, command: command, completion: completion)
-        if command == .status {
-            queue.append(job)
+    }
+
+    private var queue: [Ticket] = []
+    private var active: (ticket: Ticket, session: LinkSession)?
+
+    /// `started` runs when the line's turn comes, which can be a while after it was queued.
+    @discardableResult
+    func send(_ line: String, to address: String, priority: Priority,
+              started: (() -> Void)? = nil,
+              completion: @escaping (LinkResult) -> Void) -> Ticket {
+        let ticket = Ticket(address: address, line: line, priority: priority, started: started,
+                            completion: completion)
+        if priority == .background {
+            queue.append(ticket)
         } else {
-            let index = queue.firstIndex { $0.command == .status } ?? queue.endIndex
-            queue.insert(job, at: index)
-            // Don't make a tap wait on a status check of another phone that may be out of range.
-            if let current = active, current.job.command == .status,
-               current.job.address != address, !current.session.isOpeningChannel {
+            let index = queue.firstIndex { $0.priority == .background } ?? queue.endIndex
+            queue.insert(ticket, at: index)
+            // Don't make a tap wait on a check of another phone that may be out of range.
+            if let current = active, current.ticket.priority == .background,
+               current.ticket.address != address, !current.session.isOpeningChannel {
                 current.session.cancel()
                 active = nil
-                queue.append(current.job)
+                queue.append(current.ticket)
             }
         }
         startNext()
-        return true
+        return ticket
     }
 
-    func cancelAll() {
+    /// Takes a line back without reporting a result.
+    func cancel(_ ticket: Ticket) {
+        ticket.completion = nil
+        ticket.started = nil
+        queue.removeAll { $0 === ticket }
+        // A session that is opening its channel can't be stopped; its result is ignored instead.
+        if let current = active, current.ticket === ticket, !current.session.isOpeningChannel {
+            current.session.cancel()
+            active = nil
+            startNext()
+        }
+    }
+
+    /// Bluetooth went away: everything waiting or under way fails.
+    func failAll(_ error: LinkError) {
+        let tickets = (active.map { [$0.ticket] } ?? []) + queue
         active?.session.cancel()
         active = nil
         queue.removeAll()
+        for ticket in tickets {
+            let completion = ticket.completion
+            ticket.completion = nil
+            DispatchQueue.main.async { completion?(.failure(error)) }
+        }
     }
 
     private func startNext() {
         guard active == nil, !queue.isEmpty else { return }
-        let job = queue.removeFirst()
-        let session = LinkSession(address: job.address, command: job.command) { [weak self] session, result in
+        let ticket = queue.removeFirst()
+        let session = LinkSession(address: ticket.address, line: ticket.line) {
+            [weak self] session, result in
             // Ignore a result already in flight when the session was replaced or cancelled.
             guard let self, self.active?.session === session else { return }
             self.active = nil
-            job.completion(result)
+            let completion = ticket.completion
+            ticket.completion = nil
+            completion?(result)
             self.startNext()
         }
-        active = (job, session)
-        session.start()
+        active = (ticket, session)
+        ticket.started?()
+        // The line may have been taken back from inside the callback.
+        if active?.session === session { session.start() }
     }
 }

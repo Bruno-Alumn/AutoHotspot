@@ -70,8 +70,15 @@ final class PeerUiModel {
     final String netType;
     /** 0..4 while live, else -1. */
     final int signalBars;
-    /** "Live", "At home · Wi-Fi", "Last seen 5m ago"…, whatever else is going on with this phone. */
+    /** "Live", "Last seen 5m ago"…, whatever else is going on with this phone. */
     final String presenceText;
+    /**
+     * "Home Wi-Fi" or "Tailscale" while the phone answers from out of Bluetooth range, else empty.
+     * Shown small beside {@link #presenceText}.
+     */
+    final String routeChip;
+    /** The two in one line, "Live · Tailscale", for where there is no room for a chip. */
+    final String presenceLine;
     final String signalQuality;
     final boolean busy;
     final boolean actionsEnabled;
@@ -98,18 +105,22 @@ final class PeerUiModel {
                 : live ? Connection.LIVE
                 : s != null ? Connection.CACHED
                 : Connection.NONE;
+        boolean showsLive = live && !in.checking;
+        // Over Bluetooth the phone is simply near, which needs no saying.
+        routeChip = showsLive && in.route.isWifi() ? in.route.label() : "";
         if (in.checking) {
             presenceText = "Checking…";
         } else if (live) {
-            presenceText = liveLabel(in.route);
+            presenceText = "Live";
         } else if (s != null) {
             presenceText = s.updatedAtMs > 0L
                     ? "Last seen " + ago(nowMs - s.updatedAtMs) : "Not nearby";
         } else {
             presenceText = "Not seen yet";
         }
+        presenceLine = showsLive ? liveLabel(in.route) : presenceText;
         statusText = busy ? busyLabel(in.busyCommand)
-                : wakeActive ? "Wake sent · " + ago(nowMs - in.lastWakeMs) : presenceText;
+                : wakeActive ? "Wake sent · " + ago(nowMs - in.lastWakeMs) : presenceLine;
 
         batteryText = s != null && s.batteryPct >= 0 ? s.batteryPct + "%" : "";
         charging = s != null && s.batteryPct >= 0 && s.charging;

@@ -64,7 +64,7 @@ public final class CallActionReceiver extends BroadcastReceiver {
         PeerRelayClient.Result r = PeerRelayClient.exchange(app, call.hostMac, line, true,
                 PeerRelayClient.ACTION_BUDGET_MS);
         if (r.isOk()) {
-            if (text.isEmpty()) CallRelayManager.cancelRing(app, call.hostMac);
+            if (text.isEmpty()) CallRelayManager.cancelRing(app, call);
             else CallRelayManager.finishTyped(app, call, "Sent via " + call.host);
             return;
         }
@@ -76,7 +76,7 @@ public final class CallActionReceiver extends BroadcastReceiver {
             CallRelayManager.onActionFailed(app, call, error, !text.isEmpty());
         } else {
             if (text.isEmpty()) {
-                CallRelayManager.cancelRing(app, call.hostMac);
+                CallRelayManager.cancelRing(app, call);
             } else {
                 CallRelayManager.finishTyped(app, call, error);
                 // The call is over but the text never left, so leave a way to try again.

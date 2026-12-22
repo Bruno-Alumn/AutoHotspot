@@ -2,12 +2,14 @@
 package io.github.brunoalumn.autohotspot;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import io.github.brunoalumn.autohotspot.WifiCrypto.Envelope;
 import io.github.brunoalumn.autohotspot.WifiPeerTransport.PeerKey;
+import io.github.brunoalumn.autohotspot.WifiPeerTransport.Probe;
 import io.github.brunoalumn.autohotspot.WifiPeerTransport.Reply;
 import io.github.brunoalumn.autohotspot.WifiPeerTransport.Server;
 import java.io.ByteArrayInputStream;
@@ -140,6 +142,177 @@ public final class WifiPeerTransportTest {
                     "Find N5", "SMS_SEND:{}", 1_000, 2_000));
             t.join(3_000L);
         }
+    }
+
+    // ── Testing the link ──
+
+    private Probe probe(List<String> hosts, PeerKey peer) {
+        return WifiPeerTransport.probe(hosts, port, peer, "Find N5", 1_000, 2_000);
+    }
+
+    /** As {@link #probe}, from a phone whose clock is off by that much. */
+    private Probe probeWithClockOffBy(long ms) {
+        return WifiPeerTransport.probe(LOOPBACK, port, samsung, "Find N5", 1_000, 2_000,
+                () -> System.currentTimeMillis() + ms);
+    }
+
+    @Test
+    public void aTestOfTheLinkIsARealPingAndIsTimed() {
+        Probe p = probe(LOOPBACK, samsung);
+        assertEquals(Probe.Outcome.ANSWERED, p.outcome);
+        assertEquals("PONG:S24", p.payload);
+        assertEquals("127.0.0.1", p.remoteIp);
+        assertTrue(String.valueOf(p.roundTripMs), p.roundTripMs >= 0L && p.roundTripMs < 2_000L);
+        assertTrue(String.valueOf(p.clockAheadMs), Math.abs(p.clockAheadMs) < 2_000L);
+        // The other phone handled it like any PING, from the phone the key belongs to.
+        assertEquals(List.of(OPPO + " Find N5 127.0.0.1 PING"), handled);
+    }
+
+    @Test
+    public void aTestCountsTheWaitForTheAnswer() throws Exception {
+        try (ServerSocket slow = new ServerSocket(0)) {
+            Thread t = new Thread(() -> {
+                try (Socket s = slow.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 2_000L));
+                    Thread.sleep(150L);
+                    s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope("re:" + in.id,
+                            System.currentTimeMillis(), SAMSUNG, "S24", "PONG:S24")) + "\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                } catch (Exception ignored) {}
+            });
+            t.start();
+            Probe p = WifiPeerTransport.probe(LOOPBACK, slow.getLocalPort(), samsung, "Find N5",
+                    1_000, 2_000);
+            t.join(3_000L);
+            assertEquals(Probe.Outcome.ANSWERED, p.outcome);
+            // A little under the pause: a sleep may end a hair early.
+            assertTrue(String.valueOf(p.roundTripMs), p.roundTripMs >= 140L && p.roundTripMs < 2_000L);
+        }
+    }
+
+    @Test
+    public void aTestMarksItsIdSoThatItCanBeToldApart() throws Exception {
+        try (ServerSocket fake = new ServerSocket(0)) {
+            String[] id = new String[1];
+            Thread t = new Thread(() -> {
+                try (Socket s = fake.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 2_000L));
+                    id[0] = in.id + " " + in.payload + " " + in.fromMac;
+                } catch (Exception ignored) {}
+            });
+            t.start();
+            WifiPeerTransport.probe(LOOPBACK, fake.getLocalPort(), samsung, "Find N5", 1_000, 500);
+            t.join(3_000L);
+            assertTrue(id[0], id[0].startsWith(WifiPeerTransport.TEST_ID_PREFIX));
+            assertTrue(id[0], id[0].endsWith(" PING " + OPPO));
+        }
+    }
+
+    @Test
+    public void aTestWithTheWrongKeyGetsSilenceFromAPhoneThatIsThere() {
+        PeerKey wrongKey = new PeerKey(SAMSUNG, "S24", OPPO, WifiCrypto.newKey());
+        Probe p = probe(LOOPBACK, wrongKey);
+        assertEquals(Probe.Outcome.NO_ANSWER, p.outcome);
+        assertEquals("127.0.0.1", p.remoteIp);
+        assertEquals("", p.payload);
+        assertTrue(handled.isEmpty());
+    }
+
+    @Test
+    public void aTestOfAPhoneThatIsNotThereSaysSo() throws Exception {
+        int closed;
+        try (ServerSocket taken = new ServerSocket(0)) {
+            closed = taken.getLocalPort();
+        }
+        Probe nobody = WifiPeerTransport.probe(LOOPBACK, closed, samsung, "Find N5", 500, 500);
+        assertEquals(Probe.Outcome.UNREACHABLE, nobody.outcome);
+        assertEquals("", nobody.remoteIp);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                probe(List.of("no-such-host.invalid"), samsung).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE, probe(List.of(), samsung).outcome);
+    }
+
+    @Test
+    public void aTestUsesWhicheverAddressAnswers() {
+        Probe p = probe(List.of("no-such-host.invalid", "127.0.0.1"), samsung);
+        assertEquals(Probe.Outcome.ANSWERED, p.outcome);
+        assertEquals("127.0.0.1", p.remoteIp);
+    }
+
+    @Test
+    public void aTestIsToldWhenTheClocksAreTooFarApart() {
+        long tenMinutes = 10 * 60_000L;
+        Probe behind = probeWithClockOffBy(-tenMinutes);
+        assertEquals(Probe.Outcome.CLOCK_SKEW, behind.outcome);
+        assertEquals(WifiPeerTransport.ERR_CLOCK_SKEW, behind.payload);
+        assertEquals("127.0.0.1", behind.remoteIp);
+        // The other phone's clock is ten minutes ahead of this one's.
+        assertTrue(String.valueOf(behind.clockAheadMs),
+                Math.abs(behind.clockAheadMs - tenMinutes) < 5_000L);
+        Probe ahead = probeWithClockOffBy(tenMinutes);
+        assertEquals(Probe.Outcome.CLOCK_SKEW, ahead.outcome);
+        assertTrue(String.valueOf(ahead.clockAheadMs),
+                Math.abs(ahead.clockAheadMs + tenMinutes) < 5_000L);
+        // Nothing was done for either: a wrong clock opens no door.
+        assertTrue(handled.isEmpty());
+    }
+
+    @Test
+    public void aClockWithinTheAllowedDifferenceStillWorks() {
+        assertEquals(Probe.Outcome.ANSWERED,
+                probeWithClockOffBy(WifiCrypto.MAX_SKEW_MS - 20_000L).outcome);
+        assertEquals(Probe.Outcome.ANSWERED,
+                probeWithClockOffBy(20_000L - WifiCrypto.MAX_SKEW_MS).outcome);
+        assertEquals(2, handled.size());
+    }
+
+    @Test
+    public void onlyATestIsToldAboutTheClock() throws Exception {
+        long old = System.currentTimeMillis() - WifiCrypto.MAX_SKEW_MS - 5_000L;
+        // A call, a text or an ordinary PING from a phone with a wrong clock gets silence as
+        // before, so that it goes over Bluetooth instead.
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope("1", old, OPPO, "", "PING"))));
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope("2", old, OPPO, "", "SMS_SEND:{}"))));
+        String answer = raw(WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "3", old, OPPO, "", "PING")));
+        Envelope out = WifiCrypto.open(KEY, answer);
+        assertEquals(WifiPeerTransport.ERR_CLOCK_SKEW, out.payload);
+        assertEquals("re:" + WifiPeerTransport.TEST_ID_PREFIX + "3", out.id);
+        assertEquals(SAMSUNG, out.fromMac);
+        assertTrue(handled.isEmpty());
+    }
+
+    @Test
+    public void aTestCannotBeUsedToGetAnythingElseDone() throws Exception {
+        long now = System.currentTimeMillis();
+        long old = now - WifiCrypto.MAX_SKEW_MS - 5_000L;
+        // Old and marked as a test: told about the clock, and the command is not run.
+        Envelope out = WifiCrypto.open(KEY, raw(WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "1", old, OPPO, "", "HOTSPOT_ON"))));
+        assertEquals(WifiPeerTransport.ERR_CLOCK_SKEW, out.payload);
+        assertTrue(handled.isEmpty());
+        // A stranger's key, or the wrong sender, gets nothing even when marked as a test.
+        assertNull(raw(WifiCrypto.seal(WifiCrypto.newKey(), new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "2", old, OPPO, "", "PING"))));
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "3", old, SAMSUNG, "", "PING"))));
+        // A fresh test frame sent twice is a replay like any other.
+        String fresh = WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "4", now, OPPO, "", "PING"));
+        assertNotNull(raw(fresh));
+        assertNull(raw(fresh));
+        assertEquals(1, handled.size());
+    }
+
+    @Test
+    public void anOrdinaryQuestionNeverSeesTheClockAnswer() {
+        // exchange() sends unmarked ids, so a phone from before the test existed, or a call that
+        // has to get through, is never handed an error where it used to fall back to Bluetooth.
+        Reply reply = ask(LOOPBACK, samsung, "PING");
+        assertEquals("PONG:S24", reply.payload);
+        assertFalse(handled.isEmpty());
     }
 
     @Test

@@ -119,6 +119,39 @@ public final class SmsRelayManagerTest {
                 SmsRelayManager.notificationId(MAC, "600"));
     }
 
+    // ── Which SIM sends ──
+
+    private static final int NONE = SmsRelayManager.NO_SIM;
+
+    @Test
+    public void repliesFromTheSimTheTextCameTo() {
+        assertEquals(2, SmsRelayManager.pickSim(2, 1, 1, 1));
+        assertEquals(0, SmsRelayManager.pickSim(0, NONE, NONE, NONE));
+    }
+
+    @Test
+    public void leavesTheChoiceToAndroidWhenItHasOne() {
+        // One SIM, or two with one chosen for texts: nothing to decide here.
+        assertEquals(NONE, SmsRelayManager.pickSim(null, 1, 2, 2));
+        assertEquals(NONE, SmsRelayManager.pickSim(null, 0, NONE, NONE));
+        assertEquals(NONE, SmsRelayManager.pickSim(-1, 3, NONE, NONE));
+    }
+
+    @Test
+    public void neverLeavesAnUnattendedPhoneAskingWhichSim() {
+        // "Ask every time" for texts: Android would put the question on a screen nobody sees.
+        assertEquals("the SIM for calls", 2, SmsRelayManager.pickSim(null, NONE, 2, 1));
+        assertEquals("else the one for data", 1, SmsRelayManager.pickSim(null, NONE, NONE, 1));
+        assertEquals(0, SmsRelayManager.pickSim(null, NONE, NONE, 0));
+        assertEquals(1, SmsRelayManager.pickSim(-1, NONE, NONE, 1));
+    }
+
+    @Test
+    public void withoutAnySimThereIsNothingToPick() {
+        assertEquals(NONE, SmsRelayManager.pickSim(null, NONE, NONE, NONE));
+        assertEquals(NONE, SmsRelayManager.pickSim(null, Integer.MIN_VALUE, -5, -1));
+    }
+
     @Test
     public void explainsWhatWentWrong() {
         assertEquals("Couldn't reach S24", SmsRelayManager.describeError("S24", null));

@@ -21,6 +21,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
@@ -30,10 +31,12 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.IntentCompat;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 
 /**
@@ -60,11 +63,17 @@ public final class HotspotHostService extends Service {
     private LanDiscovery discovery;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver bondReceiver;
+    private final AddressWatch addresses = new AddressWatch();
+    /** A network appeared since the last look at the addresses. Main thread only. */
+    private boolean networkJoined;
+    private final Runnable networkSettled = this::onNetworkSettled;
 
     /** Process-wide, so restarting the service doesn't forget what was already handled. */
     private static final EventDedupe EVENTS = new EventDedupe();
     private static WifiCrypto.ReplayGuard replays;
     private static final long NETWORK_SETTLE_MS = 2_000L;
+    /** Between asking Android for this service and Android delivering the start. */
+    private static volatile boolean startPending;
 
     static boolean shouldListen(Context context) {
         return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context)
@@ -74,9 +83,14 @@ public final class HotspotHostService extends Service {
     static void start(Context context) {
         Intent i = new Intent(context, HotspotHostService.class);
         context.startForegroundService(i);
+        startPending = true;
     }
 
     static void stop(Context context) {
+        // Android ends the app when a service it was asked to bring to the foreground is stopped
+        // before it got there. The start that is on its way finds nothing to listen for and stops
+        // the service itself.
+        if (startPending) return;
         context.stopService(new Intent(context, HotspotHostService.class));
     }
 
@@ -119,10 +133,7 @@ public final class HotspotHostService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!shouldListen(this)) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
+        boolean wanted = shouldListen(this);
         ensureChannels(this);
         PendingIntent openApp = PendingIntent.getActivity(
                 this, 0, new Intent(this, MainActivity.class),
@@ -139,10 +150,25 @@ public final class HotspotHostService extends Service {
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build();
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_SERVICE_ID, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
-        } else {
-            startForeground(NOTIF_SERVICE_ID, fg);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_SERVICE_ID, fg,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIF_SERVICE_ID, fg);
+            }
+        } catch (RuntimeException e) {
+            // Android refuses this when it restarts the service by itself while the app is in the
+            // background. Listening for as long as Android allows beats ending the app.
+            Log.w(TAG, "Not in the foreground: " + e.getClass().getSimpleName());
+        }
+        startPending = false;
+        if (!wanted) {
+            // Switched off while this start was on its way. Only now may the service stop: Android
+            // ends the app if a service it was asked to bring to the foreground never gets there.
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
         }
         startAcceptLoop();
         startWifi();
@@ -167,37 +193,96 @@ public final class HotspotHostService extends Service {
                 });
         wifiServer.start();
         discovery = new LanDiscovery(app);
-        Runnable refresh = discovery::refresh;
-        main.post(refresh);
+        main.post(discovery::refresh);
 
         bondReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                PeerRelayClient.execute(() -> PeerRelayClient.forgetUnpaired(app));
+                BluetoothDevice unpaired = unpairedDevice(intent);
+                PeerRelayClient.execute(() -> {
+                    // Android naming the phone is certain. Everything else is a look at the list
+                    // of pairings, which is empty for a moment while Bluetooth starts.
+                    if (unpaired != null) PeerRelayClient.forgetNow(app, unpaired.getAddress());
+                    PeerRelayClient.forgetUnpaired(app);
+                });
             }
         };
         IntentFilter pairing = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         pairing.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         ContextCompat.registerReceiver(this, bondReceiver, pairing, ContextCompat.RECEIVER_EXPORTED);
-        PeerRelayClient.execute(() -> PeerRelayClient.forgetUnpaired(app));
+        PeerRelayClient.execute(() -> {
+            PeerRelayClient.forgetUnpaired(app);
+            // Where this phone starts out, to tell a new address from the many other changes.
+            addresses.next(WifiPeerStore.localAddresses(), false);
+        });
 
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         if (cm == null) return;
         ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                main.removeCallbacks(refresh);
-                main.postDelayed(refresh, NETWORK_SETTLE_MS);
+                onNetworkChanged(true);
+            }
+
+            @Override
+            public void onLost(Network network) {
+                onNetworkChanged(false);
+            }
+
+            /** A new address from the router, or from Tailscale, without the network going away. */
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                onNetworkChanged(false);
             }
         };
         try {
             // Not the default network: with Tailscale on, that is the VPN whatever the Wi-Fi does.
+            // Tailscale's own network is followed too, and only matches without NOT_VPN.
             cm.registerNetworkCallback(new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback, main);
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(), callback, main);
             networkCallback = callback;
         } catch (RuntimeException e) {
             Log.w(TAG, "Not following network changes", e);
         }
+    }
+
+    /** The phone Android says was just unpaired, or null for every other broadcast. */
+    private static BluetoothDevice unpairedDevice(Intent intent) {
+        if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(intent.getAction())
+                || intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                != BluetoothDevice.BOND_NONE) {
+            return null;
+        }
+        return IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE,
+                BluetoothDevice.class);
+    }
+
+    /** Several reports arrive for one change, so the addresses are read once they stop. */
+    private void onNetworkChanged(boolean joined) {
+        networkJoined |= joined;
+        main.removeCallbacks(networkSettled);
+        main.postDelayed(networkSettled, NETWORK_SETTLE_MS);
+    }
+
+    private void onNetworkSettled() {
+        boolean joined = networkJoined;
+        networkJoined = false;
+        Context app = getApplicationContext();
+        LanDiscovery d = discovery;
+        if (d == null) return;
+        // Reading the addresses asks every network interface, which is not for the main thread.
+        PeerRelayClient.execute(() -> {
+            AddressWatch.Step step = addresses.next(WifiPeerStore.localAddresses(), joined);
+            if (step == AddressWatch.Step.NOTHING) return;
+            if (step != AddressWatch.Step.SEARCH) {
+                // The other phones keep writing to the old address until they hear from the new.
+                PeerRelayClient.announce(app);
+            }
+            main.post(step == AddressWatch.Step.READVERTISE ? d::readvertise : d::refresh);
+        });
     }
 
     private static synchronized WifiCrypto.ReplayGuard replays(Context app) {
@@ -214,7 +299,12 @@ public final class HotspotHostService extends Service {
         if (bondReceiver != null) unregisterReceiver(bondReceiver);
         bondReceiver = null;
         if (networkCallback != null) {
-            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+            try {
+                getSystemService(ConnectivityManager.class)
+                        .unregisterNetworkCallback(networkCallback);
+            } catch (RuntimeException e) {
+                Log.d(TAG, "Network callback already gone: " + e.getClass().getSimpleName());
+            }
             networkCallback = null;
         }
         if (discovery != null) discovery.stop();
@@ -242,7 +332,12 @@ public final class HotspotHostService extends Service {
                 Log.i(TAG, "RFCOMM server socket listening");
                 while (running) {
                     BluetoothSocket client = ss.accept();
-                    clients.execute(() -> handleClient(client));
+                    try {
+                        clients.execute(() -> handleClient(client));
+                    } catch (RejectedExecutionException e) {
+                        // Shutting down: without this the connection stays open on the other end.
+                        try { client.close(); } catch (Throwable ignored) {}
+                    }
                 }
             } catch (Exception e) {
                 if (running) {

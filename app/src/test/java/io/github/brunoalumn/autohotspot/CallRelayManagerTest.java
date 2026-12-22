@@ -125,6 +125,16 @@ public final class CallRelayManagerTest {
     }
 
     @Test
+    public void aDeclineThatDidNotGoThroughStillCountsAsMissed() {
+        CallTracker t = new CallTracker();
+        t.ring("600", "c1");
+        // Marked before Android is asked to end the call, and taken back when Android refuses.
+        t.setDeclined(true);
+        t.setDeclined(false);
+        assertTrue(t.end(false, NOW).missed);
+    }
+
+    @Test
     public void knowsWhenPhoneStatesDoNotSettleIt() {
         CallTracker t = new CallTracker();
         t.ring("600", "c1");
@@ -175,6 +185,95 @@ public final class CallRelayManagerTest {
         assertFalse(t.matches("c1"));
         assertTrue(t.matches("c2"));
         assertTrue(t.matches(""));
+    }
+
+    // ── Which call a ring notification belongs to ──
+
+    private static final String S24 = "AA:BB:CC:DD:EE:01";
+    private static final String FLIP = "AA:BB:CC:DD:EE:03";
+
+    @Test
+    public void aCallRingsOnceAndItsEndTakesTheRingDown() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        assertTrue(book.ring(S24, "c1"));
+        assertTrue("the same ring again only updates it", book.ring(S24, "c1"));
+        assertFalse(book.isShowingAnother(S24, "c1"));
+        assertTrue(book.end(S24, "c1"));
+    }
+
+    @Test
+    public void aRingThatArrivesAfterItsCallEndedIsNotShown() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.end(S24, "c1");
+        assertFalse(book.ring(S24, "c1"));
+        assertTrue("another call from that phone still rings", book.ring(S24, "c2"));
+        assertTrue("and so does the same id from another phone", book.ring(FLIP, "c1"));
+    }
+
+    @Test
+    public void theLateEndOfOneCallLeavesTheNextCallRinging() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.ring(S24, "c1");
+        // Turned down, and the caller tries again before word of the first call's end arrives.
+        book.ring(S24, "c2");
+        assertFalse(book.end(S24, "c1"));
+        assertFalse(book.isShowingAnother(S24, "c2"));
+        assertTrue(book.isShowingAnother(S24, "c1"));
+        assertTrue(book.end(S24, "c2"));
+        // Both are over for good.
+        assertFalse(book.ring(S24, "c1"));
+        assertFalse(book.ring(S24, "c2"));
+    }
+
+    @Test
+    public void aLateTapOrReplyDoesNotReplaceTheNextCallsRing() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.ring(S24, "c1");
+        book.ring(S24, "c2");
+        // What cancelRing() and finishTyped() ask before touching the notification.
+        assertFalse(book.clear(S24, "c1"));
+        assertTrue(book.isShowingAnother(S24, "c1"));
+        assertTrue(book.clear(S24, "c2"));
+    }
+
+    @Test
+    public void anAnsweredCallStopsShowingButIsNotOverYet() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.ring(S24, "c1");
+        assertTrue(book.clear(S24, "c1"));
+        // A failed tap may put the ring back until the call really ends.
+        assertTrue(book.ring(S24, "c1"));
+        assertTrue(book.end(S24, "c1"));
+        assertFalse(book.ring(S24, "c1"));
+    }
+
+    @Test
+    public void eachPhoneHasItsOwnRing() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.ring(S24, "c1");
+        book.ring(FLIP, "c9");
+        assertFalse(book.isShowingAnother(S24, "c1"));
+        assertFalse(book.isShowingAnother(FLIP, "c9"));
+        assertTrue(book.end(FLIP, "c9"));
+        assertFalse("the other phone still rings", book.isShowingAnother(S24, "c1"));
+        assertTrue(book.end(S24, "c1"));
+    }
+
+    @Test
+    public void afterARestartARingOfUnknownOriginMayBeTakenDown() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        // Nothing is known, but a notification from before may still be on screen.
+        assertFalse(book.isShowingAnother(S24, "c1"));
+        assertTrue(book.clear(S24, "c1"));
+        assertTrue(book.end(S24, "c1"));
+    }
+
+    @Test
+    public void remembersEndedCallsWithoutGrowingForever() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        for (int i = 0; i < 200; i++) book.end(S24, "old" + i);
+        assertFalse("a recent call stays over", book.ring(S24, "old199"));
+        assertTrue("one from long ago was let go", book.ring(S24, "old0"));
     }
 
     @Test

@@ -45,6 +45,7 @@ final class PeerCardView extends LinearLayout {
     private View stackedMeta;
     private TextView days;
     private TextView chip;
+    private TextView routeChip;
     private TextView headline;
     private DataGaugeView gauge;
     private LinearLayout live;
@@ -122,6 +123,10 @@ final class PeerCardView extends LinearLayout {
         statusRow.addView(dot, dotLp);
         status = UiKit.singleLine(kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM));
         statusRow.addView(status, kit.wrap(2));
+        // Quieter than the warning beside it: how the phone was reached is only good to know.
+        routeChip = kit.chip("", R.color.on_surface_variant, R.color.surface_high);
+        routeChip.setVisibility(GONE);
+        if (!kit.largeText) statusRow.addView(routeChip, kit.wrap(8));
         chip = kit.chip("", R.color.warning, R.color.warning_container);
         if (!kit.largeText) statusRow.addView(chip, kit.wrap(8));
         addInset(statusRow, -8); // Closes the slack the 48dp header leaves under the name.
@@ -368,7 +373,13 @@ final class PeerCardView extends LinearLayout {
     }
 
     private void bindFull(PeerUiModel m) {
-        status.setText(m.presenceText);
+        // Large text leaves no room beside the status, so the route joins it in words.
+        status.setText(kit.largeText ? m.presenceLine : m.presenceText);
+        if (!kit.largeText) {
+            UiKit.setTextOrGone(routeChip, m.routeChip);
+            routeChip.setContentDescription(m.routeChip.isEmpty() ? null
+                    : "Reached over " + m.routeChip);
+        }
         status.setTextColor(kit.c(m.connection == PeerUiModel.Connection.LIVE
                 ? R.color.success : R.color.on_surface_variant));
         boolean hasBars = m.signalBars >= 0;

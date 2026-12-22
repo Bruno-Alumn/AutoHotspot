@@ -2,6 +2,20 @@
 
 All notable changes to AutoHotspot are documented here.
 
+## 2.0.0
+
+**Android**
+- Added live **Home Wi-Fi** and **Tailscale** route chips on home cards when a phone answers remotely (Bluetooth cards stay unchanged).
+- Added a **Test link** button per phone in **Settings › Calls & texts › Wi-Fi / Tailscale link** with round-trip latency and actionable diagnostics for key mismatch, clock skew, or unreachable hosts.
+- Added automatic network address monitoring (`AddressWatch`): when Wi-Fi or VPN addresses change while listening, the phone re-advertises over mDNS and announces its new IP to synced peers over the encrypted link.
+- Added customizable **Quick replies** (up to 5 presets, pre-filled with 4 defaults) directly on the incoming-call **Reply SMS** action and in **Settings › Calls & texts**.
+- Hardened Bluetooth restart key retention, foreground service startup, call-ID isolation across back-to-back calls, dual-SIM "ask every time" SMS sending, and off-main-thread SMS relay.
+
+**macOS menu bar companion (`AutoHotspotBar.app`)**
+- Added AES-256-GCM encrypted Wi-Fi / Tailscale TCP transport (`CryptoKit`) and Bonjour `_autohotspot._tcp` discovery matching Android's `AHW1:` wire format, with automatic Bluetooth `WIFI_SYNC` key exchange stored in Login Keychain.
+- Added live 5G/LTE cellular network and signal bar display, charging indicators, cycle headroom, 1-click **Connect Best Phone**, **Ring Phone**, **Turn off in 30m / 60m** local sleep timers, and **Test link** diagnostics.
+- Added explicit `autosaveName` and bundle-ID signing for **Tuckaway** menu-bar manager visible-section persistence, plus 111 Swift & Android-JVM interop tests.
+
 ## 1.9.0
 
 - Added **Share calls & texts** (off by default): incoming calls on a Sender phone show up on your Receiver with **Answer**, **Speaker**, **Decline** and **Reply SMS**, plus missed-call alerts with an inline reply.
