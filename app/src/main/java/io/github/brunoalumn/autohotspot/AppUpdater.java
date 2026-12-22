@@ -21,6 +21,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONArray;
@@ -215,7 +216,7 @@ final class AppUpdater {
                 if (asset == null) continue;
                 String name = asset.optString("name", "").trim();
                 String url = asset.optString("browser_download_url", "").trim();
-                if (name.toLowerCase().endsWith(".apk") && url.startsWith("https://")) {
+                if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && url.startsWith("https://")) {
                     return new ReleaseInfo(tag, version, name, url, notes, htmlUrl);
                 }
             }

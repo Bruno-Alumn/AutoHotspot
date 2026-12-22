@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -28,7 +29,7 @@ final class HotspotPeerStore {
 
         Peer(String name, String btAddress, String ssid, String password) {
             this.name = name == null ? "" : name.trim();
-            this.btAddress = btAddress == null ? "" : btAddress.trim().toUpperCase();
+            this.btAddress = btAddress == null ? "" : btAddress.trim().toUpperCase(Locale.ROOT);
             this.ssid = ssid == null ? "" : ssid.trim();
             this.password = password == null ? "" : password;
         }
@@ -123,7 +124,7 @@ final class HotspotPeerStore {
 
     static void savePeerStatus(Context context, String btAddress, HotspotProtocol.HostStatus status) {
         if (btAddress == null || btAddress.isEmpty() || status == null) return;
-        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase();
+        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase(Locale.ROOT);
         try {
             JSONObject o = new JSONObject();
             o.put("line", HotspotProtocol.formatStatusResponse(status));
@@ -134,7 +135,7 @@ final class HotspotPeerStore {
 
     static HotspotProtocol.HostStatus loadPeerStatus(Context context, String btAddress) {
         if (btAddress == null || btAddress.isEmpty()) return null;
-        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase();
+        String key = KEY_STATUS_PREFIX + btAddress.trim().toUpperCase(Locale.ROOT);
         String raw = prefs(context).getString(key, null);
         if (raw == null || raw.isEmpty()) return null;
         try {
@@ -149,7 +150,7 @@ final class HotspotPeerStore {
 
     static void clearPeerStatus(Context context, String btAddress) {
         if (btAddress == null || btAddress.isEmpty()) return;
-        prefs(context).edit().remove(KEY_STATUS_PREFIX + btAddress.trim().toUpperCase()).apply();
+        prefs(context).edit().remove(KEY_STATUS_PREFIX + btAddress.trim().toUpperCase(Locale.ROOT)).apply();
     }
 
     private static void savePeers(Context context, List<Peer> peers) {

@@ -2,6 +2,7 @@
 package io.github.brunoalumn.autohotspot;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
@@ -82,6 +83,8 @@ public final class AutoHotspotTileService extends TileService {
     }
 
     @Override
+    @SuppressWarnings("deprecation")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     public void onClick() {
         super.onClick();
         if (TileActionMode.isInstantSmartWake(this)
