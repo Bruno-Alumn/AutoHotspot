@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.brunoalumn.autohotspot;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+
+import io.github.brunoalumn.autohotspot.CallRelayManager.CallEvent;
+import io.github.brunoalumn.autohotspot.CallRelayManager.CallTracker;
+import org.junit.Test;
+
+public final class CallRelayManagerTest {
+    private static final long NOW = 1_790_000_000_000L;
+    private static final String MAC = "AA:BB:CC:DD:EE:01";
+
+    private static CallEvent call(boolean missed) {
+        return new CallEvent("c1", missed, "+34600111222", "Mamá \"Ñ\"", "S24 Ultra", MAC, NOW);
+    }
+
+    private static void assertSame(CallEvent want, CallEvent got) {
+        assertEquals(want.id, got.id);
+        assertEquals(want.missed, got.missed);
+        assertEquals(want.num, got.num);
+        assertEquals(want.name, got.name);
+        assertEquals(want.host, got.host);
+        assertEquals(want.hostMac, got.hostMac);
+        assertEquals(want.ts, got.ts);
+    }
+
+    @Test
+    public void ringRoundTrips() {
+        String line = CallRelayManager.formatRing(call(false));
+        assertTrue(line.startsWith("CALL_RING:{"));
+        assertSame(call(false), CallRelayManager.parseRing(line + "\n"));
+        assertNull(CallRelayManager.parseEnd(line));
+    }
+
+    @Test
+    public void endRoundTrips() {
+        for (boolean missed : new boolean[] {true, false}) {
+            String line = CallRelayManager.formatEnd(call(missed));
+            assertTrue(line.startsWith("CALL_END:{"));
+            assertSame(call(missed), CallRelayManager.parseEnd(line));
+        }
+    }
+
+    @Test
+    public void rejectsMalformedCalls() {
+        for (String line : new String[] {null, "", "CALL_RING", "CALL_RING:", "CALL_RING:{",
+                "CALL_RING:{}", "CALL_RING:{\"num\":\"1\"}", "CALL_ANSWER"}) {
+            assertNull(line, CallRelayManager.parseRing(line));
+        }
+    }
+
+    @Test
+    public void namesCannotFakeOtherLines() {
+        CallEvent c = new CallEvent("c", false, "1\n2", "Bank\u202Egnp\n\u0000x", "h", MAC, NOW);
+        assertFalse((c.name + c.num).matches("(?s).*[\\n\\u0000\\u202E].*"));
+        assertEquals(RelayWire.MAX_NAME, new CallEvent("c", false, "", "📱".repeat(99) + "x", "",
+                "", NOW).name.length(), 1);
+    }
+
+    @Test
+    public void trustsTheLinkOverTheMessage() {
+        CallEvent c = call(false).from("aa:bb:cc:dd:ee:07", "Flip5");
+        assertEquals("AA:BB:CC:DD:EE:07", c.hostMac);
+        assertEquals("Flip5", c.host);
+        assertEquals("c1", c.id);
+    }
+
+    @Test
+    public void describesTheCaller() {
+        assertEquals("Mamá \"Ñ\" (+34600111222)", call(false).caller());
+        assertEquals("600", new CallEvent("c", false, "600", "", "", "", 0L).caller());
+        assertEquals("600", new CallEvent("c", false, "600", "600", "", "", 0L).caller());
+        assertEquals("Hidden number", new CallEvent("c", false, null, null, "", "", 0L).caller());
+    }
+
+    @Test
+    public void actionsWorkWithAndWithoutTheirCall() {
+        for (String cmd : new String[] {"CALL_ANSWER", "CALL_ANSWER_SPEAKER", "CALL_DECLINE"}) {
+            assertEquals(cmd, CallRelayManager.formatAction(cmd, ""));
+            assertEquals(cmd, CallRelayManager.actionOf(cmd + "\n"));
+            assertEquals("", CallRelayManager.callIdOf(cmd));
+            String line = CallRelayManager.formatAction(cmd, "c1");
+            assertEquals(cmd, CallRelayManager.actionOf(line));
+            assertEquals("c1", CallRelayManager.callIdOf(line));
+            assertTrue(RelayWire.eventKey(line).startsWith(cmd + "|"));
+            assertFalse("a second tap is a new try", RelayWire.eventKey(line).equals(
+                    RelayWire.eventKey(CallRelayManager.formatAction(cmd, "c1"))));
+        }
+        for (String other : new String[] {null, "", "PING", "CALL_DECLINE_SMS:{\"to\":\"600\"}",
+                "CALL_RING:{}", "CALL_ANSWERS", "call_answer"}) {
+            assertEquals(other, "", CallRelayManager.actionOf(other));
+        }
+    }
+
+    @Test
+    public void anUnansweredCallIsMissed() {
+        CallTracker t = new CallTracker();
+        assertFalse(t.isRinging());
+        assertEquals("c1", t.ring("600", "c1"));
+        assertTrue(t.isRinging());
+        CallEvent end = t.end(false, NOW);
+        assertEquals("c1", end.id);
+        assertEquals("600", end.num);
+        assertTrue(end.missed);
+        assertFalse(t.isRinging());
+        assertNull(t.end(false, NOW));
+    }
+
+    @Test
+    public void anAnsweredOrDeclinedCallIsNot() {
+        CallTracker t = new CallTracker();
+        t.ring("600", "c1");
+        assertFalse(t.end(true, NOW).missed);
+        assertNull("hanging up later", t.end(false, NOW));
+        t.ring("600", "c2");
+        t.setDeclined(true);
+        assertFalse(t.end(false, NOW).missed);
+        t.ring("600", "c3");
+        assertTrue("the next call starts afresh", t.end(false, NOW).missed);
+    }
+
+    @Test
+    public void knowsWhenPhoneStatesDoNotSettleIt() {
+        CallTracker t = new CallTracker();
+        t.ring("600", "c1");
+        t.end(true, NOW);
+        assertFalse("answered", t.isUnsure());
+        // A second caller during that call: answered and given up look the same.
+        t.ring("700", "c2");
+        t.end(true, NOW);
+        assertTrue(t.isUnsure());
+        t.end(false, NOW);
+        t.ring("600", "c3");
+        t.end(false, NOW);
+        assertTrue("missed or rejected", t.isUnsure());
+        t.ring("600", "c4");
+        t.setDeclined(true);
+        t.end(false, NOW);
+        assertFalse("declined from another phone", t.isUnsure());
+        // One the user makes also counts as being in a call.
+        t.end(true, NOW);
+        t.ring("700", "c5");
+        t.end(true, NOW);
+        assertTrue(t.isUnsure());
+    }
+
+    @Test
+    public void aCallTheUserMakesIsNotRelayed() {
+        CallTracker t = new CallTracker();
+        assertNull(t.end(true, NOW));
+        assertNull(t.end(false, NOW));
+    }
+
+    @Test
+    public void announcesEachCallOnce() {
+        CallTracker t = new CallTracker();
+        assertNotNull(t.ring("600", "c1"));
+        assertNull(t.ring("600", "c2"));
+        assertNull(t.ring(null, "c3"));
+        assertEquals("another caller took over", "c4", t.ring("700", "c4"));
+        assertEquals("c4", t.end(false, NOW).id);
+        assertNotNull(t.ring(null, "c5"));
+        assertNull(t.ring("600", "c6"));
+    }
+
+    @Test
+    public void aLateTapDoesNotTouchTheNextCall() {
+        CallTracker t = new CallTracker();
+        t.ring("600", "c2");
+        assertFalse(t.matches("c1"));
+        assertTrue(t.matches("c2"));
+        assertTrue(t.matches(""));
+    }
+
+    @Test
+    public void relayIsOffUntilTurnedOnAndAReceiverKeepsItsCalls() {
+        FakeContext context = new FakeContext();
+        assertFalse(CallRelayManager.isRelayEnabled(context));
+        assertFalse(HotspotHostService.shouldListen(context));
+        CallRelayManager.setRelayEnabled(context, true);
+        assertTrue(HotspotHostService.shouldListen(context));
+        HotspotPeerStore.setDeviceRole(context, HotspotPeerStore.ROLE_CLIENT);
+        assertFalse(CallRelayManager.sharesFromThisPhone(context));
+        HotspotPeerStore.setDeviceRole(context, HotspotPeerStore.ROLE_HOST);
+        assertTrue(CallRelayManager.sharesFromThisPhone(context));
+    }
+}

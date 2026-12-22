@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.brunoalumn.autohotspot;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.service.notification.StatusBarNotification;
+import android.telephony.SmsManager;
+import android.telephony.SubscriptionManager;
+import android.util.Log;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
+import androidx.core.app.RemoteInput;
+import androidx.core.content.ContextCompat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/**
+ * Shows texts to one phone on the user's other phones and sends the replies typed there. Off
+ * unless the user turns it on. A text lives in the notification only; it is never stored or logged.
+ */
+final class SmsRelayManager {
+    static final String CMD_IN_PREFIX = "SMS_IN:";
+    static final String CMD_SEND_PREFIX = "SMS_SEND:";
+    static final String RESP_OK_SEND = "OK:SMS_SEND";
+    static final String RESP_OK_IN = "OK:SMS_IN";
+    static final String ERR_NO_SMS_PERM = HotspotProtocol.RESP_ERR_PREFIX + "NO_SMS_PERM";
+    static final String ERR_SMS_FAILED = HotspotProtocol.RESP_ERR_PREFIX + "SMS_FAILED";
+
+    static final int NOTIF_SMS_BASE_ID = 1020;
+    static final int NOTIF_SMS_SLOTS = 50;
+    /** Ten texts' worth. Android takes longer ones, but nobody types that into a notification. */
+    static final int MAX_REPLY = 1_600;
+    static final int MAX_BODY = 10_000;
+    private static final int MAX_SIMS_KNOWN = 200;
+
+    private static final String TAG = "AutoHotspotSmsRelay";
+    private static final String CHANNEL_SMS = "relayed_sms";
+    private static final String ACTION_SENT = "io.github.brunoalumn.autohotspot.action.SMS_SENT";
+    /** How long to wait for the network's verdict before trusting Android to keep trying. */
+    private static final long SENT_WAIT_MS = 6_000L;
+    private static final Pattern TEXTABLE = Pattern.compile("\\+?[0-9]{3,15}");
+
+    /** One received text, as it travels in SMS_IN. */
+    static final class IncomingSms {
+        final String id;
+        final String num;
+        final String name;
+        final String body;
+        final String host;
+        final String hostMac;
+        final long ts;
+        /** The one-time code in the text when codes are shared too, else empty. */
+        final String code;
+
+        IncomingSms(String id, String num, String name, String body, String host, String hostMac,
+                    long ts, String code) {
+            this.id = id == null ? "" : id;
+            this.num = RelayWire.clean(num, RelayWire.MAX_NUMBER);
+            this.name = RelayWire.clean(name, RelayWire.MAX_NAME);
+            this.body = RelayWire.clip(body == null ? "" : body, MAX_BODY);
+            this.host = RelayWire.clean(host, RelayWire.MAX_NAME);
+            this.hostMac = WifiPeerStore.normalizeMac(hostMac);
+            this.ts = ts;
+            this.code = code != null && code.matches("[0-9]{4,8}") ? code : "";
+        }
+
+        IncomingSms from(String mac, String hostName) {
+            return new IncomingSms(id, num, name, body, hostName, mac, ts, code);
+        }
+    }
+
+    /** One text to send, as it travels in SMS_SEND and CALL_DECLINE_SMS. */
+    static final class OutgoingSms {
+        final String id;
+        final String to;
+        final String body;
+        /** The ringing call this answers, or empty. */
+        final String call;
+
+        OutgoingSms(String id, String to, String body, String call) {
+            this.id = id == null ? "" : id;
+            this.to = to == null ? "" : to.trim();
+            this.body = body == null ? "" : body.trim();
+            this.call = call == null ? "" : call;
+        }
+    }
+
+    /** Which SIM each number last texted, so a reply leaves from the same one. Memory only. */
+    private static final Map<String, Integer> SIM_OF = Collections.synchronizedMap(
+            new LinkedHashMap<String, Integer>() {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+                    return size() > MAX_SIMS_KNOWN;
+                }
+            });
+
+    private SmsRelayManager() {}
+
+    static void noteSim(String number, int subscriptionId) {
+        if (SubscriptionManager.isValidSubscriptionId(subscriptionId)) {
+            SIM_OF.put(dialable(number), subscriptionId);
+        }
+    }
+
+    // ── Wire format ──
+
+    static String formatIncoming(IncomingSms sms) {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("id", sms.id)
+                    .put("num", sms.num)
+                    .put("name", sms.name)
+                    .put("body", sms.body)
+                    .put("host", sms.host)
+                    .put("hostMac", sms.hostMac)
+                    .put("ts", sms.ts);
+            if (!sms.code.isEmpty()) o.put("code", sms.code);
+            return CMD_IN_PREFIX + o;
+        } catch (JSONException e) {
+            return "";
+        }
+    }
+
+    static IncomingSms parseIncoming(String line) {
+        JSONObject o = RelayWire.body(CMD_IN_PREFIX, line);
+        if (o == null || o.optString("id", "").isEmpty()) return null;
+        IncomingSms sms = new IncomingSms(o.optString("id"), o.optString("num", ""),
+                o.optString("name", ""), o.optString("body", ""), o.optString("host", ""),
+                o.optString("hostMac", ""), o.optLong("ts", 0L), o.optString("code", ""));
+        return sms.num.isEmpty() && sms.body.isEmpty() ? null : sms;
+    }
+
+    static String formatSend(OutgoingSms sms) {
+        return format(CMD_SEND_PREFIX, sms);
+    }
+
+    static String formatDeclineSms(OutgoingSms sms) {
+        return format(CallRelayManager.CMD_DECLINE_SMS_PREFIX, sms);
+    }
+
+    private static String format(String prefix, OutgoingSms sms) {
+        try {
+            JSONObject o = new JSONObject()
+                    .put("id", sms.id)
+                    .put("to", sms.to)
+                    .put("body", sms.body);
+            if (!sms.call.isEmpty()) o.put("call", sms.call);
+            return prefix + o;
+        } catch (JSONException e) {
+            return "";
+        }
+    }
+
+    static OutgoingSms parseSend(String line) {
+        return parseOutgoing(CMD_SEND_PREFIX, line);
+    }
+
+    static OutgoingSms parseDeclineSms(String line) {
+        return parseOutgoing(CallRelayManager.CMD_DECLINE_SMS_PREFIX, line);
+    }
+
+    /** Null without a number that can get a text and something to say. */
+    private static OutgoingSms parseOutgoing(String prefix, String line) {
+        JSONObject o = RelayWire.body(prefix, line);
+        if (o == null) return null;
+        OutgoingSms sms = new OutgoingSms(o.optString("id", ""), o.optString("to", ""),
+                o.optString("body", ""), o.optString("call", ""));
+        return isTextable(sms.to) && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY
+                ? sms : null;
+    }
+
+    /** Senders like "BBVA" and hidden callers can't be answered. */
+    static boolean isTextable(String number) {
+        return TEXTABLE.matcher(dialable(number)).matches();
+    }
+
+    static String dialable(String number) {
+        return number == null ? "" : number.replaceAll("[\\s().-]", "");
+    }
+
+    static int notificationId(String hostMac, String number) {
+        return NOTIF_SMS_BASE_ID + Math.floorMod((hostMac + "|" + number).hashCode(), NOTIF_SMS_SLOTS);
+    }
+
+    /** What went wrong on {@code host}, or on the way there when {@code reply} is null. */
+    static String describeError(String host, String reply) {
+        if (reply == null) return "Couldn't reach " + host;
+        switch (reply) {
+            case "ERR:NO_SMS_PERM":
+                return "Allow SMS in AutoHotspot on " + host;
+            case "ERR:NO_CALL_PERM":
+                return "Allow phone calls in AutoHotspot on " + host;
+            case "ERR:NOT_RINGING":
+                return "The call isn't ringing any more";
+            case "ERR:RELAY_OFF":
+                return "Share calls & texts is off on " + host;
+            case "ERR:SMS_FAILED":
+                return host + " couldn't send the text";
+            default:
+                return host + " couldn't do that";
+        }
+    }
+
+    // ── The phone with the SIM ──
+
+    /**
+     * Sends a received text to the other phones. A phone that doesn't take texts but shares login
+     * codes still gets the code by itself, so nobody is alerted twice.
+     */
+    static void forwardIncoming(Context context, String number, String body,
+                                OtpForwarder.OtpPayload otp, Runnable onDone) {
+        Context app = context.getApplicationContext();
+        PeerRelayClient.forEachTarget(app, incomingSender(app, number, body, otp), onDone);
+    }
+
+    private static java.util.function.Consumer<String> incomingSender(
+            Context app, String number, String body, OtpForwarder.OtpPayload otp) {
+        String id = WifiCrypto.newId();
+        long now = System.currentTimeMillis();
+        String otpLine = OtpForwarder.formatOtpCommand(otp, id);
+        return mac -> {
+            // Built here because the contact lookup may not run on the main thread.
+            String line = formatIncoming(new IncomingSms(id, number,
+                    CallRelayManager.contactName(app, number), body,
+                    PeerRelayClient.localName(app), CallRelayManager.selfMac(app), now,
+                    otp == null ? "" : otp.code));
+            long started = System.nanoTime();
+            PeerRelayClient.Result r = PeerRelayClient.exchange(app, mac, line, true,
+                    PeerRelayClient.PUSH_BUDGET_MS);
+            if (r.reply == null || r.isOk() || otpLine.isEmpty()) return;
+            long left = PeerRelayClient.PUSH_BUDGET_MS
+                    - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            PeerRelayClient.exchange(app, mac, otpLine, true, left);
+        };
+    }
+
+    static String sendRequested(Context context, String line) {
+        OutgoingSms sms = parseSend(line);
+        if (sms == null) return CallRelayManager.ERR_BAD_REQUEST;
+        String error = send(context, sms);
+        return error == null ? RESP_OK_SEND : error;
+    }
+
+    /**
+     * Sends a real text and waits a moment for the network to take it, so the other phone doesn't
+     * claim it was sent when this one has no signal. Null on success, else the error reply.
+     */
+    @SuppressLint("MissingPermission")
+    static String send(Context context, OutgoingSms sms) {
+        Context app = context.getApplicationContext();
+        if (app.checkSelfPermission(Manifest.permission.SEND_SMS)
+                != PackageManager.PERMISSION_GRANTED) return ERR_NO_SMS_PERM;
+        SmsManager manager = app.getSystemService(SmsManager.class);
+        if (manager == null) return ERR_SMS_FAILED;
+        Integer sim = SIM_OF.get(dialable(sms.to));
+        if (sim != null) manager = manager.createForSubscriptionId(sim);
+
+        String action = ACTION_SENT + "." + WifiCrypto.newId();
+        ArrayList<String> parts = manager.divideMessage(sms.body);
+        CountDownLatch pending = new CountDownLatch(parts.size());
+        AtomicBoolean failed = new AtomicBoolean();
+        BroadcastReceiver onSent = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                if (getResultCode() != Activity.RESULT_OK) failed.set(true);
+                pending.countDown();
+            }
+        };
+        ContextCompat.registerReceiver(app, onSent, new IntentFilter(action),
+                ContextCompat.RECEIVER_NOT_EXPORTED);
+        try {
+            ArrayList<PendingIntent> results = new ArrayList<>();
+            for (int i = 0; i < parts.size(); i++) {
+                results.add(PendingIntent.getBroadcast(app, i,
+                        new Intent(action).setPackage(app.getPackageName()),
+                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
+            }
+            manager.sendMultipartTextMessage(dialable(sms.to), null, parts, results, null);
+            pending.await(SENT_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
+            return ERR_SMS_FAILED;
+        } finally {
+            app.unregisterReceiver(onSent);
+        }
+        return failed.get() ? ERR_SMS_FAILED : null;
+    }
+
+    // ── The phone that shows it ──
+
+    static void onRemoteSms(Context context, IncomingSms sms) {
+        Person sender = new Person.Builder()
+                .setName((sms.name.isEmpty() ? sms.num : sms.name) + " · via " + sms.host)
+                .setKey(sms.hostMac + "|" + sms.num)
+                .build();
+        post(context, sms.num, sms.name, sms.host, sms.hostMac, sms.code,
+                new NotificationCompat.MessagingStyle.Message(sms.body, sms.ts, sender), null, true);
+    }
+
+    /** Shows how a typed reply went. This also takes Android's sending spinner away. */
+    static void onReplied(Context context, String num, String name, String host, String hostMac,
+                          String text, String error) {
+        Person notSent = error == null ? null : new Person.Builder().setName("Not sent").build();
+        post(context, num, name, host, hostMac, "",
+                text.isEmpty() ? null : new NotificationCompat.MessagingStyle.Message(
+                        error == null ? text : error + ": “" + text + "”",
+                        System.currentTimeMillis(), notSent),
+                error == null ? "Sent via " + host : error, false);
+    }
+
+    /** One notification per conversation, which keeps its earlier texts until it is dismissed. */
+    private static synchronized void post(Context context, String num, String name, String host, String hostMac,
+                             String code, NotificationCompat.MessagingStyle.Message message,
+                             String status, boolean alert) {
+        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        nm.createNotificationChannel(new NotificationChannel(CHANNEL_SMS,
+                "Texts from your other phones", NotificationManager.IMPORTANCE_HIGH));
+        // The tag keeps two conversations apart when their numbers land on the same id.
+        String tag = hostMac + "|" + num;
+        int id = notificationId(hostMac, num);
+
+        NotificationCompat.MessagingStyle style = null;
+        for (StatusBarNotification shown : nm.getActiveNotifications()) {
+            if (shown.getId() == id && tag.equals(shown.getTag())) {
+                style = NotificationCompat.MessagingStyle
+                        .extractMessagingStyleFromNotification(shown.getNotification());
+            }
+        }
+        if (style == null) {
+            style = new NotificationCompat.MessagingStyle(new Person.Builder().setName("You").build());
+        }
+        if (message != null) style.addMessage(message);
+        if (style.getMessages().isEmpty()) return;
+
+        NotificationCompat.Builder b = new NotificationCompat.Builder(context, CHANNEL_SMS)
+                .setSmallIcon(R.drawable.ic_phone)
+                .setStyle(style)
+                .setSubText(status)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setOnlyAlertOnce(!alert)
+                .setAutoCancel(true);
+        if (!code.isEmpty()) {
+            b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_copy, "Copy " + code,
+                    OtpCopyReceiver.copyIntent(context, code)).setAuthenticationRequired(true).build());
+        }
+        if (isTextable(num)) {
+            b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_edit, "Reply",
+                    SmsReplyReceiver.replyIntent(context, num, name, host, hostMac,
+                            SmsReplyReceiver.KIND_SMS))
+                    .addRemoteInput(new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
+                            .setLabel("Reply via " + host).build())
+                    .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                    .build());
+        }
+        nm.notify(tag, id, b.build());
+    }
+}

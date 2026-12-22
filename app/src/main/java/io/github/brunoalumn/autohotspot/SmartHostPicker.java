@@ -223,7 +223,10 @@ final class SmartHostPicker {
                 int slot = i;
                 HotspotPeerStore.Peer peer = peers.get(i);
                 HotspotClient.queryStatus(app, peer, (status, live) -> {
-                    answers.set(slot, new Candidate(peer, status, live));
+                    // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely
+                    // out of range too: it ranks with the phones that didn't answer.
+                    answers.set(slot, new Candidate(peer, status,
+                            live && !HotspotClient.routeOf(peer.btAddress).isWifi()));
                     pending.countDown();
                 });
             }
@@ -242,7 +245,8 @@ final class SmartHostPicker {
                             HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
                     // Our check may be queued behind another one that this phone just answered.
                     c = new Candidate(peer, cached,
-                            cached != null && cached.updatedAtMs >= startedAt);
+                            cached != null && cached.updatedAtMs >= startedAt
+                                    && !HotspotClient.routeOf(peer.btAddress).isWifi());
                 }
                 candidates.add(c);
             }

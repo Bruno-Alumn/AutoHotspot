@@ -1,42 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
-import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
-import android.app.PendingIntent;
-import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothManager;
-import android.bluetooth.BluetoothSocket;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.graphics.drawable.Icon;
-import android.util.Log;
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
-import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.json.JSONObject;
 
 /**
- * Forwards one-time codes from incoming texts to the user's other phones over Bluetooth, with no
- * internet involved. Off unless the user turns it on. Only the code and the sender's name leave
+ * Forwards one-time codes from incoming texts to the user's other phones, over Bluetooth or the
+ * encrypted link in {@link PeerRelayClient}. Off unless the user turns it on. Only the code and the sender's name leave
  * the phone, never the message, and neither is ever stored or logged.
  */
 final class OtpForwarder {
@@ -44,21 +23,11 @@ final class OtpForwarder {
     static final String RESP_OK_OTP = "OK:OTP";
     static final int NOTIF_OTP_ID = 1006;
 
-    private static final String TAG = "AutoHotspotOtp";
     private static final String PREFS = "autohotspot_otp";
     private static final String KEY_ENABLED = "otp_forward_enabled";
     private static final String CHANNEL_OTP = "otp_codes";
     private static final long NOTIF_TIMEOUT_MS = 5 * 60_000L;
     private static final int MAX_SENDER_LENGTH = 40;
-
-    /** Whole budget per phone, below the 10 s a broadcast receiver may stay in goAsync(). */
-    private static final long SEND_BUDGET_MS = 9_000L;
-    private static final long RETRY_DELAY_MS = 1_200L;
-    private static final long MIN_RETRY_BUDGET_MS = 3_000L;
-
-    private static final ExecutorService IO = Executors.newCachedThreadPool();
-    private static final ScheduledExecutorService WATCHDOG =
-            Executors.newSingleThreadScheduledExecutor();
 
     static final class OtpPayload {
         /** 4 to 8 digits, without separators. */
@@ -224,9 +193,15 @@ final class OtpForwarder {
 
     /** One line without the trailing newline, or "" when there is no valid code to send. */
     static String formatOtpCommand(OtpPayload otp) {
+        return formatOtpCommand(otp, "");
+    }
+
+    /** The id lets a phone reached over both Bluetooth and Wi-Fi show the code once. */
+    static String formatOtpCommand(OtpPayload otp, String eventId) {
         if (otp == null || !CODE.matcher(otp.code).matches()) return "";
         try {
             JSONObject o = new JSONObject();
+            if (!eventId.isEmpty()) o.put("id", eventId);
             o.put("code", otp.code);
             o.put("from", otp.sender);
             o.put("ts", otp.timestampMs);
@@ -267,12 +242,6 @@ final class OtpForwarder {
         nm.createNotificationChannel(new NotificationChannel(
                 CHANNEL_OTP, "Codes from your other phones", NotificationManager.IMPORTANCE_HIGH));
 
-        Intent copy = new Intent(context, OtpCopyReceiver.class)
-                .setAction(OtpCopyReceiver.ACTION_COPY_OTP)
-                .putExtra(OtpCopyReceiver.EXTRA_CODE, otp.code);
-        PendingIntent onCopy = PendingIntent.getBroadcast(context, NOTIF_OTP_ID, copy,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-
         nm.notify(NOTIF_OTP_ID, new Notification.Builder(context, CHANNEL_OTP)
                 .setSmallIcon(R.drawable.ic_hotspot_tile)
                 .setContentTitle("Code from "
@@ -284,7 +253,7 @@ final class OtpForwarder {
                 .setTimeoutAfter(NOTIF_TIMEOUT_MS)
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(context, R.drawable.ic_copy),
-                        "Copy " + otp.code, onCopy)
+                        "Copy " + otp.code, OtpCopyReceiver.copyIntent(context, otp.code))
                         .setAuthenticationRequired(true)
                         .build())
                 .build());
@@ -303,83 +272,16 @@ final class OtpForwarder {
 
     /**
      * Does nothing unless forwarding is on. onDone, if given, always runs exactly once, on any
-     * thread and within about {@link #SEND_BUDGET_MS}: use it to finish a goAsync() broadcast.
+     * thread and within {@link PeerRelayClient#PUSH_BUDGET_MS}: use it to finish a goAsync()
+     * broadcast.
      */
     static void forwardToSavedPeers(Context context, OtpPayload otp, Runnable onDone) {
         Context app = context.getApplicationContext();
-        String line = formatOtpCommand(otp);
-        BluetoothAdapter adapter = line.isEmpty() || !isOtpForwardEnabled(app)
-                ? null : readyAdapter(app);
-        List<HotspotPeerStore.Peer> peers =
-                adapter == null ? List.of() : HotspotPeerStore.loadPeers(app);
-        if (peers.isEmpty()) {
+        String line = formatOtpCommand(otp, WifiCrypto.newId());
+        if (line.isEmpty() || !isOtpForwardEnabled(app)) {
             if (onDone != null) onDone.run();
             return;
         }
-        AtomicInteger left = new AtomicInteger(peers.size());
-        for (HotspotPeerStore.Peer peer : peers) {
-            IO.execute(() -> {
-                try {
-                    sendWithRetry(adapter, peer.btAddress, line);
-                } finally {
-                    if (left.decrementAndGet() == 0 && onDone != null) onDone.run();
-                }
-            });
-        }
-    }
-
-    private static BluetoothAdapter readyAdapter(Context app) {
-        if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                != PackageManager.PERMISSION_GRANTED) return null;
-        BluetoothManager bm = app.getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
-        return adapter != null && adapter.isEnabled() ? adapter : null;
-    }
-
-    /** The retry covers a collision with a status check HotspotClient has open to that phone. */
-    private static void sendWithRetry(BluetoothAdapter adapter, String address, String line) {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SEND_BUDGET_MS);
-        try {
-            BluetoothDevice target = adapter.getRemoteDevice(address);
-            if (target.getBondState() != BluetoothDevice.BOND_BONDED) return;
-            if (send(target, line, SEND_BUDGET_MS)) return;
-            long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-                    - RETRY_DELAY_MS;
-            if (leftMs < MIN_RETRY_BUDGET_MS) return;
-            Thread.sleep(RETRY_DELAY_MS);
-            send(target, line, leftMs);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (RuntimeException e) {
-            // Bad address, or the Bluetooth permission was revoked meanwhile.
-            Log.d(TAG, "Code not forwarded: " + e.getClass().getSimpleName());
-        }
-    }
-
-    /** True once the phone answered, even with an error: an old version won't change its mind. */
-    private static boolean send(BluetoothDevice target, String line, long timeoutMs) {
-        ScheduledFuture<?> watchdog = null;
-        try (BluetoothSocket socket =
-                     target.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID)) {
-            // RFCOMM never times out by itself; closing the socket unblocks connect and read.
-            watchdog = WATCHDOG.schedule(() -> {
-                try { socket.close(); } catch (Throwable ignored) {}
-            }, timeoutMs, TimeUnit.MILLISECONDS);
-            socket.connect();
-            OutputStream out = socket.getOutputStream();
-            out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            // Wait for the reply: closing right after the write can drop it.
-            String reply = new BufferedReader(new InputStreamReader(
-                    socket.getInputStream(), StandardCharsets.UTF_8)).readLine();
-            if (reply != null && !RESP_OK_OTP.equals(reply.trim())) {
-                Log.d(TAG, "A phone declined the code");
-            }
-            return reply != null;
-        } catch (IOException e) {
-            return false; // Out of reach, or not listening.
-        } finally {
-            if (watchdog != null) watchdog.cancel(false);
-        }
+        PeerRelayClient.broadcast(app, line, onDone);
     }
 }

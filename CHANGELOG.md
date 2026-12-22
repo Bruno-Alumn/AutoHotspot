@@ -2,6 +2,16 @@
 
 All notable changes to AutoHotspot are documented here.
 
+## 1.9.0
+
+- Added **Share calls & texts** (off by default): incoming calls on a Sender phone show up on your Receiver with **Answer**, **Speaker**, **Decline** and **Reply SMS**, plus missed-call alerts with an inline reply.
+- Added full SMS forwarding with inline **Reply**, sent as a real text through the phone the message came to. Login codes inside a forwarded text get a **Copy** button instead of a second alert.
+- Added an encrypted Wi-Fi and Tailscale link (AES-256-GCM) that takes over when Bluetooth is out of range. Phones swap keys and addresses by themselves over their Bluetooth bond and find each other again on the home Wi-Fi.
+- Phone status, wake, turn-off, ring and login codes now also work over that link; the phone's card says **At home · Wi-Fi** or **Live · Tailscale**.
+- **Connect best phone** and switch suggestions prefer phones close enough for Bluetooth.
+- Login codes now also reach Receivers from phones set up only as Sender.
+- Added **Settings › Calls & texts** with a synced-phone list, manual addresses and a per-phone sharing switch. A Sender asks before it shares with a phone that synced by itself, and unpairing a phone deletes its key.
+
 ## 1.8.0
 
 - Moved secondary controls, role selection, thresholds, permissions, Routine setup, and app updates into a dedicated **Settings** screen.

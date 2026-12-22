@@ -10,15 +10,25 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.textfield.TextInputLayout;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /** Everything set once and left alone, grouped by what the role uses, plus the Routine guide. */
 public final class SettingsActivity extends KitActivity {
@@ -51,6 +61,9 @@ public final class SettingsActivity extends KitActivity {
     private UiKit.Row planRow;
     private UiKit.Row vodafoneRow;
     private UiKit.Row otpRow;
+    private UiKit.Row relayRow;
+    private UiKit.Row wifiRow;
+    private AlertDialog shareQuestion;
     private UiKit.Row updateRow;
     private LinearLayout accessSlot;
     private String accessKey;
@@ -97,6 +110,8 @@ public final class SettingsActivity extends KitActivity {
         planRow = null;
         vodafoneRow = null;
         otpRow = null;
+        relayRow = null;
+        wifiRow = null;
         updateRow = null;
         accessSlot = null;
         accessKey = null;
@@ -146,7 +161,10 @@ public final class SettingsActivity extends KitActivity {
 
         otpRow = kit.switchRow(receiver && sender ? "Share login codes"
                 : sender ? "Send login codes" : "Receive login codes", null, false, this::setOtp);
-        addGroup(body, "SMS codes", otpRow.root);
+        relayRow = kit.switchRow("Share calls & texts", null, false, this::setRelay);
+        wifiRow = kit.actionRow("Wi-Fi / Tailscale link", null, R.drawable.ic_chevron_right,
+                this::showWifiSheet);
+        addGroup(body, "Calls & texts", otpRow.root, relayRow.root, wifiRow.root);
 
         accessSlot = kit.column();
         addGroup(body, "Access", accessSlot);
@@ -174,8 +192,11 @@ public final class SettingsActivity extends KitActivity {
             refreshVodafone(tracked);
         }
         refreshOtp();
+        refreshRelay();
+        refreshWifi();
         refreshAccess();
         refreshUpdate();
+        askToShare();
     }
 
     // ── Phones and connecting ──
@@ -372,7 +393,7 @@ public final class SettingsActivity extends KitActivity {
         return rows;
     }
 
-    // ── SMS codes ──
+    // ── Calls and texts ──
 
     private void setOtp(boolean on) {
         boolean needsSms = on && isSender() && !granted(android.Manifest.permission.RECEIVE_SMS);
@@ -389,8 +410,14 @@ public final class SettingsActivity extends KitActivity {
             // Android shows one permission request at a time; the SMS one goes first.
             if (askForRest && !missingPermissions().isEmpty()) requestMissingPermissions();
         } else {
-            stopHostServiceIfUnused();
+            updateHostService();
         }
+    }
+
+    /** Stops it, or starts it again so its notification says what is still on. */
+    private void updateHostService() {
+        stopHostServiceIfUnused();
+        startHostServiceIfAllowed();
     }
 
     @Override
@@ -413,6 +440,256 @@ public final class SettingsActivity extends KitActivity {
                 : isReceiver() && isSender() ? "Codes texted to one of your phones show up on the others"
                 : isSender() ? "Codes texted to this phone show up on your other phones"
                 : "Codes texted to your other phones show up here");
+    }
+
+    private void setRelay(boolean on) {
+        if (!on) {
+            CallRelayManager.setRelayEnabled(this, false);
+            updateHostService();
+        } else if (!isSender() || !requestRelay()) {
+            onRelayPermission();
+        }
+        refresh();
+    }
+
+    @Override
+    void onRelayPermission() {
+        // Showing the other phones' calls and texts takes none of these permissions.
+        if (!isReceiver() && !canShareCalls() && !canShareTexts()) {
+            showFeedback("Phone or SMS permission needed to share calls and texts.", true,
+                    "Open settings", this::openAppInfo);
+            return;
+        }
+        CallRelayManager.setRelayEnabled(this, true);
+        startHostServiceIfAllowed();
+        if (!missingPermissions().isEmpty()) requestMissingPermissions();
+        syncPhones(null);
+    }
+
+    /** One phone at a time; answering refreshes the page, which asks about the next. */
+    private void askToShare() {
+        if (shareQuestion != null || isFinishing()) return;
+        WifiPeerStore.Link link = RelayApproval.next(this);
+        if (link == null) return;
+        RelayApproval.cancel(this);
+        String name = WifiPeerStore.displayName(this, link.mac, link.name);
+        shareQuestion = new MaterialAlertDialogBuilder(this)
+                .setTitle("Share with " + name + "?")
+                .setMessage("It would see the calls, texts and login codes you share, and could "
+                        + "answer calls and send texts from this phone. Only say yes to your own "
+                        + "phones.")
+                .setNegativeButton("Don't share", (d, w) ->
+                        WifiPeerStore.setRelayAllowed(this, link.mac, false))
+                .setPositiveButton("Share", (d, w) ->
+                        WifiPeerStore.setRelayAllowed(this, link.mac, true))
+                .setCancelable(false)
+                .create();
+        shareQuestion.setOnDismissListener(d -> {
+            shareQuestion = null;
+            if (!isDestroyed()) refresh();
+        });
+        shareQuestion.show();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (shareQuestion != null) {
+            // Asked again when the page is back.
+            shareQuestion.setOnDismissListener(null);
+            shareQuestion.dismiss();
+        }
+        super.onDestroy();
+    }
+
+    private boolean canShareCalls() {
+        return allGranted(android.Manifest.permission.READ_PHONE_STATE);
+    }
+
+    private boolean canShareTexts() {
+        return allGranted(android.Manifest.permission.RECEIVE_SMS);
+    }
+
+    private void refreshRelay() {
+        boolean on = CallRelayManager.isRelayEnabled(this);
+        boolean calls = canShareCalls();
+        boolean texts = canShareTexts();
+        relayRow.setChecked(on); // It is on even when Android took a permission away.
+        relayRow.setSubtitle(on && isSender() && !(calls && texts)
+                ? calls ? "Sharing calls only. Allow SMS to share texts too."
+                : texts ? "Sharing texts only. Allow phone calls to share them too."
+                : isReceiver() ? "Receiving only. Allow phone calls and SMS to share this phone's."
+                : "Phone and SMS permission needed"
+                : isReceiver() && isSender() ? "Answer calls and reply to texts from any of your phones"
+                : isSender() ? "Answer this phone's calls and texts from your other phones"
+                : "Answer your other phones' calls and texts here");
+    }
+
+    // ── Wi-Fi / Tailscale link ──
+
+    /** Phones added here plus phones that synced with this one, by address. */
+    private Map<String, String> linkablePhones() {
+        Map<String, String> phones = new LinkedHashMap<>();
+        for (HotspotPeerStore.Peer peer : HotspotPeerStore.loadPeers(this)) {
+            phones.put(peer.btAddress, peer.name);
+        }
+        for (WifiPeerStore.Link link : WifiPeerStore.loadLinks(this)) {
+            phones.putIfAbsent(link.mac, WifiPeerStore.displayName(this, link.mac, link.name));
+        }
+        return phones;
+    }
+
+    private void refreshWifi() {
+        int synced = 0;
+        for (WifiPeerStore.Link link : WifiPeerStore.loadLinks(this)) if (link.isSynced()) synced++;
+        wifiRow.setSubtitle(synced == 0 ? "Tap to sync over Bluetooth"
+                : "Ready · " + synced + (synced == 1 ? " phone synced" : " phones synced"));
+    }
+
+    private void showWifiSheet() {
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Wi-Fi / Tailscale link");
+        list.addView(sheetNote("Your phones use this encrypted link when Bluetooth can't reach. "
+                + "They set it up over Bluetooth, so sync once while they are close."), kit.fullWidth(0));
+        LinearLayout rows = kit.column();
+        list.addView(rows, kit.fullWidth(4));
+        fillWifiRows(sheet, rows);
+
+        LinearLayout foot = kit.column();
+        foot.setPadding(kit.dp(20), kit.dp(8), kit.dp(20), 0);
+        TextView result = kit.body("", R.color.on_surface_variant);
+        result.setVisibility(View.GONE);
+        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        MaterialButton sync = kit.button("Sync now over Bluetooth", UiKit.Style.TONAL, null);
+        sync.setEnabled(!linkablePhones().isEmpty());
+        sync.setOnClickListener(v -> {
+            if (nearbyMissing()) {
+                requestNearby();
+                return;
+            }
+            sync.setEnabled(false);
+            sync.setText("Syncing…");
+            syncPhones(summary -> {
+                sync.setEnabled(true);
+                sync.setText("Sync now over Bluetooth");
+                UiKit.setTextOrGone(result, summary);
+                fillWifiRows(sheet, rows);
+            });
+        });
+        foot.addView(result, kit.fullWidth(0));
+        foot.addView(sync, kit.fullWidth(8));
+        list.addView(foot, kit.fullWidth(0));
+        showSheet(sheet, list);
+    }
+
+    private void fillWifiRows(BottomSheetDialog sheet, LinearLayout rows) {
+        rows.removeAllViews();
+        Map<String, String> phones = linkablePhones();
+        if (phones.isEmpty()) {
+            rows.addView(sheetNote(isReceiver() ? "Add a phone first."
+                    : "Open AutoHotspot on the phone you use as Receiver and refresh it next to "
+                            + "this one. It shows up here."), kit.fullWidth(0));
+            return;
+        }
+        for (Map.Entry<String, String> phone : phones.entrySet()) {
+            String mac = phone.getKey();
+            rows.addView(sheetRow(R.drawable.ic_phone, phone.getValue(), linkSummary(
+                    WifiPeerStore.find(this, mac), WifiPeerStore.mayRelay(this, mac)),
+                    R.drawable.ic_edit, 72, () -> {
+                        sheet.dismiss();
+                        showLinkEditor(mac, phone.getValue());
+                    }), kit.fullWidth(0));
+        }
+        WifiPeerStore.Addresses own = WifiPeerStore.localAddresses();
+        String here = addressText("", own.tailscaleIp, own.lanIp);
+        rows.addView(sheetNote("This phone: " + (here.isEmpty() ? "no Wi-Fi or Tailscale" : here)),
+                kit.fullWidth(8));
+    }
+
+    private static String linkSummary(WifiPeerStore.Link link, boolean shares) {
+        if (link == null || !link.isSynced()) return "Not synced yet";
+        String text = addressText(link.customHost, link.tailscaleIp, link.lanIp);
+        if (text.isEmpty()) text = "Synced, but it had no Wi-Fi or Tailscale";
+        return shares ? text : text + "\nCalls, texts and codes are off";
+    }
+
+    private static String addressText(String custom, String tailscale, String lan) {
+        List<String> parts = new ArrayList<>();
+        if (!custom.isEmpty()) parts.add(custom);
+        if (!tailscale.isEmpty()) parts.add("Tailscale " + tailscale);
+        if (!lan.isEmpty()) parts.add("Wi-Fi " + lan);
+        return String.join(" · ", parts);
+    }
+
+    private void showLinkEditor(String mac, String name) {
+        WifiPeerStore.Link link = WifiPeerStore.find(this, mac);
+        LinearLayout form = dialogForm();
+        TextInputLayout host = textField("Host name or IP address",
+                link == null ? "" : link.customHost, "Leave blank to use the synced addresses");
+        host.getEditText().setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(host, kit.fullWidth(0));
+        boolean shared = WifiPeerStore.mayRelay(this, mac);
+        boolean[] share = {shared};
+        LinearLayout shareRow = kit.switchRow("Share calls, texts and codes",
+                "With this phone, both ways", shared, on -> share[0] = on).root;
+        shareRow.setPadding(0, kit.dp(8), 0, kit.dp(8)); // The form is already inset.
+        form.addView(shareRow, kit.fullWidth(8));
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
+                .setTitle(name)
+                .setView(scrolling(form))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", null);
+        if (link != null) {
+            builder.setNeutralButton("Forget link", (d, w) -> {
+                WifiPeerStore.remove(this, mac);
+                refresh();
+            });
+        }
+        AlertDialog dialog = builder.create();
+        showValidated(dialog, () -> {
+            String typed = fieldText(host).trim();
+            host.setError(WifiPeerStore.hostError(typed));
+            if (focusFirstError(host)) return false;
+            WifiPeerStore.update(this, mac, l -> l.customHost = typed);
+            if (share[0] != shared) WifiPeerStore.setRelayAllowed(this, mac, share[0]);
+            refresh();
+            return true;
+        });
+    }
+
+    /** Syncs every phone, then reports in one sentence. {@code onDone} may be null. */
+    private void syncPhones(Consumer<String> onDone) {
+        Map<String, String> phones = linkablePhones();
+        AtomicInteger left = new AtomicInteger(phones.size());
+        List<String> unreachable = Collections.synchronizedList(new ArrayList<>());
+        List<String> outdated = Collections.synchronizedList(new ArrayList<>());
+        for (Map.Entry<String, String> phone : phones.entrySet()) {
+            PeerRelayClient.execute(() -> {
+                PeerRelayClient.SyncResult r = PeerRelayClient.SyncResult.UNREACHABLE;
+                try {
+                    r = PeerRelayClient.sync(getApplicationContext(), phone.getKey());
+                } finally {
+                    if (r == PeerRelayClient.SyncResult.UNREACHABLE) unreachable.add(phone.getValue());
+                    if (r == PeerRelayClient.SyncResult.UNSUPPORTED) outdated.add(phone.getValue());
+                    if (left.decrementAndGet() == 0) {
+                        handler.post(() -> {
+                            if (isDestroyed()) return;
+                            refresh();
+                            if (onDone != null) onDone.accept(syncSummary(phones.size(),
+                                    unreachable, outdated));
+                        });
+                    }
+                }
+            });
+        }
+    }
+
+    private static String syncSummary(int total, List<String> unreachable, List<String> outdated) {
+        if (!unreachable.isEmpty()) {
+            return "Couldn't reach " + String.join(" or ", unreachable)
+                    + ". Keep it close, with Bluetooth on and AutoHotspot listening.";
+        }
+        if (!outdated.isEmpty()) return "Update AutoHotspot on " + String.join(" and ", outdated) + ".";
+        return total == 1 ? "Synced" : "Synced " + total + " phones";
     }
 
     // ── Access ──
@@ -445,16 +722,34 @@ public final class SettingsActivity extends KitActivity {
             restrictable = !ok;
             all.add(new Access("Usage Access", "Keeps GB left up to date", ok, this::openUsageAccess));
         }
+        boolean relay = CallRelayManager.isRelayEnabled(this);
         if (isSender() && (VodafoneSmsReceiver.isSmsSyncEnabled(this)
-                || OtpForwarder.isOtpForwardEnabled(this))) {
-            boolean ok = granted(android.Manifest.permission.RECEIVE_SMS);
+                || OtpForwarder.isOtpForwardEnabled(this) || relay)) {
+            String[] sms = relay ? new String[] {android.Manifest.permission.RECEIVE_SMS,
+                    android.Manifest.permission.SEND_SMS}
+                    : new String[] {android.Manifest.permission.RECEIVE_SMS};
+            boolean ok = allGranted(sms);
             restrictable |= !ok;
-            all.add(new Access("SMS", "Reads login codes and Vodafone texts", ok,
-                    () -> requestSms(REQ_ONE)));
+            all.add(new Access("SMS", relay ? "Shares texts and sends your replies"
+                    : "Reads login codes and Vodafone texts", ok, () -> requestThese(sms)));
+        }
+        if (isSender() && relay) {
+            String[] phone = {android.Manifest.permission.READ_PHONE_STATE,
+                    android.Manifest.permission.READ_CALL_LOG,
+                    android.Manifest.permission.ANSWER_PHONE_CALLS};
+            boolean ok = allGranted(phone);
+            restrictable |= !ok;
+            all.add(new Access("Phone calls", "Shows who is calling and answers from your other phones",
+                    ok, () -> requestThese(phone)));
+            String contacts = android.Manifest.permission.READ_CONTACTS;
+            all.add(new Access("Contacts", "Shows names instead of numbers", granted(contacts),
+                    () -> requestThese(contacts)));
         }
         if (HotspotHostService.shouldListen(this)) {
             PowerManager pm = getSystemService(PowerManager.class);
-            all.add(new Access("Background battery use", "Set to unrestricted so wakes always arrive",
+            all.add(new Access("Background battery use", isSender()
+                    ? "Set to unrestricted so wakes always arrive"
+                    : "Set to unrestricted so calls and texts always arrive",
                     pm == null || pm.isIgnoringBatteryOptimizations(getPackageName()),
                     () -> open(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))));
         }

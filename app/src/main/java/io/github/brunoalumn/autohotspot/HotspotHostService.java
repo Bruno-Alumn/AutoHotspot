@@ -2,6 +2,7 @@
 package io.github.brunoalumn.autohotspot;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -12,24 +13,34 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothServerSocket;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import androidx.core.content.ContextCompat;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledFuture;
 
 /**
- * Lightweight Bluetooth RFCOMM listener for Host Mode (e.g. Z Flip5 / S24 Ultra).
- * Accepts encrypted connections ONLY from already-bonded Bluetooth devices and
- * posts a short-lived local trigger notification that Samsung Modes & Routines
+ * Lightweight listener for Host Mode (e.g. Z Flip5 / S24 Ultra) and for calls, texts and codes
+ * from the user's other phones. Accepts Bluetooth RFCOMM connections ONLY from already-bonded
+ * devices, and TCP frames ONLY when a key exchanged over such a bond opens them. For hotspot
+ * commands it posts a short-lived local trigger notification that Samsung Modes & Routines
  * uses to switch Mobile Hotspot ON or OFF with zero root and zero ADB.
  */
 public final class HotspotHostService extends Service {
@@ -43,9 +54,21 @@ public final class HotspotHostService extends Service {
     private volatile BluetoothServerSocket serverSocket;
     private Thread acceptThread;
     private final Handler main = new Handler(Looper.getMainLooper());
+    /** A phone that connects and stays silent must not keep others waiting. */
+    private final ExecutorService clients = Executors.newCachedThreadPool();
+    private WifiPeerTransport.Server wifiServer;
+    private LanDiscovery discovery;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private BroadcastReceiver bondReceiver;
+
+    /** Process-wide, so restarting the service doesn't forget what was already handled. */
+    private static final EventDedupe EVENTS = new EventDedupe();
+    private static WifiCrypto.ReplayGuard replays;
+    private static final long NETWORK_SETTLE_MS = 2_000L;
 
     static boolean shouldListen(Context context) {
-        return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context);
+        return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context)
+                || CallRelayManager.isRelayEnabled(context);
     }
 
     static void start(Context context) {
@@ -110,7 +133,9 @@ public final class HotspotHostService extends Service {
                 .setContentTitle("AutoHotspot ready")
                 .setContentText(hosting
                         ? "Paired phones can wake your hotspot"
-                        : "Ready to receive SMS codes over Bluetooth")
+                        : CallRelayManager.isRelayEnabled(this)
+                        ? "Ready for calls and texts from your other phones"
+                        : "Ready for login codes from your other phones")
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build();
@@ -120,6 +145,7 @@ public final class HotspotHostService extends Service {
             startForeground(NOTIF_SERVICE_ID, fg);
         }
         startAcceptLoop();
+        startWifi();
         return START_STICKY;
     }
 
@@ -128,6 +154,72 @@ public final class HotspotHostService extends Service {
         running = true;
         acceptThread = new Thread(this::acceptLoop, "AutoHotspot-RFCOMM");
         acceptThread.start();
+    }
+
+    private void startWifi() {
+        if (wifiServer != null) return;
+        Context app = getApplicationContext();
+        wifiServer = new WifiPeerTransport.Server(WifiPeerTransport.PORT,
+                () -> WifiPeerStore.peerKeys(app), () -> PeerRelayClient.localName(app), replays(app),
+                (peer, fromName, payload, remoteIp) -> {
+                    PeerRelayClient.noteWifi(app, peer.mac, remoteIp);
+                    return dispatch(app, payload, peer.mac, fromName, false);
+                });
+        wifiServer.start();
+        discovery = new LanDiscovery(app);
+        Runnable refresh = discovery::refresh;
+        main.post(refresh);
+
+        bondReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                PeerRelayClient.execute(() -> PeerRelayClient.forgetUnpaired(app));
+            }
+        };
+        IntentFilter pairing = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        pairing.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        ContextCompat.registerReceiver(this, bondReceiver, pairing, ContextCompat.RECEIVER_EXPORTED);
+        PeerRelayClient.execute(() -> PeerRelayClient.forgetUnpaired(app));
+
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm == null) return;
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                main.removeCallbacks(refresh);
+                main.postDelayed(refresh, NETWORK_SETTLE_MS);
+            }
+        };
+        try {
+            // Not the default network: with Tailscale on, that is the VPN whatever the Wi-Fi does.
+            cm.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), callback, main);
+            networkCallback = callback;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Not following network changes", e);
+        }
+    }
+
+    private static synchronized WifiCrypto.ReplayGuard replays(Context app) {
+        if (replays == null) {
+            SharedPreferences prefs = app.getSharedPreferences("autohotspot_replay", MODE_PRIVATE);
+            // Written before the frame is acted on, hence commit().
+            replays = new WifiCrypto.ReplayGuard(prefs.getString("seen", ""),
+                    state -> prefs.edit().putString("seen", state).commit());
+        }
+        return replays;
+    }
+
+    private void stopWifi() {
+        if (bondReceiver != null) unregisterReceiver(bondReceiver);
+        bondReceiver = null;
+        if (networkCallback != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkCallback);
+            networkCallback = null;
+        }
+        if (discovery != null) discovery.stop();
+        if (wifiServer != null) wifiServer.close();
+        wifiServer = null;
     }
 
     private void acceptLoop() {
@@ -150,7 +242,7 @@ public final class HotspotHostService extends Service {
                 Log.i(TAG, "RFCOMM server socket listening");
                 while (running) {
                     BluetoothSocket client = ss.accept();
-                    handleClient(client, adapter);
+                    clients.execute(() -> handleClient(client));
                 }
             } catch (Exception e) {
                 if (running) {
@@ -163,7 +255,10 @@ public final class HotspotHostService extends Service {
         }
     }
 
-    private void handleClient(BluetoothSocket socket, BluetoothAdapter adapter) {
+    @SuppressLint("MissingPermission") // No client gets here without it.
+    private void handleClient(BluetoothSocket socket) {
+        ScheduledFuture<?> watchdog =
+                PeerRelayClient.closeAfter(socket, PeerRelayClient.COMMAND_BUDGET_MS);
         try (BluetoothSocket s = socket) {
             BluetoothDevice remote = s.getRemoteDevice();
             if (remote == null || remote.getBondState() != BluetoothDevice.BOND_BONDED) {
@@ -172,50 +267,130 @@ public final class HotspotHostService extends Service {
             }
             String senderName = remote.getName();
             if (senderName == null || senderName.isEmpty()) senderName = remote.getAddress();
-
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
-            String line = reader.readLine();
-            String cmd = HotspotProtocol.normalizeCommand(line);
-            String resp;
-            if (line != null && line.startsWith(OtpForwarder.CMD_OTP_PREFIX)) {
-                OtpForwarder.OtpPayload otp = OtpForwarder.isOtpForwardEnabled(this)
-                        ? OtpForwarder.parseOtpCommand(line, System.currentTimeMillis()) : null;
-                if (otp != null) OtpForwarder.postOtpNotification(getApplicationContext(), otp);
-                resp = otp != null ? OtpForwarder.RESP_OK_OTP : HotspotProtocol.RESP_ERR_PREFIX + "OTP";
-            } else if (!HotspotPeerStore.isHostEnabled(this)) {
-                resp = HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED";
-            } else if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
-                HotspotProtocol.HostStatus status = DataPlanTracker.buildLiveStatus(
-                        getApplicationContext(), adapter.getName());
-                resp = HotspotProtocol.formatStatusResponse(status);
-            } else {
-                HostGuardrailManager.GuardResult guard = HotspotProtocol.CMD_ON.equals(cmd)
-                        ? HostGuardrailManager.checkSenderGuardrail(getApplicationContext(),
-                                DataPlanTracker.buildLiveStatus(getApplicationContext(), adapter.getName()))
-                        : null;
-                if (guard != null && guard.blocked) {
-                    resp = HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
-                    Log.i(TAG, "Refused wake: " + guard.reason);
-                } else {
-                    resp = HotspotProtocol.responseFor(cmd, adapter.getName());
-                    if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
-                        final String finalSender = senderName;
-                        main.post(() -> postTriggerNotification(getApplicationContext(), cmd, finalSender));
-                        Log.i(TAG, "Triggered " + cmd + " from bonded peer " + senderName);
-                    } else if (PhoneRinger.CMD_RING.equals(cmd)) {
-                        final String requester = senderName;
-                        main.post(() -> PhoneRinger.startRinging(getApplicationContext(), requester));
-                        Log.i(TAG, "Ringing for bonded peer " + senderName);
-                    }
-                }
+            String line = WifiPeerTransport.readLine(s.getInputStream(),
+                    WifiPeerTransport.MAX_LINE_BYTES, PeerRelayClient.COMMAND_BUDGET_MS);
+            PeerRelayClient.noteBluetooth(remote.getAddress());
+            String resp = dispatch(getApplicationContext(), line, remote.getAddress(), senderName, true);
+            if (line != null && line.startsWith(WifiPeerStore.CMD_WIFI_SYNC_PREFIX)) {
+                // The first key makes this phone worth finding on the Wi-Fi.
+                LanDiscovery.refreshActive();
             }
             OutputStream out = s.getOutputStream();
             out.write((resp + "\n").getBytes(StandardCharsets.UTF_8));
             out.flush();
         } catch (Exception e) {
-            Log.w(TAG, "Error handling RFCOMM peer", e);
+            // The class alone: a message could quote what was sent.
+            Log.w(TAG, "Error handling RFCOMM peer: " + e.getClass().getSimpleName());
+        } finally {
+            watchdog.cancel(false);
         }
+    }
+
+    // ── Commands, whichever link they came over ──
+
+    /** {@code mac} is proven by the Bluetooth bond or by the key that opened the frame. */
+    private static String dispatch(Context app, String line, String mac, String senderName,
+                                   boolean overBluetooth) {
+        if (line == null) return HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND";
+        String event = RelayWire.eventKey(line);
+        if (event.isEmpty()) return handle(app, line, mac, senderName, overBluetooth);
+        return EVENTS.run(WifiPeerStore.normalizeMac(mac) + "|" + event, System.currentTimeMillis(),
+                () -> handle(app, line, mac, senderName, overBluetooth));
+    }
+
+    private static String handle(Context app, String line, String mac, String senderName,
+                                 boolean overBluetooth) {
+        if (line.startsWith(WifiPeerStore.CMD_WIFI_SYNC_PREFIX)) {
+            // Keys are only ever agreed over the bonded link.
+            String reply = !overBluetooth ? null : WifiPeerStore.answerSync(app, mac, line,
+                    PeerRelayClient.localName(app), WifiPeerStore.localAddresses(),
+                    System.currentTimeMillis());
+            if (reply != null) RelayApproval.askIfNeeded(app);
+            return reply != null ? reply : HotspotProtocol.RESP_ERR_PREFIX + "WIFI_SYNC";
+        }
+        if (line.startsWith(OtpForwarder.CMD_OTP_PREFIX)) {
+            OtpForwarder.OtpPayload otp = OtpForwarder.isOtpForwardEnabled(app)
+                    && !WifiPeerStore.isRelayPaused(app, mac)
+                    ? OtpForwarder.parseOtpCommand(line, System.currentTimeMillis()) : null;
+            if (otp != null) OtpForwarder.postOtpNotification(app, otp);
+            return otp != null ? OtpForwarder.RESP_OK_OTP : HotspotProtocol.RESP_ERR_PREFIX + "OTP";
+        }
+        if (line.startsWith("CALL_") || line.startsWith("SMS_")) {
+            return handleRelay(app, line, mac, senderName);
+        }
+        if (!HotspotPeerStore.isHostEnabled(app)) {
+            return HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED";
+        }
+        String cmd = HotspotProtocol.normalizeCommand(line);
+        String hostName = PeerRelayClient.localName(app);
+        if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
+            String status = HotspotProtocol.formatStatusResponse(liveStatus(app, hostName));
+            // After this app was reinstalled only the other phone still thinks the two are synced.
+            WifiPeerStore.Link link = WifiPeerStore.find(app, mac);
+            return (link == null || !link.isSynced()) && status.endsWith("}")
+                    ? status.substring(0, status.length() - 1) + ","
+                            + HotspotProtocol.STATUS_NO_KEY + "}" : status;
+        }
+        if (HotspotProtocol.CMD_ON.equals(cmd)) {
+            HostGuardrailManager.GuardResult guard =
+                    HostGuardrailManager.checkSenderGuardrail(app, liveStatus(app, hostName));
+            if (guard != null && guard.blocked) {
+                Log.i(TAG, "Refused wake: " + guard.reason);
+                return HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
+            }
+        }
+        Handler main = new Handler(Looper.getMainLooper());
+        if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
+            main.post(() -> postTriggerNotification(app, cmd, senderName));
+            Log.i(TAG, "Triggered " + cmd + " from a paired phone");
+        } else if (PhoneRinger.CMD_RING.equals(cmd)) {
+            main.post(() -> PhoneRinger.startRinging(app, senderName));
+            Log.i(TAG, "Ringing for a paired phone");
+        }
+        return HotspotProtocol.responseFor(cmd, hostName);
+    }
+
+    /** Reading the status can roll the plan over to a new cycle, which must happen once. */
+    private static synchronized HotspotProtocol.HostStatus liveStatus(Context app, String hostName) {
+        return DataPlanTracker.buildLiveStatus(app, hostName);
+    }
+
+    private static String handleRelay(Context app, String line, String mac, String senderName) {
+        // A bonded headset or car is not one of the user's phones until the user says so.
+        if (!CallRelayManager.isRelayEnabled(app)
+                || !WifiPeerStore.mayRelay(app, mac)) {
+            return CallRelayManager.ERR_RELAY_OFF;
+        }
+        String host = WifiPeerStore.displayName(app, mac, senderName);
+        if (line.startsWith(CallRelayManager.CMD_RING_PREFIX)) {
+            CallRelayManager.CallEvent call = CallRelayManager.parseRing(line);
+            if (call == null) return CallRelayManager.ERR_BAD_REQUEST;
+            CallRelayManager.onRemoteRing(app, call.from(mac, host));
+            return "OK:CALL_RING";
+        }
+        if (line.startsWith(CallRelayManager.CMD_END_PREFIX)) {
+            CallRelayManager.CallEvent call = CallRelayManager.parseEnd(line);
+            if (call == null) return CallRelayManager.ERR_BAD_REQUEST;
+            CallRelayManager.onRemoteEnd(app, call.from(mac, host));
+            return "OK:CALL_END";
+        }
+        if (line.startsWith(SmsRelayManager.CMD_IN_PREFIX)) {
+            SmsRelayManager.IncomingSms sms = SmsRelayManager.parseIncoming(line);
+            if (sms == null) return CallRelayManager.ERR_BAD_REQUEST;
+            SmsRelayManager.onRemoteSms(app, sms.from(mac, host));
+            return SmsRelayManager.RESP_OK_IN;
+        }
+        // The rest uses this phone's SIM, which a Receiver never offered.
+        if (!CallRelayManager.sharesFromThisPhone(app)) return CallRelayManager.ERR_RELAY_OFF;
+        if (line.startsWith(SmsRelayManager.CMD_SEND_PREFIX)) {
+            return SmsRelayManager.sendRequested(app, line);
+        }
+        if (line.startsWith(CallRelayManager.CMD_DECLINE_SMS_PREFIX)) {
+            return CallRelayManager.declineWithSms(app, line);
+        }
+        return CallRelayManager.actionOf(line).isEmpty()
+                ? HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND"
+                : CallRelayManager.act(app, line);
     }
 
     private void closeServerSocket() {
@@ -235,6 +410,9 @@ public final class HotspotHostService extends Service {
         running = false;
         closeServerSocket();
         if (acceptThread != null) acceptThread.interrupt();
+        stopWifi();
+        main.removeCallbacksAndMessages(null);
+        clients.shutdown();
         super.onDestroy();
     }
 
