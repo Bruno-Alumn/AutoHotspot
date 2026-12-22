@@ -4,6 +4,7 @@ package io.github.brunoalumn.autohotspot;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -19,6 +20,12 @@ final class FakeContext extends ContextWrapper {
     @Override
     public Context getApplicationContext() {
         return this;
+    }
+
+    /** No permission is ever granted, so code that asks first stops there as it would. */
+    @Override
+    public int checkSelfPermission(String permission) {
+        return PackageManager.PERMISSION_DENIED;
     }
 
     @Override

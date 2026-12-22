@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+
+/// How a phone last answered.
+enum Route: String {
+    case none
+    case bluetooth
+    case lan
+    case tailscale
+
+    /// Reached over the network: the phone answers, but may be too far away to join its hotspot.
+    var isWifi: Bool { self == .lan || self == .tailscale }
+
+    /// The small label shown next to the phone's name.
+    var badge: String? {
+        switch self {
+        case .none: return nil
+        case .bluetooth: return "Bluetooth"
+        case .lan: return "Wi-Fi"
+        case .tailscale: return "Tailscale"
+        }
+    }
+}
+
+/// Wording shared by the menu and Smart Pick, following the Android app's PeerUiModel.java.
+enum PhoneText {
+    private static let locale = Locale(identifier: "en_US_POSIX")
+
+    /// "42.3", or "150" from 100 GB up.
+    static func gb(_ value: Double) -> String {
+        let safe = max(0, value)
+        return String(format: safe >= 99.95 ? "%.0f" : "%.1f", locale: locale, safe)
+    }
+
+    static func ago(ms: Int64) -> String {
+        let minutes = max(0, ms) / 60_000
+        if minutes < 1 { return "just now" }
+        if minutes < 60 { return "\(minutes)m ago" }
+        let hours = minutes / 60
+        return hours < 24 ? "\(hours)h ago" : "\(hours / 24)d ago"
+    }
+
+    /// Drops the brand prefix, which says nothing when every phone is a Galaxy.
+    static func compactName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "Galaxy "
+        guard trimmed.count > prefix.count,
+              trimmed.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil else {
+            return trimmed
+        }
+        return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// "5G · 3/4", "3/4 bars" without a network type, "5G" without bars, or empty.
+    static func signal(_ status: HostStatus) -> String {
+        if status.signalBars < 0 { return status.netType }
+        let level = "\(status.signalBars)/\(HostStatus.maxBars)"
+        return status.netType.isEmpty ? level + " bars" : status.netType + " · " + level
+    }
+
+    /// "Strong", "Fair", "Weak", or empty when the phone didn't report its signal.
+    static func signalQuality(bars: Int) -> String {
+        if bars < 0 { return "" }
+        return bars >= 3 ? "Strong" : bars == 2 ? "Fair" : "Weak"
+    }
+
+    /// "81% battery, charging", or empty when the phone couldn't read it.
+    static func battery(_ status: HostStatus) -> String {
+        status.batteryPct < 0 ? "" : "\(status.batteryPct)% battery" + (status.charging ? ", charging" : "")
+    }
+
+    /// "42.3 GB left · 3.5 GB/day · 12 of 28 days left". `fresh` is false for a status the
+    /// phone gave earlier, whose plan may have renewed since.
+    static func data(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> String {
+        guard status.hasPlan else { return "No data plan set on the phone" }
+        if !fresh, status.hasRenewedSince(nowMs: nowMs) { return "Plan renewed since last update" }
+        guard status.usageAccessGranted else { return "\(gb(status.remainingGb)) GB at last sync" }
+
+        var parts = ["\(gb(status.remainingGb)) GB left"]
+        if let headroom = status.dailyHeadroomGb(nowMs: nowMs) {
+            parts.append("\(gb(headroom)) GB/day")
+        }
+        let days = status.adjustedDaysLeft(nowMs: nowMs)
+        if days > 0 {
+            let unit = days == 1 ? "day" : "days"
+            parts.append(days <= status.cycleDays && status.cycleDays > 1
+                ? "\(days) of \(status.cycleDays) days left" : "\(days) \(unit) left")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    enum Tone {
+        case normal
+        case low
+        case critical
+    }
+
+    /// How pressing the remaining data is. Only numbers the phone measures can raise an alarm.
+    static func dataTone(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> Tone {
+        guard status.hasLivePlanData, fresh || !status.hasRenewedSince(nowMs: nowMs) else {
+            return .normal
+        }
+        let fraction = status.remainingGb / status.totalGb
+        if status.remainingGb < SmartPick.criticalGb || fraction < 0.08 { return .critical }
+        return fraction < 0.22 ? .low : .normal
+    }
+
+    /// One line on how the phone is reached without Bluetooth.
+    static func link(_ link: WifiLink, nowMs: Int64) -> String {
+        guard link.isSynced else { return "Not linked yet. Syncs when the phone is in Bluetooth range." }
+        var known: [String] = []
+        if !link.customHost.isEmpty { known.append(link.customHost) }
+        if !link.lanIp.isEmpty { known.append("Wi-Fi \(link.lanIp)") }
+        if !link.tailscaleIp.isEmpty { known.append("Tailscale \(link.tailscaleIp)") }
+        let linked = "Linked " + ago(ms: nowMs - link.syncedAtMs)
+        return known.isEmpty ? linked + " · no address known yet"
+            : linked + " · " + known.joined(separator: " · ")
+    }
+
+    /// What a test of the link found, in a line: the verdict, then what to do about it. The same
+    /// verdicts and wording as the Android app's WifiLinkTest.java. `probe` is nil when the test
+    /// never went out, for want of a key (`synced` false) or of an address.
+    static func linkTest(_ probe: WifiTransport.Probe?,
+                         synced: Bool = true) -> (ok: Bool, text: String) {
+        guard let probe else {
+            return (false, synced
+                ? "No address yet — sync while the phone and this Mac are on Wi-Fi or Tailscale"
+                : "Not synced yet — sync over Bluetooth")
+        }
+        switch probe.outcome {
+        case .answered:
+            // Any answer the key opens proves the link, even one that turns the PING down.
+            let via = NetAddress.isPrivateLanIp(probe.remoteIp) ? Route.lan : Route.tailscale
+            return (true, "Reachable via \(via.badge ?? "") · \(latency(ms: probe.roundTripMs))")
+        case .clockSkew:
+            // Ahead or behind reads the same: nobody can tell which clock is the right one.
+            return (false, "Clock skew — the clocks are \(span(ms: abs(probe.clockAheadMs))) apart. "
+                + "Set the phone and this Mac to automatic time.")
+        case .noAnswer:
+            // Something took the connection and stayed silent, as a phone does that can't open
+            // what it was sent.
+            return (false, "Key mismatch — sync over Bluetooth")
+        case .unreachable:
+            return (false, "Unreachable — check Wi-Fi or Tailscale on the phone and this Mac")
+        }
+    }
+
+    static func latency(ms: Int) -> String {
+        ms < 1 ? "<1 ms" : ms < 10_000 ? "\(ms) ms" : "\(ms / 1_000) s"
+    }
+
+    /// A rough length of time: nobody sets a clock by it.
+    static func span(ms: Int64) -> String {
+        // Halves round up, as Java's Math.round does.
+        func rounded(_ value: Double) -> Int64 { Int64((value + 0.5).rounded(.down)) }
+        let minutes = rounded(Double(ms) / 60_000)
+        if minutes < 1 { return "under a minute" }
+        if minutes < 90 { return "\(minutes) min" }
+        let hours = rounded(Double(minutes) / 60)
+        if hours < 48 { return "\(hours) h" }
+        return "\(rounded(Double(hours) / 24)) days"
+    }
+
+    /// Everything on one line, for tooltips and VoiceOver.
+    static func summary(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> String {
+        [data(status, fresh: fresh, nowMs: nowMs), battery(status), fresh ? signal(status) : ""]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// A local countdown that turns one phone's hotspot off, following HotspotSleepTimer.java.
+enum OffTimer {
+    static let presetMinutes = [30, 60]
+    /// After a relaunch, a timer missed by this much or more is dropped instead of sent late.
+    static let staleAfterMs: Int64 = 5 * 60_000
+
+    static func remainingMs(fireAtMs: Int64, nowMs: Int64) -> Int64 { max(0, fireAtMs - nowMs) }
+
+    /// Delay for a timer found after a relaunch: 0 when slightly overdue, nil when too late.
+    static func restoreDelayMs(fireAtMs: Int64, nowMs: Int64) -> Int64? {
+        nowMs - fireAtMs >= staleAfterMs ? nil : remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
+    }
+
+    /// "24m" or "1h 5m", rounded to the nearest minute so a fresh 30-minute timer reads 30m.
+    static func short(remainingMs: Int64) -> String {
+        if remainingMs <= 0 { return "" }
+        if remainingMs < 60_000 { return "<1m" }
+        let total = (remainingMs + 30_000) / 60_000
+        let hours = total / 60
+        let minutes = total % 60
+        if hours == 0 { return "\(minutes)m" }
+        return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+    }
+}

@@ -27,7 +27,9 @@ import android.telecom.TelecomManager;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 import android.widget.RemoteViews;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -441,6 +443,8 @@ final class CallRelayManager {
             if (!ended) TRACKER.setDeclined(false);
             return ended;
         } catch (RuntimeException e) {
+            // Still ringing, so if nobody picks up it was missed like any other.
+            TRACKER.setDeclined(false);
             Log.w(TAG, "Could not decline: " + e.getClass().getSimpleName());
             return false;
         }
@@ -487,38 +491,85 @@ final class CallRelayManager {
 
     // ── Showing another phone's call ──
 
-    /** Calls that ended, in case their ring arrives late over the slower link. */
-    private static final Set<String> ENDED = new LinkedHashSet<>();
+    /**
+     * Which call each phone's ring is showing, and which calls are over. Each phone has one ring
+     * notification, and word of one call can arrive after the next call has begun: the end of a
+     * call that was turned down just as the caller tries again, or a ring over the slower link
+     * once the call is over. Neither may touch the ring of another call. Pure, so it is
+     * unit-tested.
+     */
+    static final class RingBook {
+        private final Set<String> ended = new LinkedHashSet<>();
+        private final Map<String, String> showing = new HashMap<>();
+
+        /** False when that call is over, so that its ring must not appear. */
+        synchronized boolean ring(String hostMac, String id) {
+            if (ended.contains(hostMac + id)) return false;
+            showing.put(hostMac, id);
+            return true;
+        }
+
+        /** Notes the call as over. True when the ring showing may be its own, and has to go. */
+        synchronized boolean end(String hostMac, String id) {
+            ended.add(hostMac + id);
+            if (ended.size() > MAX_ENDED) ended.remove(ended.iterator().next());
+            return clear(hostMac, id);
+        }
+
+        /**
+         * True when that phone's ring is this call's, and from then on it shows none. Also true
+         * when nothing is known, as after a restart of the app, when a ring may still be showing.
+         */
+        synchronized boolean clear(String hostMac, String id) {
+            if (isShowingAnother(hostMac, id)) return false;
+            showing.remove(hostMac);
+            return true;
+        }
+
+        synchronized boolean isShowingAnother(String hostMac, String id) {
+            String shown = showing.get(hostMac);
+            return shown != null && !shown.equals(id);
+        }
+    }
+
+    /** Also the lock that keeps deciding about a ring and showing it in one piece. */
+    private static final RingBook RINGS = new RingBook();
 
     static void onRemoteRing(Context context, CallEvent call) {
-        synchronized (ENDED) {
-            if (ENDED.contains(call.hostMac + call.id)) return;
-            postRing(context, call, null);
+        synchronized (RINGS) {
+            if (RINGS.ring(call.hostMac, call.id)) postRing(context, call, null);
         }
     }
 
     static void onRemoteEnd(Context context, CallEvent call) {
-        synchronized (ENDED) {
-            ENDED.add(call.hostMac + call.id);
-            if (ENDED.size() > MAX_ENDED) ENDED.remove(ENDED.iterator().next());
-            cancelRing(context, call.hostMac);
+        synchronized (RINGS) {
+            if (RINGS.end(call.hostMac, call.id)) cancel(context, call.hostMac);
         }
         if (call.missed) postMissed(context, call, null);
     }
 
     /** Says why a tap did nothing, unless the call is over by now. */
     static void onActionFailed(Context context, CallEvent call, String error, boolean typed) {
-        synchronized (ENDED) {
-            if (!ENDED.contains(call.hostMac + call.id)) postRing(context, call, error);
-            else if (typed) finishTyped(context, call, error == null ? "Call ended" : error);
+        synchronized (RINGS) {
+            // The next call's ring replaced this one, sending spinner included.
+            if (RINGS.isShowingAnother(call.hostMac, call.id)) return;
+            if (RINGS.ring(call.hostMac, call.id)) postRing(context, call, error);
+            else if (typed) showDone(context, call, error == null ? "Call ended" : error);
         }
     }
 
     /**
-     * Ends a ring that was answered with a typed text. Android keeps such a notification, with its
-     * sending spinner, when it is only cancelled; an update takes the spinner away.
+     * Ends a ring that was answered with a text, typed or picked. Android keeps such a
+     * notification, with its sending spinner, when it is only cancelled; an update takes the
+     * spinner away.
      */
     static void finishTyped(Context context, CallEvent call, String status) {
+        synchronized (RINGS) {
+            if (RINGS.clear(call.hostMac, call.id)) showDone(context, call, status);
+        }
+    }
+
+    private static void showDone(Context context, CallEvent call, String status) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
         ensureChannels(nm);
@@ -537,7 +588,14 @@ final class CallRelayManager {
                         .build());
     }
 
-    static void cancelRing(Context context, String hostMac) {
+    /** Takes that call's ring down, and leaves the ring of a call that came after it. */
+    static void cancelRing(Context context, CallEvent call) {
+        synchronized (RINGS) {
+            if (RINGS.clear(call.hostMac, call.id)) cancel(context, call.hostMac);
+        }
+    }
+
+    private static void cancel(Context context, String hostMac) {
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm != null) nm.cancel(hostMac, NOTIF_CALL_RING_ID);
     }
@@ -578,11 +636,15 @@ final class CallRelayManager {
                         Icon.createWithResource(context, R.drawable.ic_close), "Decline",
                         action(context, CallActionReceiver.ACTION_DECLINE, call, false)).build());
         if (SmsRelayManager.isTextable(call.num)) {
+            RemoteInput.Builder reply = new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
+                    .setLabel("Decline with a text");
+            // Android offers these below the call. A tap on one arrives like a typed text.
+            CharSequence[] quick = QuickReplies.choices(context);
+            if (quick.length > 0) reply.setChoices(quick);
             b.addAction(new Notification.Action.Builder(
                     Icon.createWithResource(context, R.drawable.ic_edit), "Reply SMS",
                     action(context, CallActionReceiver.ACTION_DECLINE_SMS, call, true))
-                    .addRemoteInput(new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
-                            .setLabel("Decline with a text").build())
+                    .addRemoteInput(reply.build())
                     .build());
         }
         nm.notify(call.hostMac, NOTIF_CALL_RING_ID, b.build());

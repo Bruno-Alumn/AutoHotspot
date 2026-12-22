@@ -14,6 +14,7 @@ import android.provider.Settings;
 import android.util.Log;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +45,28 @@ final class PeerRelayClient {
         boolean isWifi() {
             return this == LAN || this == TAILSCALE;
         }
+
+        /** As the user knows it, or empty when nothing got through. */
+        String label() {
+            switch (this) {
+                case BLUETOOTH:
+                    return "Bluetooth";
+                case LAN:
+                    return "Home Wi-Fi";
+                case TAILSCALE:
+                    return "Tailscale";
+                default:
+                    return "";
+            }
+        }
+
+        /**
+         * The link an answer from this address came over. A name the user typed may resolve to
+         * anything, so whatever isn't a home network counts as Tailscale.
+         */
+        static Route ofRemoteIp(String ip) {
+            return WifiPeerStore.isPrivateLanIp(ip) ? LAN : TAILSCALE;
+        }
     }
 
     enum Problem { NONE, PERMISSION, BLUETOOTH_OFF, BAD_ADDRESS, NOT_BONDED, UNREACHABLE }
@@ -67,6 +90,41 @@ final class PeerRelayClient {
     }
 
     enum SyncResult { SYNCED, UNSUPPORTED, UNREACHABLE }
+
+    /**
+     * Says when a phone that looks unpaired really is. While Bluetooth restarts, Android reports
+     * every phone as unpaired for a moment, and one such look must not throw away a key and the
+     * user's yes to sharing with it. Pure, so it is unit-tested.
+     */
+    static final class UnpairWatch {
+        /** How long a phone has to stay unpaired. */
+        static final long CONFIRM_MS = 15_000L;
+        /** A first look older than this is too old to build on. */
+        static final long WINDOW_MS = 5 * 60_000L;
+
+        private final Map<String, Long> since = new HashMap<>();
+
+        /** True on a second look that still finds the phone unpaired, never on the first. */
+        synchronized boolean confirm(String mac, long nowMs) {
+            Long first = since.get(mac);
+            if (first == null || nowMs - first > WINDOW_MS || nowMs < first) {
+                since.put(mac, nowMs);
+                return false;
+            }
+            if (nowMs - first < CONFIRM_MS) return false;
+            since.remove(mac);
+            return true;
+        }
+
+        synchronized void paired(String mac) {
+            since.remove(mac);
+        }
+
+        /** Bluetooth went off, which says nothing about the pairings. */
+        synchronized void reset() {
+            since.clear();
+        }
+    }
 
     /** Below the 10 s a broadcast receiver may stay in goAsync(). */
     static final long PUSH_BUDGET_MS = 9_000L;
@@ -93,6 +151,8 @@ final class PeerRelayClient {
     private static final Map<String, ReentrantLock> LINKS = new ConcurrentHashMap<>();
     private static final Map<String, Long> LAST_WIFI = new ConcurrentHashMap<>();
     private static final Map<String, Long> LAST_SYNC_TRY = new ConcurrentHashMap<>();
+    private static final UnpairWatch UNPAIRED = new UnpairWatch();
+    private static final AtomicBoolean RECHECK_QUEUED = new AtomicBoolean();
 
     private PeerRelayClient() {}
 
@@ -111,9 +171,14 @@ final class PeerRelayClient {
         BluetoothAdapter adapter = adapter(app);
         Problem problem = bluetoothProblem(app, adapter, key);
         if (problem == Problem.NOT_BONDED) {
-            WifiPeerStore.remove(app, key);
+            // Nothing goes to a phone that looks unpaired, but its key stays until that is certain.
+            if (WifiPeerStore.find(app, key) != null) {
+                if (UNPAIRED.confirm(key, monotonicMs())) WifiPeerStore.remove(app, key);
+                else recheckUnpaired(app);
+            }
             return new Result(null, Route.NONE, problem);
         }
+        if (problem == Problem.NONE) UNPAIRED.paired(key);
         WifiPeerStore.Link link = WifiPeerStore.find(app, key);
         boolean wifiOpen = link != null && link.isSynced() && !link.hosts().isEmpty();
         boolean bluetoothOpen = problem == Problem.NONE;
@@ -138,9 +203,17 @@ final class PeerRelayClient {
                         && (!wifiFirst || !wifiOpen || elapsed >= HEAD_START_MS)) {
                     bluetoothStarted = true;
                     BluetoothDevice device = adapter.getRemoteDevice(key);
-                    POOL.execute(() -> finished.add(new Result(
-                            patientBluetooth(app, adapter, device, line, sticky, deadline, socket,
-                                    cancelled), Route.BLUETOOTH, Problem.NONE)));
+                    POOL.execute(() -> {
+                        String reply = null;
+                        try {
+                            reply = patientBluetooth(app, adapter, device, line, sticky, deadline,
+                                    socket, cancelled);
+                        } catch (RuntimeException e) {
+                            Log.d(TAG, "Bluetooth link failed: " + e.getClass().getSimpleName());
+                        } finally {
+                            finished.add(new Result(reply, Route.BLUETOOTH, Problem.NONE));
+                        }
+                    });
                 }
                 if (wifiOpen && !wifiStarted
                         && (wifiFirst || !bluetoothOpen || elapsed >= HEAD_START_MS)) {
@@ -149,6 +222,9 @@ final class PeerRelayClient {
                         Result r = null;
                         try {
                             r = overWifi(app, link, line, deadline);
+                        } catch (RuntimeException e) {
+                            // An uncaught one on this thread would end the app. Never log the line.
+                            Log.d(TAG, "Wi-Fi link failed: " + e.getClass().getSimpleName());
                         } finally {
                             finished.add(r != null ? r : new Result(null, Route.NONE, Problem.NONE));
                         }
@@ -207,8 +283,7 @@ final class PeerRelayClient {
             return null;
         }
         noteWifi(app, link.mac, reply.remoteIp);
-        return new Result(reply.payload, WifiPeerStore.isPrivateLanIp(reply.remoteIp)
-                ? Route.LAN : Route.TAILSCALE, Problem.NONE);
+        return new Result(reply.payload, Route.ofRemoteIp(reply.remoteIp), Problem.NONE);
     }
 
     /** That phone was just reached, or just wrote, over Wi-Fi. */
@@ -296,7 +371,10 @@ final class PeerRelayClient {
         try { socket.close(); } catch (Throwable ignored) {}
     }
 
-    /** Drops the keys of phones that are no longer paired. Needs Bluetooth on to know. */
+    /**
+     * Drops the keys of phones that are no longer paired, once a second look agrees. Needs
+     * Bluetooth on to know.
+     */
     @SuppressLint("MissingPermission")
     static void forgetUnpaired(Context context) {
         Context app = context.getApplicationContext();
@@ -304,16 +382,64 @@ final class PeerRelayClient {
                 != PackageManager.PERMISSION_GRANTED) return;
         try {
             BluetoothAdapter adapter = adapter(app);
-            if (adapter == null || !adapter.isEnabled()) return;
+            if (adapter == null) return;
+            if (!adapter.isEnabled()) {
+                UNPAIRED.reset();
+                return;
+            }
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             // Null or a switch-off meanwhile says nothing about the pairings.
             if (bonded == null || !adapter.isEnabled()) return;
             Set<String> macs = new HashSet<>();
             for (BluetoothDevice d : bonded) macs.add(WifiPeerStore.normalizeMac(d.getAddress()));
-            WifiPeerStore.keepOnly(app, macs);
+            if (keepPaired(app, macs, UNPAIRED, monotonicMs())) recheckUnpaired(app);
         } catch (RuntimeException e) {
             Log.d(TAG, "Pairings not read: " + e.getClass().getSimpleName());
         }
+    }
+
+    /**
+     * Removes the links of phones missing from {@code paired} for the second time running. True
+     * when one was missing for the first time, so another look is due.
+     */
+    static boolean keepPaired(Context context, Set<String> paired, UnpairWatch watch, long nowMs) {
+        Set<String> keep = new HashSet<>(paired);
+        boolean unsure = false;
+        // In one piece, so that a phone syncing right now isn't taken for one that was unpaired.
+        synchronized (WifiPeerStore.class) {
+            for (WifiPeerStore.Link link : WifiPeerStore.loadLinks(context)) {
+                if (paired.contains(link.mac)) {
+                    watch.paired(link.mac);
+                } else if (!watch.confirm(link.mac, nowMs)) {
+                    keep.add(link.mac);
+                    unsure = true;
+                }
+            }
+            WifiPeerStore.keepOnly(context, keep);
+        }
+        return unsure;
+    }
+
+    /** Android said so itself: this phone was just unpaired. No second look needed. */
+    static void forgetNow(Context context, String mac) {
+        String key = WifiPeerStore.normalizeMac(mac);
+        UNPAIRED.paired(key);
+        LAST_WIFI.remove(key);
+        WifiPeerStore.remove(context.getApplicationContext(), key);
+    }
+
+    /** The second look, a little after {@link UnpairWatch#CONFIRM_MS}; one at a time. */
+    private static void recheckUnpaired(Context app) {
+        if (!RECHECK_QUEUED.compareAndSet(false, true)) return;
+        WATCHDOG.schedule(() -> {
+            RECHECK_QUEUED.set(false);
+            execute(() -> forgetUnpaired(app));
+        }, UnpairWatch.CONFIRM_MS + 1_000L, TimeUnit.MILLISECONDS);
+    }
+
+    /** Unlike the wall clock, this never jumps. */
+    private static long monotonicMs() {
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
     }
 
     private static long msLeft(long deadline) {
@@ -339,26 +465,36 @@ final class PeerRelayClient {
      */
     static void forEachTarget(Context context, Consumer<String> send, Runnable onDone) {
         Context app = context.getApplicationContext();
-        forgetUnpaired(app);
-        List<String> targets = WifiPeerStore.relayTargets(app);
         Runnable done = once(onDone);
-        if (targets.isEmpty()) {
-            done.run();
-            return;
-        }
         WATCHDOG.schedule(done, PUSH_BUDGET_MS, TimeUnit.MILLISECONDS);
-        AtomicInteger left = new AtomicInteger(targets.size());
-        for (String mac : targets) {
-            POOL.execute(() -> {
-                try {
-                    send.accept(mac);
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "Not relayed: " + e.getClass().getSimpleName());
-                } finally {
-                    if (left.decrementAndGet() == 0) done.run();
-                }
-            });
-        }
+        // Texts arrive on the main thread, and asking Bluetooth for its pairings can take a while.
+        POOL.execute(() -> {
+            List<String> targets;
+            try {
+                forgetUnpaired(app);
+                targets = WifiPeerStore.relayTargets(app);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Not relayed: " + e.getClass().getSimpleName());
+                done.run();
+                return;
+            }
+            if (targets.isEmpty()) {
+                done.run();
+                return;
+            }
+            AtomicInteger left = new AtomicInteger(targets.size());
+            for (String mac : targets) {
+                POOL.execute(() -> {
+                    try {
+                        send.accept(mac);
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Not relayed: " + e.getClass().getSimpleName());
+                    } finally {
+                        if (left.decrementAndGet() == 0) done.run();
+                    }
+                });
+            }
+        });
     }
 
     /** Sends the same event to every phone. Its id lets each of them ignore a second copy. */
@@ -404,7 +540,13 @@ final class PeerRelayClient {
         if (!keyLost && link != null && link.isSynced() && Math.abs(now - link.syncedAtMs) < RESYNC_MS
                 && link.sentAddresses.equals(WifiPeerStore.localAddresses().signature())) return;
         LAST_SYNC_TRY.put(mac, now);
-        POOL.execute(() -> sync(app, mac));
+        POOL.execute(() -> {
+            try {
+                sync(app, mac);
+            } catch (RuntimeException e) {
+                Log.d(TAG, "Not synced: " + e.getClass().getSimpleName());
+            }
+        });
     }
 
     /** Swaps keys and addresses over Bluetooth, and only over Bluetooth. */
@@ -444,6 +586,30 @@ final class PeerRelayClient {
             if (reply == null) continue;
             WifiPeerStore.noteAddress(app, link.mac, reply.remoteIp);
             return;
+        }
+    }
+
+    /**
+     * After this phone's own addresses changed: asks every synced phone a question over Wi-Fi or
+     * Tailscale, so that each learns the new address from where the question came from, as this
+     * phone does from the answer. Bluetooth isn't needed, and isn't used.
+     */
+    static void announce(Context context) {
+        Context app = context.getApplicationContext();
+        String name = localName(app);
+        for (WifiPeerStore.Link link : WifiPeerStore.loadLinks(app)) {
+            List<String> hosts = link.hosts();
+            WifiPeerTransport.PeerKey key = link.isSynced() ? link.peerKey() : null;
+            if (key == null || hosts.isEmpty()) continue;
+            POOL.execute(() -> {
+                try {
+                    WifiPeerTransport.Reply reply = WifiPeerTransport.exchange(hosts, link.port,
+                            key, name, HotspotProtocol.CMD_PING, WIFI_CONNECT_MS, WIFI_CONNECT_MS);
+                    if (reply != null) WifiPeerStore.noteAddress(app, link.mac, reply.remoteIp);
+                } catch (RuntimeException e) {
+                    Log.d(TAG, "Not announced: " + e.getClass().getSimpleName());
+                }
+            });
         }
     }
 

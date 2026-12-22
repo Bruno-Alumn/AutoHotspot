@@ -4,6 +4,7 @@ package io.github.brunoalumn.autohotspot;
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -20,6 +21,7 @@ final class LanDiscovery {
     private static final String SERVICE_TYPE = "_autohotspot._tcp.";
     private static final long SEARCH_MS = 12_000L;
     private static final long RESOLVE_MS = 5_000L;
+    private static final long WITHDRAW_MS = 3_000L;
     private static volatile LanDiscovery active;
 
     private final Context app;
@@ -31,6 +33,9 @@ final class LanDiscovery {
     private NsdManager.ResolveListener resolving;
     private boolean stopped;
     private NsdManager.RegistrationListener advertised;
+    /** The advertisement being taken down before the next one goes up, or null. */
+    private NsdManager.RegistrationListener withdrawing;
+    private final Runnable withdrawTimeout = () -> onWithdrawn(withdrawing);
     private NsdManager.DiscoveryListener searching;
 
     LanDiscovery(Context context) {
@@ -57,10 +62,41 @@ final class LanDiscovery {
         }
     }
 
+    /**
+     * After this phone's own address on the Wi-Fi changed: takes the advertisement down and puts
+     * it up again, since not every Android version moves it to the new address, then searches.
+     */
+    void readvertise() {
+        if (stopped || nsd == null) return;
+        NsdManager.RegistrationListener old = advertised;
+        if (old == null || withdrawing != null) {
+            refresh();
+            return;
+        }
+        advertised = null;
+        withdrawing = old;
+        try {
+            nsd.unregisterService(old);
+            // Android may never report back, and a second advertisement under the same name
+            // before the first is gone would be renamed.
+            main.postDelayed(withdrawTimeout, WITHDRAW_MS);
+        } catch (RuntimeException e) {
+            onWithdrawn(old);
+        }
+    }
+
+    private void onWithdrawn(NsdManager.RegistrationListener listener) {
+        if (listener == null || withdrawing != listener) return;
+        withdrawing = null;
+        main.removeCallbacks(withdrawTimeout);
+        refresh();
+    }
+
     void stop() {
         stopped = true;
         if (active == this) active = null;
         resolving = null;
+        withdrawing = null;
         main.removeCallbacksAndMessages(null);
         stopSearch();
         toResolve.clear();
@@ -72,7 +108,7 @@ final class LanDiscovery {
     }
 
     private void advertise() {
-        if (advertised != null) return;
+        if (advertised != null || withdrawing != null) return;
         NsdServiceInfo info = new NsdServiceInfo();
         info.setServiceName("AutoHotspot");
         info.setServiceType(SERVICE_TYPE);
@@ -85,9 +121,17 @@ final class LanDiscovery {
                 });
             }
 
-            @Override public void onUnregistrationFailed(NsdServiceInfo i, int error) {}
+            @Override
+            public void onUnregistrationFailed(NsdServiceInfo i, int error) {
+                main.post(() -> onWithdrawn(this));
+            }
+
+            @Override
+            public void onServiceUnregistered(NsdServiceInfo i) {
+                main.post(() -> onWithdrawn(this));
+            }
+
             @Override public void onServiceRegistered(NsdServiceInfo i) {}
-            @Override public void onServiceUnregistered(NsdServiceInfo i) {}
         };
         nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener);
         advertised = listener;
@@ -139,27 +183,41 @@ final class LanDiscovery {
         NsdManager.ResolveListener listener = new NsdManager.ResolveListener() {
             @Override
             public void onResolveFailed(NsdServiceInfo service, int error) {
-                main.post(() -> onResolved(this, null));
+                main.post(() -> onResolved(this, ""));
             }
 
             @Override
             public void onServiceResolved(NsdServiceInfo service) {
-                main.post(() -> onResolved(this, service.getHost()));
+                String ip = lanIpOf(service);
+                main.post(() -> onResolved(this, ip));
             }
         };
         resolving = listener;
         try {
             nsd.resolveService(toResolve.poll(), listener);
-            main.postDelayed(() -> onResolved(listener, null), RESOLVE_MS);
+            main.postDelayed(() -> onResolved(listener, ""), RESOLVE_MS);
         } catch (RuntimeException e) {
             resolving = null;
         }
     }
 
-    private void onResolved(NsdManager.ResolveListener listener, InetAddress host) {
+    /** A phone has several addresses, and the one on the home Wi-Fi need not come first. */
+    @SuppressWarnings("deprecation")
+    private static String lanIpOf(NsdServiceInfo service) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            for (InetAddress a : service.getHostAddresses()) {
+                String ip = a == null ? "" : a.getHostAddress();
+                if (WifiPeerStore.isPrivateLanIp(ip)) return ip;
+            }
+            return "";
+        }
+        InetAddress host = service.getHost();
+        return host == null ? "" : host.getHostAddress();
+    }
+
+    private void onResolved(NsdManager.ResolveListener listener, String ip) {
         if (resolving != listener) return; // Timed out before.
         resolving = null;
-        String ip = host == null ? "" : host.getHostAddress();
         if (WifiPeerStore.isPrivateLanIp(ip)) {
             PeerRelayClient.execute(() -> {
                 // This phone finds its own advertisement too.

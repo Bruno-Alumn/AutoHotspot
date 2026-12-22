@@ -113,6 +113,33 @@ final class SmsRelayManager {
 
     private SmsRelayManager() {}
 
+    /** Leave the SIM to Android. Its ids start at 0. */
+    static final int NO_SIM = -1;
+
+    /**
+     * The SIM to send from, or {@link #NO_SIM} for the one Android would take. On a phone with two
+     * SIMs set to ask every time, Android puts that question on a screen nobody is looking at, and
+     * the text never leaves. So without a SIM for texts, the one for calls sends, or else the one
+     * for mobile data. Pure, so it is unit-tested.
+     */
+    static int pickSim(Integer known, int defaultSms, int defaultVoice, int defaultData) {
+        if (known != null && known >= 0) return known;
+        if (defaultSms >= 0) return NO_SIM;
+        if (defaultVoice >= 0) return defaultVoice;
+        return defaultData >= 0 ? defaultData : NO_SIM;
+    }
+
+    private static int simFor(String number) {
+        Integer known = SIM_OF.get(dialable(number));
+        try {
+            return pickSim(known, SmsManager.getDefaultSmsSubscriptionId(),
+                    SubscriptionManager.getDefaultVoiceSubscriptionId(),
+                    SubscriptionManager.getDefaultDataSubscriptionId());
+        } catch (RuntimeException e) {
+            return known == null ? NO_SIM : known;
+        }
+    }
+
     static void noteSim(String number, int subscriptionId) {
         if (SubscriptionManager.isValidSubscriptionId(subscriptionId)) {
             SIM_OF.put(dialable(number), subscriptionId);
@@ -269,8 +296,8 @@ final class SmsRelayManager {
                 != PackageManager.PERMISSION_GRANTED) return ERR_NO_SMS_PERM;
         SmsManager manager = app.getSystemService(SmsManager.class);
         if (manager == null) return ERR_SMS_FAILED;
-        Integer sim = SIM_OF.get(dialable(sms.to));
-        if (sim != null) manager = manager.createForSubscriptionId(sim);
+        int sim = simFor(sms.to);
+        if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
 
         String action = ACTION_SENT + "." + WifiCrypto.newId();
         ArrayList<String> parts = manager.divideMessage(sms.body);

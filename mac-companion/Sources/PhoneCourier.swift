@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+import IOBluetooth
+import Network
+
+/// What a phone answered, and how the line got there.
+struct Delivery {
+    let reply: String
+    let route: Route
+}
+
+typealias DeliveryResult = Result<Delivery, LinkError>
+
+/// Sends one line to one phone and reports its answer, over Bluetooth when the phone is near and
+/// over encrypted Wi-Fi or Tailscale when it isn't. Follows the Android app's
+/// PeerRelayClient.java. Main thread only.
+final class PhoneCourier {
+    /// Bluetooth gets this long before Wi-Fi joins in.
+    private static let headStart: TimeInterval = 2
+    /// A Wi-Fi answer waits this long for Bluetooth, which alone shows that the phone is near.
+    private static let nearGrace: TimeInterval = 3.2
+    /// Bluetooth talks to one phone at a time, so its turn can come late. No answer waits longer.
+    private static let longestHold: TimeInterval = 10
+    private static let wifiConnectTimeout: TimeInterval = 3
+    private static let wifiReadTimeout: TimeInterval = 20
+    /// A test asks for one PING, which a phone answers at once or not at all.
+    private static let linkTestReadTimeout: TimeInterval = 4
+    private static let probeTimeout: TimeInterval = 3
+    private static let probeAgainAfter: TimeInterval = 60
+    private static let resyncAfterMs: Int64 = 12 * 60 * 60_000
+    private static let syncRetryAfter: TimeInterval = 30 * 60
+    private static let keyLostRetryAfter: TimeInterval = 60
+
+    private final class Exchange {
+        let address: String
+        let line: String
+        let startedAt = Date()
+        var completion: ((DeliveryResult) -> Void)?
+        var ticket: BluetoothLink.Ticket?
+        var wifi: WifiExchange?
+        var bluetoothOpen = false
+        var bluetoothStartedAt: Date?
+        var bluetoothError: LinkError?
+        var wifiOpen = false
+        var wifiStarted = false
+        /// An answer that came over Wi-Fi while Bluetooth was still trying.
+        var held: Delivery?
+        var timers: [DispatchWorkItem] = []
+
+        init(address: String, line: String, completion: @escaping (DeliveryResult) -> Void) {
+            self.address = address
+            self.line = line
+            self.completion = completion
+        }
+    }
+
+    /// A key or an address changed.
+    var onLinksChanged: (() -> Void)?
+    private(set) var bluetoothIsOn = false
+
+    private let store: PhoneStore
+    private let localName: String
+    private let bluetooth = BluetoothLink()
+    private let browser = LanBrowser()
+    private var exchanges: [Exchange] = []
+    private var lastSyncTry: [String: Date] = [:]
+    private var unpaired = UnpairWatch()
+    private var recheckQueued: Set<String> = []
+    private var probed: [NWEndpoint: Date] = [:]
+    private var isProbing = false
+
+    init(store: PhoneStore, localName: String) {
+        self.store = store
+        self.localName = localName
+        browser.onChange = { [weak self] in self?.probeNext() }
+    }
+
+    func bluetoothChanged(isOn: Bool) {
+        bluetoothIsOn = isOn
+        if !isOn {
+            unpaired.reset()
+            bluetooth.failAll(.bluetoothOff)
+        }
+    }
+
+    /// Whether there is any way to try this phone right now.
+    func canReach(_ address: String) -> Bool {
+        bluetoothIsOn || store.link(for: address).isUsable
+    }
+
+    // MARK: One line to one phone
+
+    /// Bluetooth first; if it hasn't answered after two seconds, Wi-Fi joins in and the first
+    /// reply counts, except that a Wi-Fi reply waits a moment for Bluetooth. `completion` runs
+    /// later, never from inside this call. Returns false, without calling back, when the same
+    /// line is already on its way to this phone.
+    @discardableResult
+    func send(_ line: String, to address: String, priority: BluetoothLink.Priority,
+              completion: @escaping (DeliveryResult) -> Void) -> Bool {
+        guard !exchanges.contains(where: { $0.address == address && $0.line == line }) else {
+            return false
+        }
+        let exchange = Exchange(address: address, line: line, completion: completion)
+        exchanges.append(exchange)
+
+        if bluetoothIsOn, !isPaired(address) {
+            finish(exchange, .failure(.notPaired))
+            return true
+        }
+        exchange.bluetoothOpen = bluetoothIsOn
+        exchange.wifiOpen = store.link(for: address).isUsable
+        if exchange.bluetoothOpen {
+            exchange.ticket = bluetooth.send(line, to: address, priority: priority, started: {
+                [weak self, weak exchange] in
+                guard let self, let exchange else { return }
+                exchange.bluetoothStartedAt = Date()
+                if exchange.held != nil { self.deliverHeldAnswerInTime(exchange) }
+            }, completion: { [weak self, weak exchange] result in
+                guard let self, let exchange else { return }
+                self.bluetoothFinished(exchange, result)
+            })
+            after(Self.headStart, exchange) { [weak self] in self?.startWifi(exchange) }
+        } else if exchange.wifiOpen {
+            startWifi(exchange)
+        } else {
+            finish(exchange, .failure(.bluetoothOff))
+        }
+        return true
+    }
+
+    /// Unpairing a phone, say a lost one, also ends its access over Wi-Fi. Nothing goes to a
+    /// phone that looks unpaired, but its key stays until a second look agrees.
+    private func isPaired(_ address: String) -> Bool {
+        if IOBluetoothDevice(addressString: address)?.isPaired() == true {
+            unpaired.paired(address)
+            return true
+        }
+        guard !store.link(for: address).key.isEmpty else { return false }
+        if unpaired.confirm(address, nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1000)) {
+            store.removeLink(address)
+            onLinksChanged?()
+        } else if recheckQueued.insert(address).inserted {
+            let delay = Double(UnpairWatch.confirmMs) / 1000 + 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.recheckQueued.remove(address)
+                if self.bluetoothIsOn { _ = self.isPaired(address) }
+            }
+        }
+        return false
+    }
+
+    private func bluetoothFinished(_ exchange: Exchange, _ result: LinkResult) {
+        exchange.ticket = nil
+        exchange.bluetoothOpen = false
+        switch result {
+        case .success(let reply):
+            finish(exchange, .success(Delivery(reply: reply, route: .bluetooth)))
+        case .failure(let error):
+            exchange.bluetoothError = error
+            if let held = exchange.held {
+                finish(exchange, .success(held))
+            } else if !exchange.wifiOpen {
+                finish(exchange, .failure(error))
+            } else {
+                startWifi(exchange)
+            }
+        }
+    }
+
+    private func startWifi(_ exchange: Exchange) {
+        guard exchange.completion != nil, exchange.wifiOpen, !exchange.wifiStarted else { return }
+        exchange.wifiStarted = true
+        let link = store.link(for: exchange.address)
+        guard let peer = peer(exchange.address, link) else {
+            wifiFinished(exchange, nil)
+            return
+        }
+        exchange.wifi = WifiExchange.start(
+            targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
+            localName: localName, payload: exchange.line,
+            connectTimeout: Self.wifiConnectTimeout, readTimeout: Self.wifiReadTimeout
+        ) { [weak self, weak exchange] reply in
+            guard let self, let exchange else { return }
+            self.wifiFinished(exchange, reply)
+        }
+    }
+
+    private func wifiFinished(_ exchange: Exchange, _ reply: WifiTransport.Reply?) {
+        exchange.wifi = nil
+        exchange.wifiOpen = false
+        guard let reply else {
+            if !exchange.bluetoothOpen {
+                finish(exchange, .failure(exchange.bluetoothError ?? .unreachable))
+            }
+            return
+        }
+        noteAddress(exchange.address, reply.remoteIp)
+        let delivery = Delivery(reply: reply.payload,
+                                route: NetAddress.isPrivateLanIp(reply.remoteIp) ? .lan : .tailscale)
+        if exchange.bluetoothOpen {
+            exchange.held = delivery
+            deliverHeldAnswerInTime(exchange)
+        } else {
+            finish(exchange, .success(delivery))
+        }
+    }
+
+    /// Gives Bluetooth its moment to show that the phone is near, then settles for Wi-Fi.
+    private func deliverHeldAnswerInTime(_ exchange: Exchange) {
+        let latest = exchange.startedAt.addingTimeInterval(Self.longestHold)
+        // Until Bluetooth gets its turn there is no telling how long it will need.
+        let graceEnd = exchange.bluetoothStartedAt?.addingTimeInterval(Self.nearGrace) ?? latest
+        after(max(0, min(graceEnd, latest).timeIntervalSinceNow), exchange) { [weak self] in
+            if let held = exchange.held { self?.finish(exchange, .success(held)) }
+        }
+    }
+
+    private func finish(_ exchange: Exchange, _ result: DeliveryResult) {
+        guard let completion = exchange.completion else { return }
+        exchange.completion = nil
+        exchange.timers.forEach { $0.cancel() }
+        exchange.timers.removeAll()
+        if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
+        exchange.ticket = nil
+        exchange.wifi?.cancel()
+        exchange.wifi = nil
+        exchanges.removeAll { $0 === exchange }
+        let address = exchange.address
+        DispatchQueue.main.async { [weak self] in
+            completion(result)
+            // After the caller, which may only now have added this phone to the menu.
+            if case .success(let delivery) = result, delivery.route == .bluetooth {
+                self?.syncIfNeeded(address, afterReply: delivery.reply)
+            }
+        }
+    }
+
+    private func after(_ delay: TimeInterval, _ exchange: Exchange, _ work: @escaping () -> Void) {
+        let item = DispatchWorkItem(block: work)
+        exchange.timers.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func peer(_ address: String, _ link: WifiLink) -> WifiTransport.Peer? {
+        guard link.isSynced, let key = WifiCrypto.decodeKey(link.key) else { return nil }
+        return WifiTransport.Peer(mac: NetAddress.normalizeMac(address), selfMac: link.selfMac,
+                                  key: key)
+    }
+
+    private func noteAddress(_ address: String, _ remoteIp: String) {
+        let before = store.link(for: address)
+        guard before.isSynced else { return }
+        if store.updateLink(address, { $0.noteAddress(remoteIp) }) != before { onLinksChanged?() }
+    }
+
+    // MARK: Key and address exchange
+
+    /// After any Bluetooth contact, so the Wi-Fi link sets itself up and stays current.
+    private func syncIfNeeded(_ address: String, afterReply reply: String) {
+        guard store.isPinned(address) else { return }
+        // After AutoHotspot was reinstalled on the phone, only the Mac still thinks they are synced.
+        let keyLost = HostStatus(response: reply)?.needsKey ?? false
+        let retryAfter = keyLost ? Self.keyLostRetryAfter : Self.syncRetryAfter
+        if let tried = lastSyncTry[address], Date().timeIntervalSince(tried) < retryAfter { return }
+        let link = store.link(for: address)
+        if !keyLost, link.isSynced, abs(Clock.nowMs() - link.syncedAtMs) < Self.resyncAfterMs {
+            return
+        }
+        sync(address)
+    }
+
+    /// Swaps keys and addresses over Bluetooth, and only over Bluetooth. `completion` gets false
+    /// when the phone couldn't be reached or runs a version that can't sync.
+    func sync(_ address: String, completion: ((Bool) -> Void)? = nil) {
+        guard bluetoothIsOn else {
+            DispatchQueue.main.async { completion?(false) }
+            return
+        }
+        lastSyncTry[address] = Date()
+        var line = ""
+        store.updateLink(address) {
+            line = WifiSync.begin(&$0, phoneAddress: address, localName: localName)
+        }
+        bluetooth.send(line, to: address, priority: .background) { [weak self] result in
+            guard let self else { return }
+            var synced = false
+            switch result {
+            case .success(let reply):
+                // Removed from the menu while the answer was on its way: don't bring it back.
+                if self.store.isPinned(address) {
+                    self.store.updateLink(address) {
+                        synced = WifiSync.finish(&$0, reply: reply, nowMs: Clock.nowMs())
+                    }
+                }
+            case .failure:
+                self.lastSyncTry[address] = nil
+            }
+            if synced {
+                self.onLinksChanged?()
+                self.lookAround(again: true)
+            }
+            completion?(synced)
+        }
+    }
+
+    // MARK: Testing the link
+
+    /// Asks the phone one encrypted PING over Wi-Fi or Tailscale, never Bluetooth, and reports in
+    /// a line what it found. `completion` runs later, never from inside this call.
+    func testLink(_ address: String,
+                  completion: @escaping (_ ok: Bool, _ text: String) -> Void) {
+        let link = store.link(for: address)
+        guard link.isUsable, let peer = peer(address, link) else {
+            let nothing = PhoneText.linkTest(nil, synced: link.isSynced)
+            DispatchQueue.main.async { completion(nothing.ok, nothing.text) }
+            return
+        }
+        WifiExchange.probe(targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
+                           localName: localName, connectTimeout: Self.wifiConnectTimeout,
+                           readTimeout: Self.linkTestReadTimeout) { [weak self] probe in
+            // Where it answered from is where the next request can go.
+            if probe.outcome == .answered { self?.noteAddress(address, probe.remoteIp) }
+            let found = PhoneText.linkTest(probe)
+            completion(found.ok, found.text)
+        }
+    }
+
+    // MARK: Finding phones on this network
+
+    /// Searches this network for phones, once there is a key to ask them with. `again` asks the
+    /// ones already found once more, since there may be a new key they answer to.
+    func lookAround(again: Bool = false) {
+        guard !store.syncedPhones.isEmpty else {
+            browser.stop()
+            return
+        }
+        browser.start()
+        if again { probed.removeAll() }
+        probeNext()
+    }
+
+    /// Asks one advertised phone at a time which one it is. Only the right phone can read the
+    /// question, and its answer proves who it is.
+    private func probeNext() {
+        guard !isProbing else { return }
+        let now = Date()
+        probed = probed.filter { browser.services.contains($0.key) }
+        guard let service = browser.services.first(where: {
+            now.timeIntervalSince(probed[$0] ?? .distantPast) > Self.probeAgainAfter
+        }) else { return }
+        probed[service] = now
+        isProbing = true
+        identify(service, among: store.syncedPhones)
+    }
+
+    private func identify(_ service: NWEndpoint, among phones: [Phone]) {
+        guard let phone = phones.first else {
+            isProbing = false
+            probeNext()
+            return
+        }
+        guard let peer = peer(phone.address, store.link(for: phone.address)) else {
+            identify(service, among: Array(phones.dropFirst()))
+            return
+        }
+        WifiExchange.start(targets: [.service(service)], peer: peer, localName: localName,
+                           payload: HotspotCommand.ping.rawValue,
+                           connectTimeout: Self.probeTimeout, readTimeout: Self.probeTimeout) {
+            [weak self] reply in
+            guard let self else { return }
+            guard let reply else {
+                self.identify(service, among: Array(phones.dropFirst()))
+                return
+            }
+            self.noteAddress(phone.address, reply.remoteIp)
+            self.isProbing = false
+            self.probeNext()
+        }
+    }
+}

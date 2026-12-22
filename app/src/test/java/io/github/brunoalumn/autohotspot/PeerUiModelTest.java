@@ -295,15 +295,63 @@ public final class PeerUiModelTest {
     public void saysHowAPhoneOutOfBluetoothRangeAnswers() {
         PeerUiModel.Input in = live(64.2, 150, 17);
         assertEquals("Live", model(in).presenceText);
+        assertEquals("", model(in).routeChip);
+        assertEquals("Live", model(in).presenceLine);
         in.route = PeerRelayClient.Route.LAN;
-        assertEquals("At home · Wi-Fi", model(in).presenceText);
+        assertEquals("Live", model(in).presenceText);
+        assertEquals("Home Wi-Fi", model(in).routeChip);
+        assertEquals("At home · Wi-Fi", model(in).presenceLine);
         assertEquals("81%", model(in).batteryText);
         assertEquals("64.2", model(in).gbValue);
         assertEquals(PeerUiModel.Connection.LIVE, model(in).connection);
         in.route = PeerRelayClient.Route.TAILSCALE;
-        assertEquals("Live · Tailscale", model(in).presenceText);
+        assertEquals("Live", model(in).presenceText);
+        assertEquals("Tailscale", model(in).routeChip);
+        assertEquals("Live · Tailscale", model(in).presenceLine);
+        assertEquals("Live · Tailscale", model(in).statusText);
         in.reachable = false;
         assertEquals("Last seen just now", model(in).presenceText);
+        assertEquals("Last seen just now", model(in).presenceLine);
+    }
+
+    @Test
+    public void aNearbyPhoneGetsNoRouteChip() {
+        PeerUiModel.Input in = live(64.2, 150, 17);
+        for (PeerRelayClient.Route near : new PeerRelayClient.Route[] {
+                PeerRelayClient.Route.BLUETOOTH, PeerRelayClient.Route.NONE}) {
+            in.route = near;
+            assertEquals(near.name(), "", model(in).routeChip);
+            assertEquals(near.name(), "Live", model(in).statusText);
+        }
+    }
+
+    @Test
+    public void theRouteChipOnlyShowsWhileThePhoneAnswers() {
+        PeerUiModel.Input in = live(64.2, 150, 17);
+        in.route = PeerRelayClient.Route.TAILSCALE;
+        in.checking = true;
+        assertEquals("", model(in).routeChip);
+        assertEquals("Checking…", model(in).presenceText);
+        assertEquals("Checking…", model(in).presenceLine);
+        in.checking = false;
+        in.reachable = false;
+        assertEquals("", model(in).routeChip);
+        // How it was last reached says nothing about a phone that was never seen.
+        PeerUiModel.Input unseen = new PeerUiModel.Input();
+        unseen.address = "AA:BB";
+        unseen.name = "S24";
+        unseen.route = PeerRelayClient.Route.LAN;
+        assertEquals("", model(unseen).routeChip);
+        assertEquals("Not seen yet", model(unseen).presenceText);
+    }
+
+    @Test
+    public void aBusyOrWokenPhoneKeepsItsRouteChip() {
+        PeerUiModel.Input in = live(64.2, 150, 17);
+        in.route = PeerRelayClient.Route.LAN;
+        in.lastWakeMs = NOW - 5_000L;
+        assertEquals("Home Wi-Fi", model(in).routeChip);
+        assertTrue(model(in).statusText, model(in).statusText.startsWith("Wake sent"));
     }
 
     @Test

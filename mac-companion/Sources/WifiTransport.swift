@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+import Network
+
+/// Swift mirror of the asking half of the Android app's WifiPeerTransport.java. Keep them in step.
+///
+/// One encrypted request and its reply over TCP, on the home Wi-Fi or through Tailscale. The Mac
+/// only asks; it listens on no port.
+enum WifiTransport {
+    /// Longer than any reply once encrypted, short enough that strangers can't fill memory.
+    static let maxLineBytes = 128 * 1024
+    static let replyIdPrefix = "re:"
+    /// Marks a test of the link. Phones from before the test existed read it as any other id.
+    static let testIdPrefix = "test:"
+    /// Only ever the answer to a test: the phone's clock and this Mac's are too far apart.
+    static let clockSkewReply = "ERR:CLOCK_SKEW"
+
+    /// The phone, the key shared with it, and the address it knows this Mac by.
+    struct Peer {
+        /// The phone's Bluetooth address, "AA:BB:CC:DD:EE:FF".
+        let mac: String
+        /// This Mac's Bluetooth address as the phone sees it.
+        let selfMac: String
+        let key: Data
+    }
+
+    struct Reply: Equatable {
+        let payload: String
+        let remoteIp: String
+    }
+
+    /// What a test of the link to one phone found.
+    struct Probe: Equatable {
+        enum Outcome {
+            /// The phone answered with the shared key.
+            case answered
+            /// It holds the key, but the two clocks are too far apart for it to accept anything.
+            case clockSkew
+            /// Something took the connection, but nothing came back that the key opens.
+            case noAnswer
+            /// No address took a connection.
+            case unreachable
+        }
+
+        let outcome: Outcome
+        /// Empty unless the phone answered.
+        var payload = ""
+        /// Where it answered from, or what took the connection. Empty when nothing did.
+        var remoteIp = ""
+        /// From sending the question to having read the answer.
+        var roundTripMs = 0
+        /// How far the phone's clock is ahead of this Mac's, when it answered.
+        var clockAheadMs: Int64 = 0
+    }
+
+    enum Target {
+        /// A name or an IP address.
+        case host(String, port: Int)
+        /// Something Bonjour found. Dialled over IPv4, the only kind of address a link remembers.
+        case service(NWEndpoint)
+    }
+
+    /// What a frame says, or nil unless the phone sealed it as the answer to this very request.
+    /// Both sides hold the same key, so without the checks a request could be bounced back as
+    /// its own reply, or an answer recorded earlier passed off as a new one.
+    static func answer(in frame: String?, toRequest id: String,
+                       from peer: Peer) -> WifiCrypto.Envelope? {
+        guard let reply = WifiCrypto.open(key: peer.key, frame: frame),
+              reply.id == replyIdPrefix + id,
+              reply.fromMac.lowercased() == peer.mac.lowercased() else { return nil }
+        return reply
+    }
+}
+
+/// Dials all targets at once, since only one of them may be reachable from here, then asks over
+/// the first connection that opens. The next one is only used when that gives no valid answer.
+final class WifiExchange {
+    private let queue = DispatchQueue(label: "io.github.brunoalumn.autohotspot.wifi")
+    private let targets: [WifiTransport.Target]
+    private let peer: WifiTransport.Peer
+    private let localName: String
+    private let payload: String
+    private let connectTimeout: TimeInterval
+    private let readTimeout: TimeInterval
+    private let isTest: Bool
+    private let callbackQueue: DispatchQueue
+    private var completion: ((WifiTransport.Probe) -> Void)?
+
+    private var dialing: [NWConnection] = []
+    private var opened: [NWConnection] = []
+    private var asking: NWConnection?
+    private var requestId = ""
+    private var sentAt = DispatchTime.now()
+    private var received = Data()
+    /// The first address that took a connection, whatever it answered.
+    private var connectedIp: String?
+    private var finished = false
+
+    /// `completion` gets nil when no target answered with this phone's key, or when the phone
+    /// only said that its clock is too far off. It runs exactly once on `callbackQueue`, unless
+    /// the exchange is cancelled first.
+    @discardableResult
+    static func start(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
+                      payload: String, connectTimeout: TimeInterval, readTimeout: TimeInterval,
+                      callbackQueue: DispatchQueue = .main,
+                      completion: @escaping (WifiTransport.Reply?) -> Void) -> WifiExchange {
+        let exchange = WifiExchange(
+            targets: targets, peer: peer, localName: localName, payload: payload, isTest: false,
+            connectTimeout: connectTimeout, readTimeout: readTimeout,
+            callbackQueue: callbackQueue
+        ) { probe in
+            completion(probe.outcome == .answered
+                ? WifiTransport.Reply(payload: probe.payload, remoteIp: probe.remoteIp) : nil)
+        }
+        exchange.queue.async { exchange.dial() }
+        return exchange
+    }
+
+    /// Tests the link with one encrypted PING, over these targets and nothing else, and says how
+    /// long the answer took or how far it got.
+    @discardableResult
+    static func probe(targets: [WifiTransport.Target], peer: WifiTransport.Peer,
+                      localName: String, connectTimeout: TimeInterval, readTimeout: TimeInterval,
+                      callbackQueue: DispatchQueue = .main,
+                      completion: @escaping (WifiTransport.Probe) -> Void) -> WifiExchange {
+        let exchange = WifiExchange(
+            targets: targets, peer: peer, localName: localName,
+            payload: HotspotCommand.ping.rawValue, isTest: true, connectTimeout: connectTimeout,
+            readTimeout: readTimeout, callbackQueue: callbackQueue, completion: completion)
+        exchange.queue.async { exchange.dial() }
+        return exchange
+    }
+
+    private init(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
+                 payload: String, isTest: Bool, connectTimeout: TimeInterval,
+                 readTimeout: TimeInterval, callbackQueue: DispatchQueue,
+                 completion: @escaping (WifiTransport.Probe) -> Void) {
+        self.targets = targets
+        self.peer = peer
+        self.localName = localName
+        self.payload = payload
+        self.isTest = isTest
+        self.connectTimeout = connectTimeout
+        self.readTimeout = readTimeout
+        self.callbackQueue = callbackQueue
+        self.completion = completion
+    }
+
+    /// Drops the exchange without reporting a result.
+    func cancel() {
+        queue.async {
+            self.completion = nil
+            self.finish(nil)
+        }
+    }
+
+    // MARK: Dialling
+
+    private func dial() {
+        for target in targets {
+            guard let connection = Self.connection(to: target, timeout: connectTimeout) else {
+                continue
+            }
+            dialing.append(connection)
+            connection.stateUpdateHandler = { [self] state in stateChanged(connection, state) }
+            connection.start(queue: queue)
+        }
+        if dialing.isEmpty {
+            finish(nil)
+            return
+        }
+        // Looking up a host name isn't covered by the connect timeout.
+        queue.asyncAfter(deadline: .now() + connectTimeout + 0.25) { [self] in
+            dialing.forEach(Self.drop)
+            dialing.removeAll()
+            finishIfNothingIsLeft()
+        }
+    }
+
+    private func stateChanged(_ connection: NWConnection, _ state: NWConnection.State) {
+        guard !finished, let index = dialing.firstIndex(where: { $0 === connection }) else { return }
+        switch state {
+        case .ready:
+            dialing.remove(at: index)
+            opened.append(connection)
+            askNext()
+        case .waiting, .failed, .cancelled:
+            // "Waiting" means refused or no route. This is one attempt, not a standing link.
+            dialing.remove(at: index)
+            Self.drop(connection)
+            finishIfNothingIsLeft()
+        default:
+            break
+        }
+    }
+
+    private func finishIfNothingIsLeft() {
+        if asking == nil && opened.isEmpty && dialing.isEmpty { finish(nil) }
+    }
+
+    // MARK: Asking
+
+    private func askNext() {
+        guard !finished, asking == nil else { return }
+        guard !opened.isEmpty else {
+            finishIfNothingIsLeft()
+            return
+        }
+        let connection = opened.removeFirst()
+        if connectedIp == nil { connectedIp = Self.remoteIp(of: connection) }
+        let id = (isTest ? WifiTransport.testIdPrefix : "") + WifiCrypto.newId()
+        let envelope = WifiCrypto.Envelope(id: id, ts: Clock.nowMs(), fromMac: peer.selfMac,
+                                           fromName: localName, payload: payload)
+        guard let frame = try? WifiCrypto.seal(key: peer.key, envelope: envelope) else {
+            Self.drop(connection)
+            finish(nil)
+            return
+        }
+        asking = connection
+        requestId = id
+        sentAt = .now()
+        received = Data()
+        connection.send(content: Data((frame + "\n").utf8),
+                        completion: .contentProcessed { [self] error in
+            if error != nil { gaveNoAnswer(connection) }
+        })
+        receive(on: connection)
+        queue.asyncAfter(deadline: .now() + readTimeout) { [self] in gaveNoAnswer(connection) }
+    }
+
+    private func receive(on connection: NWConnection) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [self] data, _, isComplete, error in
+            guard !finished, asking === connection else { return }
+            if let data { received.append(data) }
+            if let newline = received.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = received[..<newline]
+                line.count > WifiTransport.maxLineBytes ? gaveNoAnswer(connection)
+                    : answered(connection, line: line)
+            } else if received.count > WifiTransport.maxLineBytes {
+                gaveNoAnswer(connection)
+            } else if isComplete || error != nil {
+                // A phone hangs up without a word on anything none of its keys open.
+                received.isEmpty ? gaveNoAnswer(connection) : answered(connection, line: received)
+            } else {
+                receive(on: connection)
+            }
+        }
+    }
+
+    private func answered(_ connection: NWConnection, line: Data) {
+        let frame = String(decoding: line, as: UTF8.self)
+        guard let reply = WifiTransport.answer(in: frame, toRequest: requestId, from: peer) else {
+            // Something else answers at that address.
+            gaveNoAnswer(connection)
+            return
+        }
+        let took = DispatchTime.now().uptimeNanoseconds - sentAt.uptimeNanoseconds
+        finish(WifiTransport.Probe(
+            outcome: reply.payload == WifiTransport.clockSkewReply ? .clockSkew : .answered,
+            payload: reply.payload, remoteIp: Self.remoteIp(of: connection),
+            roundTripMs: Int(took / 1_000_000), clockAheadMs: reply.ts - Clock.nowMs()))
+    }
+
+    private func gaveNoAnswer(_ connection: NWConnection) {
+        guard !finished, asking === connection else { return }
+        asking = nil
+        Self.drop(connection)
+        askNext()
+    }
+
+    /// Nil for no answer: nothing connected, or nothing that did answered with the key.
+    private func finish(_ answer: WifiTransport.Probe?) {
+        guard !finished else { return }
+        finished = true
+        (dialing + opened + [asking].compactMap { $0 }).forEach(Self.drop)
+        dialing.removeAll()
+        opened.removeAll()
+        asking = nil
+        guard let completion else { return }
+        self.completion = nil
+        let probe = answer ?? WifiTransport.Probe(
+            outcome: connectedIp == nil ? .unreachable : .noAnswer, remoteIp: connectedIp ?? "")
+        callbackQueue.async { completion(probe) }
+    }
+
+    // MARK: Connections
+
+    private static func connection(to target: WifiTransport.Target,
+                                   timeout: TimeInterval) -> NWConnection? {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = max(1, Int(timeout.rounded(.up)))
+        tcp.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        switch target {
+        case .host(let host, let port):
+            guard !host.isEmpty, (1...65535).contains(port),
+                  let port = NWEndpoint.Port(rawValue: UInt16(port)) else { return nil }
+            return NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
+        case .service(let endpoint):
+            if let ip = parameters.defaultProtocolStack.internetProtocol
+                as? NWProtocolIP.Options {
+                ip.version = .v4
+            }
+            return NWConnection(to: endpoint, using: parameters)
+        }
+    }
+
+    private static func drop(_ connection: NWConnection) {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+    }
+
+    /// Without the interface name that comes with IPv6 link-local addresses.
+    private static func remoteIp(of connection: NWConnection) -> String {
+        guard case .hostPort(let host, _)? = connection.currentPath?.remoteEndpoint else {
+            return ""
+        }
+        switch host {
+        case .ipv4(let address):
+            return address.rawValue.map { String($0) }.joined(separator: ".")
+        case .ipv6(let address):
+            return String("\(address)".prefix { $0 != "%" })
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return ""
+        }
+    }
+}
+
+/// Finds phones on this network again after the router gives them new addresses. Phones
+/// advertise `_autohotspot._tcp` without naming themselves; whoever holds the right key can ask
+/// which phone it is.
+final class LanBrowser {
+    static let serviceType = "_autohotspot._tcp"
+
+    /// Called on the main thread whenever the phones advertising on this network change.
+    var onChange: (() -> Void)?
+    private(set) var services: [NWEndpoint] = []
+    private var browser: NWBrowser?
+
+    /// Safe to call again: restarts a search that failed, and is a no-op while one is running.
+    func start() {
+        guard browser == nil else { return }
+        let browser = NWBrowser(for: .bonjour(type: Self.serviceType, domain: nil),
+                                using: NWParameters())
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self else { return }
+            self.services = results.map(\.endpoint)
+            self.onChange?()
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            guard case .failed = state, let self, self.browser === browser else { return }
+            browser?.cancel()
+            self.browser = nil
+            self.services = []
+        }
+        browser.start(queue: .main)
+        self.browser = browser
+    }
+
+    func stop() {
+        browser?.cancel()
+        browser = nil
+        services = []
+    }
+}

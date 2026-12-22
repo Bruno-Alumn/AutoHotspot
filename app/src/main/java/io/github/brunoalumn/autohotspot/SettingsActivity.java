@@ -5,6 +5,7 @@ import android.appwidget.AppWidgetManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -62,6 +63,7 @@ public final class SettingsActivity extends KitActivity {
     private UiKit.Row vodafoneRow;
     private UiKit.Row otpRow;
     private UiKit.Row relayRow;
+    private UiKit.Row quickRow;
     private UiKit.Row wifiRow;
     private AlertDialog shareQuestion;
     private UiKit.Row updateRow;
@@ -111,6 +113,7 @@ public final class SettingsActivity extends KitActivity {
         vodafoneRow = null;
         otpRow = null;
         relayRow = null;
+        quickRow = null;
         wifiRow = null;
         updateRow = null;
         accessSlot = null;
@@ -162,9 +165,12 @@ public final class SettingsActivity extends KitActivity {
         otpRow = kit.switchRow(receiver && sender ? "Share login codes"
                 : sender ? "Send login codes" : "Receive login codes", null, false, this::setOtp);
         relayRow = kit.switchRow("Share calls & texts", null, false, this::setRelay);
+        quickRow = kit.valueRow("Quick replies",
+                "Decline another phone's call with a text in one tap", "",
+                this::showQuickReplies);
         wifiRow = kit.actionRow("Wi-Fi / Tailscale link", null, R.drawable.ic_chevron_right,
                 this::showWifiSheet);
-        addGroup(body, "Calls & texts", otpRow.root, relayRow.root, wifiRow.root);
+        addGroup(body, "Calls & texts", otpRow.root, relayRow.root, quickRow.root, wifiRow.root);
 
         accessSlot = kit.column();
         addGroup(body, "Access", accessSlot);
@@ -193,6 +199,7 @@ public final class SettingsActivity extends KitActivity {
         }
         refreshOtp();
         refreshRelay();
+        quickRow.setValue(QuickReplies.summary(QuickReplies.load(this)));
         refreshWifi();
         refreshAccess();
         refreshUpdate();
@@ -524,6 +531,88 @@ public final class SettingsActivity extends KitActivity {
                 : "Answer your other phones' calls and texts here");
     }
 
+    // ── Quick replies ──
+
+    private void showQuickReplies() {
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout list = sheetList("Quick replies");
+        list.addView(sheetNote("Shown below a call that rings on another of your phones. One tap "
+                + "declines the call and sends the text from that phone. Android shows as many as "
+                + "fit, starting from the top."), kit.fullWidth(0));
+        LinearLayout rows = kit.column();
+        list.addView(rows, kit.fullWidth(4));
+        fillQuickReplies(rows);
+        showSheet(sheet, list);
+    }
+
+    private void fillQuickReplies(LinearLayout rows) {
+        rows.removeAllViews();
+        List<String> replies = QuickReplies.load(this);
+        for (int i = 0; i < replies.size(); i++) {
+            int index = i;
+            View row = sheetRow(0, replies.get(i), null, R.drawable.ic_edit, 56,
+                    () -> editQuickReply(rows, index));
+            row.setContentDescription("Edit reply: " + replies.get(i));
+            rows.addView(row, kit.fullWidth(0));
+        }
+        if (replies.isEmpty()) {
+            rows.addView(sheetNote("None. You can still type a text when a call comes in."),
+                    kit.fullWidth(0));
+        }
+        LinearLayout foot = kit.column();
+        foot.setPadding(kit.dp(20), kit.dp(8), kit.dp(20), 0);
+        if (replies.size() < QuickReplies.MAX_COUNT) {
+            foot.addView(kit.button("Add a reply", UiKit.Style.TONAL,
+                    v -> editQuickReply(rows, -1)), kit.fullWidth(0));
+        } else {
+            foot.addView(kit.body("That's as many as fit. Remove one to add another.",
+                    R.color.on_surface_variant), kit.fullWidth(0));
+        }
+        if (!QuickReplies.isDefault(this)) {
+            foot.addView(kit.button("Reset to defaults", UiKit.Style.TEXT, v -> {
+                QuickReplies.reset(this);
+                fillQuickReplies(rows);
+                refresh();
+            }), kit.fullWidth(4));
+        }
+        rows.addView(foot, kit.fullWidth(0));
+    }
+
+    /** {@code index} is the reply to change, or -1 for a new one. */
+    private void editQuickReply(LinearLayout rows, int index) {
+        List<String> replies = QuickReplies.load(this);
+        int editing = index >= 0 && index < replies.size() ? index : -1;
+        LinearLayout form = dialogForm();
+        TextInputLayout field = textField("Reply", editing < 0 ? "" : replies.get(editing),
+                "Short replies fit on a button");
+        field.setCounterEnabled(true);
+        field.setCounterMaxLength(QuickReplies.MAX_LENGTH);
+        field.getEditText().setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        form.addView(field, kit.fullWidth(0));
+        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
+                .setTitle(editing < 0 ? "New quick reply" : "Edit quick reply")
+                .setView(scrolling(form))
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save", null);
+        if (editing >= 0) {
+            builder.setNeutralButton("Remove", (d, w) -> {
+                QuickReplies.save(this, QuickReplies.without(replies, editing));
+                fillQuickReplies(rows);
+                refresh();
+            });
+        }
+        showValidated(builder.create(), () -> {
+            String typed = fieldText(field);
+            field.setError(QuickReplies.error(typed, replies, editing));
+            if (focusFirstError(field)) return false;
+            QuickReplies.save(this, QuickReplies.with(replies, typed, editing));
+            fillQuickReplies(rows);
+            refresh();
+            return true;
+        });
+    }
+
     // ── Wi-Fi / Tailscale link ──
 
     /** Phones added here plus phones that synced with this one, by address. */
@@ -592,17 +681,68 @@ public final class SettingsActivity extends KitActivity {
         }
         for (Map.Entry<String, String> phone : phones.entrySet()) {
             String mac = phone.getKey();
+            WifiPeerStore.Link link = WifiPeerStore.find(this, mac);
             rows.addView(sheetRow(R.drawable.ic_phone, phone.getValue(), linkSummary(
-                    WifiPeerStore.find(this, mac), WifiPeerStore.mayRelay(this, mac)),
+                    link, WifiPeerStore.mayRelay(this, mac)),
                     R.drawable.ic_edit, 72, () -> {
                         sheet.dismiss();
                         showLinkEditor(mac, phone.getValue());
                     }), kit.fullWidth(0));
+            if (link != null && link.isSynced()) {
+                rows.addView(linkTestRow(mac, phone.getValue()), kit.fullWidth(0));
+            }
         }
         WifiPeerStore.Addresses own = WifiPeerStore.localAddresses();
         String here = addressText("", own.tailscaleIp, own.lanIp);
         rows.addView(sheetNote("This phone: " + (here.isEmpty() ? "no Wi-Fi or Tailscale" : here)),
                 kit.fullWidth(8));
+    }
+
+    /**
+     * Asks the phone a real question over Wi-Fi or Tailscale alone, and shows how long the answer
+     * took or what stood in its way. Bluetooth would answer for a link that doesn't work.
+     */
+    private View linkTestRow(String mac, String name) {
+        LinearLayout row = kit.largeText ? kit.column() : kit.row();
+        // The button's label lines up with the phone's name above it.
+        row.setPadding(kit.dp(46), 0, kit.dp(20), kit.dp(4));
+        TextView result = kit.text("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
+        result.setVisibility(View.GONE);
+        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        MaterialButton test = kit.button("Test link", UiKit.Style.TEXT, null);
+        test.setContentDescription("Test link to " + name);
+        test.setOnClickListener(v -> {
+            UiKit.tick(v);
+            test.setEnabled(false);
+            result.setTextColor(kit.c(R.color.on_surface_variant));
+            UiKit.setTextOrGone(result, "Testing…");
+            Context app = getApplicationContext();
+            PeerRelayClient.execute(() -> {
+                WifiLinkTest.Result found;
+                try {
+                    found = WifiLinkTest.run(app, mac);
+                } catch (RuntimeException e) {
+                    found = WifiLinkTest.judge(WifiPeerTransport.Probe.silent(null));
+                }
+                WifiLinkTest.Result shown = found;
+                handler.post(() -> {
+                    if (isDestroyed()) return;
+                    test.setEnabled(true);
+                    result.setTextColor(kit.c(shown.isReachable()
+                            ? R.color.success : R.color.error));
+                    UiKit.setTextOrGone(result, shown.text);
+                });
+            });
+        });
+        if (kit.largeText) {
+            row.addView(test, kit.wrap(0));
+            result.setPadding(kit.dp(14), 0, 0, kit.dp(8));
+            row.addView(result, kit.fullWidth(0));
+        } else {
+            row.addView(test, kit.wrap(0));
+            row.addView(result, kit.weighted(1f, 4));
+        }
+        return row;
     }
 
     private static String linkSummary(WifiPeerStore.Link link, boolean shares) {

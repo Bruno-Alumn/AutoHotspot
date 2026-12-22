@@ -20,6 +20,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -35,6 +36,10 @@ final class WifiPeerTransport {
     private static final int MAX_CLIENTS = 8;
     private static final long REBIND_MS = 5_000L;
     private static final String REPLY_ID_PREFIX = "re:";
+    /** Marks a test of the link. Phones from before the test existed read it as any other id. */
+    static final String TEST_ID_PREFIX = "test:";
+    /** Only ever the answer to a test: this phone's clock and the sender's are too far apart. */
+    static final String ERR_CLOCK_SKEW = HotspotProtocol.RESP_ERR_PREFIX + "CLOCK_SKEW";
 
     /** Daemon threads: a connection attempt that is still timing out holds nothing up. */
     private static final ExecutorService DIALERS = Executors.newCachedThreadPool(r -> {
@@ -70,6 +75,44 @@ final class WifiPeerTransport {
         Reply(String payload, String remoteIp) {
             this.payload = payload;
             this.remoteIp = remoteIp;
+        }
+    }
+
+    /** What a test of the link to one phone found. */
+    static final class Probe {
+        enum Outcome {
+            /** The phone answered with the shared key. */
+            ANSWERED,
+            /** It holds the key, but the two clocks are too far apart for it to accept anything. */
+            CLOCK_SKEW,
+            /** Something took the connection, but nothing came back that the key opens. */
+            NO_ANSWER,
+            /** No address took a connection. */
+            UNREACHABLE
+        }
+
+        final Outcome outcome;
+        /** Empty unless the phone answered. */
+        final String payload;
+        /** Where it answered from, or what took the connection. Empty when nothing did. */
+        final String remoteIp;
+        /** From sending the question to having read the answer. */
+        final long roundTripMs;
+        /** How far the other phone's clock is ahead of this one, when it answered. */
+        final long clockAheadMs;
+
+        Probe(Outcome outcome, String payload, String remoteIp, long roundTripMs,
+              long clockAheadMs) {
+            this.outcome = outcome;
+            this.payload = payload == null ? "" : payload;
+            this.remoteIp = remoteIp == null ? "" : remoteIp;
+            this.roundTripMs = Math.max(0L, roundTripMs);
+            this.clockAheadMs = clockAheadMs;
+        }
+
+        static Probe silent(String connectedIp) {
+            return new Probe(connectedIp == null ? Outcome.UNREACHABLE : Outcome.NO_ANSWER, "",
+                    connectedIp, 0L, 0L);
         }
     }
 
@@ -158,11 +201,21 @@ final class WifiPeerTransport {
                 if (in == null) continue;
                 // Both phones hold the same key, so without this check a frame could be bounced
                 // back at the phone that sent it, or a reply passed off as a request.
-                if (!peer.mac.equalsIgnoreCase(in.fromMac) || in.id.startsWith(REPLY_ID_PREFIX)
-                        || !guard.accept(peer.mac + "|" + in.id, in.ts, System.currentTimeMillis())) {
+                if (!peer.mac.equalsIgnoreCase(in.fromMac) || in.id.startsWith(REPLY_ID_PREFIX)) {
                     return null;
                 }
-                String reply = handler.handle(peer, in.fromName, in.payload, ip(remote));
+                long now = System.currentTimeMillis();
+                String reply;
+                if (guard.accept(peer.mac + "|" + in.id, in.ts, now)) {
+                    reply = handler.handle(peer, in.fromName, in.payload, ip(remote));
+                } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)) {
+                    // A phone whose clock is off gets no answer to anything, and no hint why. A
+                    // test of the link is told: nothing is done for it, and only the other holder
+                    // of the key can read the answer.
+                    reply = ERR_CLOCK_SKEW;
+                } else {
+                    return null;
+                }
                 return WifiCrypto.seal(peer.key, new WifiCrypto.Envelope(REPLY_ID_PREFIX + in.id,
                         System.currentTimeMillis(), peer.selfMac, localName.get(), reply));
             }
@@ -193,8 +246,10 @@ final class WifiPeerTransport {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
-                    String reply = ask(open, peer, localName, payload, readTimeoutMs);
-                    if (reply != null) return new Reply(reply, ip(open.getInetAddress()));
+                    String id = WifiCrypto.newId();
+                    WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
+                            payload, System.currentTimeMillis()), readTimeoutMs);
+                    if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
                     // Something else answers at that address, or it dropped out.
                 }
@@ -205,18 +260,64 @@ final class WifiPeerTransport {
         }
     }
 
-    private static String ask(Socket s, PeerKey peer, String localName, String payload,
-                              int readTimeoutMs) throws IOException, GeneralSecurityException {
-        String id = WifiCrypto.newId();
+    /**
+     * Tests the link with one encrypted PING, over these addresses and nothing else, and says how
+     * long the answer took or how far it got. Blocks for up to the two timeouts together.
+     */
+    static Probe probe(List<String> hosts, int port, PeerKey peer, String localName,
+                       int connectTimeoutMs, int readTimeoutMs) {
+        return probe(hosts, port, peer, localName, connectTimeoutMs, readTimeoutMs,
+                System::currentTimeMillis);
+    }
+
+    /** {@code clock} is this phone's, which only a test sets wrong. */
+    static Probe probe(List<String> hosts, int port, PeerKey peer, String localName,
+                       int connectTimeoutMs, int readTimeoutMs, LongSupplier clock) {
+        if (hosts.isEmpty()) return Probe.silent(null);
+        Dial dial = new Dial(hosts, port, connectTimeoutMs);
+        String connected = null;
+        try {
+            Socket s;
+            while ((s = dial.next()) != null) {
+                try (Socket open = s) {
+                    String ip = ip(open.getInetAddress());
+                    if (connected == null) connected = ip;
+                    String id = TEST_ID_PREFIX + WifiCrypto.newId();
+                    byte[] request = request(peer, id, localName, HotspotProtocol.CMD_PING,
+                            clock.getAsLong());
+                    long sent = System.nanoTime();
+                    WifiCrypto.Envelope out = ask(open, peer, id, request, readTimeoutMs);
+                    if (out == null) continue;
+                    long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent);
+                    return new Probe(ERR_CLOCK_SKEW.equals(out.payload) ? Probe.Outcome.CLOCK_SKEW
+                            : Probe.Outcome.ANSWERED, out.payload, ip, took,
+                            out.ts - clock.getAsLong());
+                } catch (IOException | GeneralSecurityException e) {
+                    // Something else answers at that address, or it dropped out.
+                }
+            }
+            return Probe.silent(connected);
+        } finally {
+            dial.close();
+        }
+    }
+
+    private static byte[] request(PeerKey peer, String id, String localName, String payload,
+                                  long nowMs) throws GeneralSecurityException {
+        return (WifiCrypto.seal(peer.key, new WifiCrypto.Envelope(id, nowMs, peer.selfMac,
+                localName, payload)) + "\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Null unless what comes back answers this very request and is from that phone. */
+    private static WifiCrypto.Envelope ask(Socket s, PeerKey peer, String id, byte[] request,
+                                           int readTimeoutMs) throws IOException {
         s.setSoTimeout(readTimeoutMs);
-        s.getOutputStream().write((WifiCrypto.seal(peer.key, new WifiCrypto.Envelope(id,
-                System.currentTimeMillis(), peer.selfMac, localName, payload)) + "\n")
-                .getBytes(StandardCharsets.UTF_8));
+        s.getOutputStream().write(request);
         s.getOutputStream().flush();
         WifiCrypto.Envelope out = WifiCrypto.open(peer.key,
                 readLine(s.getInputStream(), MAX_LINE_BYTES, readTimeoutMs));
         return out != null && out.id.equals(REPLY_ID_PREFIX + id)
-                && peer.mac.equalsIgnoreCase(out.fromMac) ? out.payload : null;
+                && peer.mac.equalsIgnoreCase(out.fromMac) ? out : null;
     }
 
     private static final class Dial implements Closeable {
