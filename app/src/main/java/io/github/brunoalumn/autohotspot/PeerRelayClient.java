@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.brunoalumn.autohotspot;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothSocket;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
+import android.provider.Settings;
+import android.util.Log;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+
+/**
+ * Sends one line to one phone and returns its answer, over Bluetooth when the phone is near and
+ * over encrypted Wi-Fi or Tailscale when it isn't. Everything here blocks; call it off the main
+ * thread.
+ */
+final class PeerRelayClient {
+    enum Route {
+        NONE, BLUETOOTH, LAN, TAILSCALE;
+
+        boolean isWifi() {
+            return this == LAN || this == TAILSCALE;
+        }
+    }
+
+    enum Problem { NONE, PERMISSION, BLUETOOTH_OFF, BAD_ADDRESS, NOT_BONDED, UNREACHABLE }
+
+    static final class Result {
+        /** What the phone answered, possibly an error, or null when nothing got through. */
+        final String reply;
+        final Route route;
+        /** Why there is no answer. */
+        final Problem problem;
+
+        Result(String reply, Route route, Problem problem) {
+            this.reply = reply;
+            this.route = route;
+            this.problem = problem;
+        }
+
+        boolean isOk() {
+            return RelayWire.isOk(reply);
+        }
+    }
+
+    enum SyncResult { SYNCED, UNSUPPORTED, UNREACHABLE }
+
+    /** Below the 10 s a broadcast receiver may stay in goAsync(). */
+    static final long PUSH_BUDGET_MS = 9_000L;
+    /** For answers that take the other phone a moment, such as sending a text. */
+    static final long ACTION_BUDGET_MS = 18_000L;
+    static final long COMMAND_BUDGET_MS = 20_000L;
+
+    private static final String TAG = "AutoHotspotRelay";
+    private static final long HEAD_START_MS = 2_000L;
+    /** Ends before SmartHostPicker stops waiting for answers. */
+    private static final long NEAR_GRACE_MS = 3_200L;
+    private static final int WIFI_CONNECT_MS = 3_000;
+    private static final long RETRY_DELAY_MS = 1_200L;
+    private static final long MIN_ATTEMPT_MS = 1_500L;
+    private static final long ROUTE_MEMORY_MS = 10 * 60_000L;
+    private static final long RESYNC_MS = 12 * 60 * 60_000L;
+    private static final long KEY_LOST_RETRY_MS = 60_000L;
+    private static final long SYNC_RETRY_MS = 30 * 60_000L;
+
+    private static final ExecutorService POOL = Executors.newCachedThreadPool();
+    private static final ScheduledExecutorService WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor();
+    /** One RFCOMM link per phone: two at once collide. */
+    private static final Map<String, ReentrantLock> LINKS = new ConcurrentHashMap<>();
+    private static final Map<String, Long> LAST_WIFI = new ConcurrentHashMap<>();
+    private static final Map<String, Long> LAST_SYNC_TRY = new ConcurrentHashMap<>();
+
+    private PeerRelayClient() {}
+
+    // ── One phone ──
+
+    /**
+     * Bluetooth first; if it hasn't answered after two seconds, Wi-Fi joins in and the first reply
+     * counts. Bluetooth keeps its attempt all along, because a sleeping phone can need longer.
+     * {@code sticky}, for calls and texts, turns the order around when Wi-Fi is how the phone was
+     * last reached, so answering a call that came in over Tailscale is quick. Otherwise a Wi-Fi
+     * reply waits a moment for Bluetooth, which alone shows that the phone is near.
+     */
+    static Result exchange(Context context, String mac, String line, boolean sticky, long budgetMs) {
+        Context app = context.getApplicationContext();
+        String key = WifiPeerStore.normalizeMac(mac);
+        BluetoothAdapter adapter = adapter(app);
+        Problem problem = bluetoothProblem(app, adapter, key);
+        if (problem == Problem.NOT_BONDED) {
+            WifiPeerStore.remove(app, key);
+            return new Result(null, Route.NONE, problem);
+        }
+        WifiPeerStore.Link link = WifiPeerStore.find(app, key);
+        boolean wifiOpen = link != null && link.isSynced() && !link.hosts().isEmpty();
+        boolean bluetoothOpen = problem == Problem.NONE;
+        Long lastWifi = LAST_WIFI.get(key);
+        boolean wifiFirst = sticky && wifiOpen && lastWifi != null
+                && System.currentTimeMillis() - lastWifi < ROUTE_MEMORY_MS;
+
+        long start = System.nanoTime();
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(budgetMs);
+        BlockingQueue<Result> finished = new LinkedBlockingQueue<>();
+        AtomicReference<BluetoothSocket> socket = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        boolean bluetoothStarted = false;
+        boolean wifiStarted = false;
+        Result overWifi = null;
+        try {
+            while (bluetoothOpen || wifiOpen || overWifi != null) {
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                if (elapsed >= budgetMs) break;
+                if (overWifi != null && (sticky || !bluetoothOpen || elapsed >= NEAR_GRACE_MS)) break;
+                if (bluetoothOpen && !bluetoothStarted
+                        && (!wifiFirst || !wifiOpen || elapsed >= HEAD_START_MS)) {
+                    bluetoothStarted = true;
+                    BluetoothDevice device = adapter.getRemoteDevice(key);
+                    POOL.execute(() -> finished.add(new Result(
+                            patientBluetooth(app, adapter, device, line, sticky, deadline, socket,
+                                    cancelled), Route.BLUETOOTH, Problem.NONE)));
+                }
+                if (wifiOpen && !wifiStarted
+                        && (wifiFirst || !bluetoothOpen || elapsed >= HEAD_START_MS)) {
+                    wifiStarted = true;
+                    POOL.execute(() -> {
+                        Result r = null;
+                        try {
+                            r = overWifi(app, link, line, deadline);
+                        } finally {
+                            finished.add(r != null ? r : new Result(null, Route.NONE, Problem.NONE));
+                        }
+                    });
+                }
+                long next = elapsed < HEAD_START_MS ? HEAD_START_MS
+                        : elapsed < NEAR_GRACE_MS ? NEAR_GRACE_MS : budgetMs;
+                Result r = finished.poll(Math.min(next, budgetMs) - elapsed + 1L, TimeUnit.MILLISECONDS);
+                if (r == null) continue;
+                if (r.route == Route.BLUETOOTH) {
+                    if (r.reply != null) return bluetoothResult(app, key, line, r.reply);
+                    bluetoothOpen = false;
+                } else {
+                    wifiOpen = false;
+                    if (r.reply != null) overWifi = r;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            cancelled.set(true);
+            closeQuietly(socket.get());
+        }
+        if (overWifi != null) return overWifi;
+        return new Result(null, Route.NONE, problem != Problem.NONE ? problem : Problem.UNREACHABLE);
+    }
+
+    private static String patientBluetooth(Context app, BluetoothAdapter adapter,
+                                           BluetoothDevice device, String line, boolean retry,
+                                           long deadline, AtomicReference<BluetoothSocket> socket,
+                                           AtomicBoolean cancelled) {
+        String reply = overBluetooth(app, adapter, device, line, deadline, socket, cancelled);
+        // Covers a collision with a link the other phone opened to this one.
+        if (reply == null && retry && !cancelled.get()
+                && msLeft(deadline) > RETRY_DELAY_MS + MIN_ATTEMPT_MS && pause(RETRY_DELAY_MS)) {
+            reply = overBluetooth(app, adapter, device, line, deadline, socket, cancelled);
+        }
+        return reply;
+    }
+
+    private static Result bluetoothResult(Context app, String mac, String line, String reply) {
+        LAST_WIFI.remove(mac);
+        syncIfNeeded(app, mac, reply.startsWith(HotspotProtocol.RESP_STATUS_PREFIX)
+                && reply.contains(HotspotProtocol.STATUS_NO_KEY));
+        return new Result(reply, Route.BLUETOOTH, Problem.NONE);
+    }
+
+    /** Null when no address answered with this phone's key. */
+    private static Result overWifi(Context app, WifiPeerStore.Link link, String line, long deadline) {
+        long left = msLeft(deadline);
+        if (left < MIN_ATTEMPT_MS) return null;
+        WifiPeerTransport.Reply reply = WifiPeerTransport.exchange(link.hosts(), link.port,
+                link.peerKey(), localName(app), line, (int) Math.min(left, WIFI_CONNECT_MS), (int) left);
+        if (reply == null) {
+            LAST_WIFI.remove(link.mac);
+            return null;
+        }
+        noteWifi(app, link.mac, reply.remoteIp);
+        return new Result(reply.payload, WifiPeerStore.isPrivateLanIp(reply.remoteIp)
+                ? Route.LAN : Route.TAILSCALE, Problem.NONE);
+    }
+
+    /** That phone was just reached, or just wrote, over Wi-Fi. */
+    static void noteWifi(Context app, String mac, String remoteIp) {
+        LAST_WIFI.put(WifiPeerStore.normalizeMac(mac), System.currentTimeMillis());
+        WifiPeerStore.noteAddress(app, mac, remoteIp);
+    }
+
+    static void noteBluetooth(String mac) {
+        LAST_WIFI.remove(WifiPeerStore.normalizeMac(mac));
+    }
+
+    private static BluetoothAdapter adapter(Context app) {
+        BluetoothManager bm = app.getSystemService(BluetoothManager.class);
+        return bm != null ? bm.getAdapter() : null;
+    }
+
+    private static Problem bluetoothProblem(Context app, BluetoothAdapter adapter, String mac) {
+        if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) return Problem.PERMISSION;
+        try {
+            if (adapter == null || !adapter.isEnabled()) return Problem.BLUETOOTH_OFF;
+            if (adapter.getRemoteDevice(mac).getBondState() == BluetoothDevice.BOND_BONDED) {
+                return Problem.NONE;
+            }
+            // While Bluetooth switches off, every phone looks unpaired.
+            return adapter.isEnabled() ? Problem.NOT_BONDED : Problem.BLUETOOTH_OFF;
+        } catch (IllegalArgumentException e) {
+            return Problem.BAD_ADDRESS;
+        } catch (SecurityException e) {
+            return Problem.PERMISSION; // Revoked just now.
+        }
+    }
+
+    /** Null when the phone couldn't be reached or closed the link without answering. */
+    @SuppressLint("MissingPermission")
+    private static String overBluetooth(Context app, BluetoothAdapter adapter, BluetoothDevice device,
+                                        String line, long deadline,
+                                        AtomicReference<BluetoothSocket> current,
+                                        AtomicBoolean cancelled) {
+        ReentrantLock link = LINKS.computeIfAbsent(device.getAddress(), a -> new ReentrantLock());
+        boolean locked = false;
+        ScheduledFuture<?> watchdog = null;
+        try {
+            // A tap waits for a status check already under way instead of colliding with it.
+            locked = link.tryLock(msLeft(deadline), TimeUnit.MILLISECONDS);
+            if (!locked || cancelled.get() || msLeft(deadline) <= 0L) return null;
+            if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                    == PackageManager.PERMISSION_GRANTED && adapter.isDiscovering()) {
+                adapter.cancelDiscovery();
+            }
+            try (BluetoothSocket socket =
+                         device.createRfcommSocketToServiceRecord(HotspotProtocol.SERVICE_UUID)) {
+                // RFCOMM never times out by itself; closing the socket unblocks connect and read.
+                watchdog = closeAfter(socket, msLeft(deadline));
+                current.set(socket);
+                // Closed by the caller once Wi-Fi was faster, unless that was a moment too early.
+                if (cancelled.get()) return null;
+                socket.connect();
+                if (cancelled.get()) return null;
+                socket.getOutputStream().write((line + "\n").getBytes(StandardCharsets.UTF_8));
+                socket.getOutputStream().flush();
+                return WifiPeerTransport.readLine(socket.getInputStream(),
+                        WifiPeerTransport.MAX_LINE_BYTES, Math.max(1L, msLeft(deadline)));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException | RuntimeException e) {
+            // Out of reach, not listening, or the permission went away. Never log the line.
+            Log.d(TAG, "Bluetooth link failed: " + e.getClass().getSimpleName());
+            return null;
+        } finally {
+            if (watchdog != null) watchdog.cancel(false);
+            if (locked) link.unlock();
+        }
+    }
+
+    static ScheduledFuture<?> closeAfter(BluetoothSocket socket, long ms) {
+        return WATCHDOG.schedule(() -> closeQuietly(socket), Math.max(0L, ms), TimeUnit.MILLISECONDS);
+    }
+
+    private static void closeQuietly(BluetoothSocket socket) {
+        if (socket == null) return;
+        try { socket.close(); } catch (Throwable ignored) {}
+    }
+
+    /** Drops the keys of phones that are no longer paired. Needs Bluetooth on to know. */
+    @SuppressLint("MissingPermission")
+    static void forgetUnpaired(Context context) {
+        Context app = context.getApplicationContext();
+        if (app.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) return;
+        try {
+            BluetoothAdapter adapter = adapter(app);
+            if (adapter == null || !adapter.isEnabled()) return;
+            Set<BluetoothDevice> bonded = adapter.getBondedDevices();
+            // Null or a switch-off meanwhile says nothing about the pairings.
+            if (bonded == null || !adapter.isEnabled()) return;
+            Set<String> macs = new HashSet<>();
+            for (BluetoothDevice d : bonded) macs.add(WifiPeerStore.normalizeMac(d.getAddress()));
+            WifiPeerStore.keepOnly(app, macs);
+        } catch (RuntimeException e) {
+            Log.d(TAG, "Pairings not read: " + e.getClass().getSimpleName());
+        }
+    }
+
+    private static long msLeft(long deadline) {
+        return TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+    }
+
+    private static boolean pause(long ms) {
+        try {
+            Thread.sleep(ms);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    // ── All phones ──
+
+    /**
+     * Runs {@code send} for every phone calls, texts and codes are shared with, in parallel.
+     * {@code onDone}, if given, runs exactly once, on any thread and within
+     * {@link #PUSH_BUDGET_MS}: use it to finish a goAsync() broadcast.
+     */
+    static void forEachTarget(Context context, Consumer<String> send, Runnable onDone) {
+        Context app = context.getApplicationContext();
+        forgetUnpaired(app);
+        List<String> targets = WifiPeerStore.relayTargets(app);
+        Runnable done = once(onDone);
+        if (targets.isEmpty()) {
+            done.run();
+            return;
+        }
+        WATCHDOG.schedule(done, PUSH_BUDGET_MS, TimeUnit.MILLISECONDS);
+        AtomicInteger left = new AtomicInteger(targets.size());
+        for (String mac : targets) {
+            POOL.execute(() -> {
+                try {
+                    send.accept(mac);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Not relayed: " + e.getClass().getSimpleName());
+                } finally {
+                    if (left.decrementAndGet() == 0) done.run();
+                }
+            });
+        }
+    }
+
+    /** Sends the same event to every phone. Its id lets each of them ignore a second copy. */
+    static void broadcast(Context context, String line, Runnable onDone) {
+        Context app = context.getApplicationContext();
+        forEachTarget(app, mac -> exchange(app, mac, line, true, PUSH_BUDGET_MS), onDone);
+    }
+
+    /** Off the main thread, for a broadcast that must finish in time whatever happens. */
+    static void runWithin(long ms, Runnable work, Runnable onDone) {
+        Runnable done = once(onDone);
+        WATCHDOG.schedule(done, ms, TimeUnit.MILLISECONDS);
+        POOL.execute(() -> {
+            try {
+                work.run();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Relay failed: " + e.getClass().getSimpleName());
+            } finally {
+                done.run();
+            }
+        });
+    }
+
+    static void execute(Runnable work) {
+        runWithin(PUSH_BUDGET_MS, work, null);
+    }
+
+    static Runnable once(Runnable r) {
+        AtomicBoolean ran = new AtomicBoolean();
+        return () -> {
+            if (r != null && ran.compareAndSet(false, true)) r.run();
+        };
+    }
+
+    // ── Address and key exchange ──
+
+    /** After any Bluetooth contact, so the Wi-Fi link sets itself up and follows new addresses. */
+    private static void syncIfNeeded(Context app, String mac, boolean keyLost) {
+        long now = System.currentTimeMillis();
+        Long tried = LAST_SYNC_TRY.get(mac);
+        if (tried != null && now - tried < (keyLost ? KEY_LOST_RETRY_MS : SYNC_RETRY_MS)) return;
+        WifiPeerStore.Link link = WifiPeerStore.find(app, mac);
+        if (!keyLost && link != null && link.isSynced() && Math.abs(now - link.syncedAtMs) < RESYNC_MS
+                && link.sentAddresses.equals(WifiPeerStore.localAddresses().signature())) return;
+        LAST_SYNC_TRY.put(mac, now);
+        POOL.execute(() -> sync(app, mac));
+    }
+
+    /** Swaps keys and addresses over Bluetooth, and only over Bluetooth. */
+    static SyncResult sync(Context context, String mac) {
+        Context app = context.getApplicationContext();
+        String key = WifiPeerStore.normalizeMac(mac);
+        LAST_SYNC_TRY.put(key, System.currentTimeMillis());
+        BluetoothAdapter adapter = adapter(app);
+        if (bluetoothProblem(app, adapter, key) != Problem.NONE) return SyncResult.UNREACHABLE;
+        WifiPeerStore.Addresses local = WifiPeerStore.localAddresses();
+        String line = WifiPeerStore.beginSync(app, key, localName(app), local);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(COMMAND_BUDGET_MS);
+        String reply = overBluetooth(app, adapter, adapter.getRemoteDevice(key), line, deadline,
+                new AtomicReference<>(), new AtomicBoolean());
+        if (reply == null) {
+            LAST_SYNC_TRY.remove(key);
+            return SyncResult.UNREACHABLE;
+        }
+        if (!WifiPeerStore.finishSync(app, key, reply, local, System.currentTimeMillis())) {
+            return SyncResult.UNSUPPORTED;
+        }
+        LanDiscovery.refreshActive();
+        return SyncResult.SYNCED;
+    }
+
+    /**
+     * Finds which phone, if any, answers at an address on this Wi-Fi. Only the right phone can
+     * read the question, and its answer proves who it is.
+     */
+    static void identify(Context context, String ip) {
+        Context app = context.getApplicationContext();
+        for (WifiPeerStore.Link link : WifiPeerStore.loadLinks(app)) {
+            if (!link.isSynced()) continue;
+            WifiPeerTransport.Reply reply = WifiPeerTransport.exchange(List.of(ip), link.port,
+                    link.peerKey(), localName(app), HotspotProtocol.CMD_PING, WIFI_CONNECT_MS,
+                    WIFI_CONNECT_MS);
+            if (reply == null) continue;
+            WifiPeerStore.noteAddress(app, link.mac, reply.remoteIp);
+            return;
+        }
+    }
+
+    /** What this phone calls itself: its Bluetooth name, as in Android's own lists. */
+    @SuppressLint("MissingPermission")
+    static String localName(Context context) {
+        String name = null;
+        try {
+            BluetoothAdapter adapter = adapter(context);
+            if (adapter != null && context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                    == PackageManager.PERMISSION_GRANTED) name = adapter.getName();
+            if (name == null || name.trim().isEmpty()) {
+                name = Settings.Global.getString(context.getContentResolver(),
+                        Settings.Global.DEVICE_NAME);
+            }
+        } catch (RuntimeException ignored) {}
+        return name == null || name.trim().isEmpty() ? Build.MODEL : name.trim();
+    }
+}

@@ -7,13 +7,19 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.provider.Telephony;
 import android.telephony.SmsMessage;
+import android.telephony.SubscriptionManager;
 import android.util.Log;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
- * Keeps the data plan in step with Vodafone's own renewal and usage texts. Off unless the user
- * turns it on. Message text is never stored, logged or sent anywhere.
+ * Keeps the data plan in step with Vodafone's own renewal and usage texts, and hands new texts to
+ * {@link SmsRelayManager} and login codes to {@link OtpForwarder}. Each is off unless the user
+ * turns it on. Message text is never stored or logged, and only goes to the user's own phones.
  */
 public final class VodafoneSmsReceiver extends BroadcastReceiver {
     private static final String TAG = "AutoHotspotSms";
@@ -46,22 +52,36 @@ public final class VodafoneSmsReceiver extends BroadcastReceiver {
                 || !Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
         boolean syncPlan = isSmsSyncEnabled(context) && DataPlanTracker.loadConfig(context).enabled;
         boolean forwardOtp = OtpForwarder.isOtpForwardEnabled(context);
-        if (!syncPlan && !forwardOtp) return;
+        boolean relayTexts = CallRelayManager.sharesFromThisPhone(context);
+        if (!syncPlan && !forwardOtp && !relayTexts) return;
         try {
             long now = System.currentTimeMillis();
-            OtpForwarder.OtpPayload otp = null;
+            List<Consumer<Runnable>> sends = new ArrayList<>();
+            boolean otpSent = false;
             for (Map.Entry<String, StringBuilder> sms : bodiesBySender(intent).entrySet()) {
+                String sender = sms.getKey();
                 String body = sms.getValue().toString();
-                if (forwardOtp && otp == null) {
-                    otp = OtpForwarder.extractOtp(sms.getKey(), body, now);
+                OtpForwarder.OtpPayload otp =
+                        forwardOtp ? OtpForwarder.extractOtp(sender, body, now) : null;
+                if (relayTexts) {
+                    SmsRelayManager.noteSim(sender, intent.getIntExtra(
+                            SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+                            SubscriptionManager.INVALID_SUBSCRIPTION_ID));
+                    // The code travels with the text, so it doesn't buzz a second time.
+                    sends.add(done -> SmsRelayManager.forwardIncoming(context, sender, body, otp, done));
+                } else if (otp != null && !otpSent) {
+                    otpSent = true;
+                    sends.add(done -> OtpForwarder.forwardToSavedPeers(context, otp, done));
                 }
-                if (syncPlan) {
-                    apply(context, VodafoneSmsParser.parse(sms.getKey(), body), now);
-                }
+                if (syncPlan) apply(context, VodafoneSmsParser.parse(sender, body), now);
             }
-            if (otp != null) {
+            if (!sends.isEmpty()) {
                 PendingResult pending = goAsync();
-                OtpForwarder.forwardToSavedPeers(context, otp, pending::finish);
+                AtomicInteger left = new AtomicInteger(sends.size());
+                Runnable done = () -> {
+                    if (left.decrementAndGet() == 0) pending.finish();
+                };
+                for (Consumer<Runnable> send : sends) send.accept(done);
             }
         } catch (RuntimeException e) {
             // Malformed messages must not crash the app. The exception class alone: its message

@@ -220,7 +220,9 @@ final class HostGuardrailManager {
         for (HotspotPeerStore.Peer peer : peers) {
             HotspotProtocol.HostStatus status =
                     HotspotPeerStore.loadPeerStatus(context, peer.btAddress);
-            if (PeerUiModel.isLive(status, true, now)) fresh.put(peer.btAddress, status);
+            // Only suggest phones that are near: one answering over Tailscale can be anywhere.
+            if (PeerUiModel.isLive(status, true, now) && (peer == active
+                    || HotspotClient.routeOf(peer.btAddress) == PeerRelayClient.Route.BLUETOOTH)) fresh.put(peer.btAddress, status);
         }
         SwitchSuggestion suggestion = evaluateSwitchSuggestion(
                 active, fresh.get(active.btAddress), peers, fresh,

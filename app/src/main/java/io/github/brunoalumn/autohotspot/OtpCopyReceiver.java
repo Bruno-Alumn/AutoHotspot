@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -9,13 +10,23 @@ import android.content.Intent;
 import android.os.PersistableBundle;
 import android.widget.Toast;
 
-/** Handles "Copy 123456" on the notification posted by {@link OtpForwarder}. */
+/** Handles "Copy 123456" on a code by itself or on a relayed text that contains one. */
 public final class OtpCopyReceiver extends BroadcastReceiver {
     static final String ACTION_COPY_OTP = "io.github.brunoalumn.autohotspot.action.COPY_OTP";
     static final String EXTRA_CODE = "otp_code";
 
     /** ClipDescription.EXTRA_IS_SENSITIVE, which needs API 33. Older versions ignore it. */
     private static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
+
+    static PendingIntent copyIntent(Context context, String code) {
+        // The code is part of the identity: several texts with a code can be on screen at once.
+        return PendingIntent.getBroadcast(context, OtpForwarder.NOTIF_OTP_ID,
+                new Intent(context, OtpCopyReceiver.class)
+                        .setAction(ACTION_COPY_OTP)
+                        .setIdentifier(code)
+                        .putExtra(EXTRA_CODE, code),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
 
     @Override
     public void onReceive(Context context, Intent intent) {

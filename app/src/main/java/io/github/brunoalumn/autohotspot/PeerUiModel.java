@@ -28,8 +28,10 @@ final class PeerUiModel {
         String address = "";
         String name = "";
         HotspotProtocol.HostStatus status;
-        /** The latest Bluetooth poll or command reached this phone. */
+        /** The latest poll or command reached this phone. */
         boolean reachable;
+        /** How it was reached. */
+        PeerRelayClient.Route route = PeerRelayClient.Route.BLUETOOTH;
         boolean checking;
         /** Command in flight to this phone, or null. */
         String busyCommand;
@@ -68,7 +70,7 @@ final class PeerUiModel {
     final String netType;
     /** 0..4 while live, else -1. */
     final int signalBars;
-    /** "Live", "Last seen 5m ago"…, whatever else is going on with this phone. */
+    /** "Live", "At home · Wi-Fi", "Last seen 5m ago"…, whatever else is going on with this phone. */
     final String presenceText;
     final String signalQuality;
     final boolean busy;
@@ -99,7 +101,7 @@ final class PeerUiModel {
         if (in.checking) {
             presenceText = "Checking…";
         } else if (live) {
-            presenceText = "Live";
+            presenceText = liveLabel(in.route);
         } else if (s != null) {
             presenceText = s.updatedAtMs > 0L
                     ? "Last seen " + ago(nowMs - s.updatedAtMs) : "Not nearby";
@@ -186,7 +188,8 @@ final class PeerUiModel {
         if (isWakeActive(in.lastWakeMs, nowMs)) return 1e9;
         HotspotProtocol.HostStatus s = in.status;
         if (!isLive(s, in.reachable, nowMs)) return 0.0;
-        double score = 1e8;
+        // A hotspot is no use from another building, so phones near enough for Bluetooth win.
+        double score = in.route.isWifi() ? 1e7 : 1e8;
         if (s.batteryPct >= 0 && s.batteryPct < LOW_BATTERY_PCT && !s.charging) score -= 2e7;
         if (s.hasLivePlanData()) {
             if (dataTone(s.remainingGb, s.totalGb) == Tone.CRITICAL) score -= 4e7;
@@ -220,6 +223,12 @@ final class PeerUiModel {
     static boolean hasRenewedSince(HotspotProtocol.HostStatus status, long nowMs) {
         return status.daysLeft > 0 && status.updatedAtMs > 0L
                 && adjustedDaysLeft(status, nowMs) == 0;
+    }
+
+    /** Out of Bluetooth range, but still answering. */
+    static String liveLabel(PeerRelayClient.Route route) {
+        return route == PeerRelayClient.Route.LAN ? "At home · Wi-Fi"
+                : route == PeerRelayClient.Route.TAILSCALE ? "Live · Tailscale" : "Live";
     }
 
     static String busyLabel(String command) {

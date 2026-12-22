@@ -291,6 +291,33 @@ public final class PeerUiModelTest {
         assertNull(UiPrefs.pendingRelease(ctx, "1.7.0"));
     }
 
+    @Test
+    public void saysHowAPhoneOutOfBluetoothRangeAnswers() {
+        PeerUiModel.Input in = live(64.2, 150, 17);
+        assertEquals("Live", model(in).presenceText);
+        in.route = PeerRelayClient.Route.LAN;
+        assertEquals("At home · Wi-Fi", model(in).presenceText);
+        assertEquals("81%", model(in).batteryText);
+        assertEquals("64.2", model(in).gbValue);
+        assertEquals(PeerUiModel.Connection.LIVE, model(in).connection);
+        in.route = PeerRelayClient.Route.TAILSCALE;
+        assertEquals("Live · Tailscale", model(in).presenceText);
+        in.reachable = false;
+        assertEquals("Last seen just now", model(in).presenceText);
+    }
+
+    @Test
+    public void recommendsANearbyPhoneOverABetterOneAtHome() {
+        PeerUiModel.Input home = live(140, 150, 20);
+        home.address = "HOME";
+        home.route = PeerRelayClient.Route.TAILSCALE;
+        PeerUiModel.Input near = live(5, 150, 20);
+        near.address = "NEAR";
+        assertEquals("NEAR", PeerUiModel.recommendedAddress(java.util.List.of(home, near), NOW));
+        near.reachable = false;
+        assertEquals("HOME", PeerUiModel.recommendedAddress(java.util.List.of(home, near), NOW));
+    }
+
     // ── Helpers ──
 
     private static PeerUiModel.Input input() {

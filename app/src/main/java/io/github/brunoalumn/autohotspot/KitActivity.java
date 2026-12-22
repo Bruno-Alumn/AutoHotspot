@@ -67,6 +67,13 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     static final int REQ_SMS_OTP = 2003;
     /** Asked by a button for one permission; a prompt Android won't show leads to App info. */
     static final int REQ_ONE = 2004;
+    static final int REQ_RELAY = 2005;
+
+    /** What a phone needs to share its calls and texts, and to answer them from elsewhere. */
+    private static final String[] RELAY_PERMISSIONS = {
+            Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALL_LOG,
+            Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS, Manifest.permission.READ_CONTACTS};
 
     static final String SAMSUNG_ROUTINES_PKG = "com.samsung.android.app.routines";
     static final int BAR_DP = 56;
@@ -117,6 +124,9 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
 
     /** The user answered for one of the REQ_SMS_ requests. */
     void onSmsPermission(int requestCode, boolean granted) {}
+
+    /** The user answered {@link #requestRelay()}, possibly allowing only some of it. */
+    void onRelayPermission() {}
 
     // ── Lifecycle ──
 
@@ -471,6 +481,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         }
         // Notifications are needed for Sender triggers, OTP copy alerts, and multi-phone switch/battery nudges.
         boolean needsNotifs = isSender() || OtpForwarder.isOtpForwardEnabled(this)
+                || CallRelayManager.isRelayEnabled(this)
                 || HotspotPeerStore.loadPeers(this).size() > 1;
         if (Build.VERSION.SDK_INT >= 33 && needsNotifs
                 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -504,6 +515,32 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
 
     final void requestSms(int requestCode) {
         request(requestCode, List.of(Manifest.permission.RECEIVE_SMS));
+    }
+
+    final boolean allGranted(String... permissions) {
+        for (String p : permissions) if (!granted(p)) return false;
+        return true;
+    }
+
+    /** From a button about exactly these permissions. */
+    final void requestThese(String... permissions) {
+        List<String> needed = new ArrayList<>();
+        for (String p : permissions) if (!granted(p)) needed.add(p);
+        if (!needed.isEmpty()) request(REQ_ONE, needed);
+    }
+
+    /**
+     * Asks for what sharing calls and texts still lacks, leaving out what Android won't ask about
+     * any more. False when there is nothing left to ask, so no answer will come.
+     */
+    final boolean requestRelay() {
+        List<String> needed = new ArrayList<>();
+        for (String p : RELAY_PERMISSIONS) {
+            if (!granted(p) && !blockedPermissions.contains(p)) needed.add(p);
+        }
+        if (needed.isEmpty()) return false;
+        request(REQ_RELAY, needed);
+        return true;
     }
 
     private void request(int requestCode, List<String> permissions) {
@@ -545,9 +582,12 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         startHostServiceIfAllowed();
         if (requestCode == REQ_SMS_VODAFONE || requestCode == REQ_SMS_OTP) {
             onSmsPermission(requestCode, allGranted);
+        } else if (requestCode == REQ_RELAY) {
+            onRelayPermission();
         }
         refresh();
-        if (requestCode != REQ_PERMS && blocked) openAppInfo();
+        // Sharing works with part of its permissions; Settings shows what is missing.
+        if (requestCode != REQ_PERMS && requestCode != REQ_RELAY && blocked) openAppInfo();
     }
 
     // ── System screens ──

@@ -250,6 +250,7 @@ final class PeerSession {
                 if (in.status != null) STATUSES.put(key, in.status);
             }
             in.reachable = REACHABLE.contains(key);
+            in.route = HotspotClient.routeOf(key);
             in.checking = CHECKING.contains(key);
             in.busyCommand = key.equals(busyAddress) ? busyCommand : null;
             in.actionsLocked = busyCommand != null;
@@ -275,6 +276,7 @@ final class PeerSession {
         REACHABLE.remove(btAddress);
         MESSAGES.remove(btAddress);
         HotspotPeerStore.clearPeerStatus(context, btAddress);
+        WifiPeerStore.remove(context, btAddress);
     }
 
     private static boolean isSaved(Context context, String btAddress) {

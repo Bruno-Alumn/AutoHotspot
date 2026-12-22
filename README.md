@@ -53,8 +53,14 @@ between different brands with no root, no cloud relay and no carrier add-on.
 **Extras over the same offline link**
 
 - Ring a paired phone at full alarm volume over Bluetooth when it is buried in a bag or couch, even on silent.
-- Optional SMS sync for Vodafone ES prepaid renewal and balance alerts, and optional offline Bluetooth forwarding for SMS login codes.
+- Optional SMS sync for Vodafone ES prepaid renewal and balance alerts, and optional forwarding for SMS login codes.
 - Optional alerts when a paired phone finishes charging to your target percentage or drops below your low-battery limit.
+
+**Calls and texts from your other phone**
+
+- Optional, off by default: see who is calling a paired phone and answer, answer on speaker, decline, or decline with a text from the phone in your hand. Audio stays on the phone that is ringing.
+- Read that phone's texts and reply from the notification; replies go out as real SMS from its number.
+- Works over Bluetooth nearby, and over an encrypted link on your home Wi-Fi or Tailscale when the phone is out of range.
 
 ## Install
 
@@ -80,7 +86,8 @@ AutoHotspot runs on Android 12 or later, requires no root, and checks GitHub Rel
 | Tap **Connect best phone** | Polls all paired phones and wakes the highest-scoring one |
 | Tap the **Auto Hotspot** Quick Settings tile | Opens the phone picker, or wakes the best phone directly if set in **Settings › Connecting** |
 | Tap **⋮** on a phone card | Turn off the hotspot, set a turn-off timer, ring the phone, edit details or remove it |
-| Tap **Settings** in the top bar | Open **Settings** for role switching, limits, alerts, Vodafone SMS sync, SMS login codes, permissions and updates |
+| Turn on **Settings › Calls & texts › Share calls & texts** on both phones | Shows the Sender's calls and texts on the Receiver, with answer and reply buttons |
+| Tap **Settings** in the top bar | Open **Settings** for role switching, limits, alerts, Vodafone SMS sync, calls and texts, permissions and updates |
 
 Everything beyond daily connecting lives in **Settings** so the home screen stays focused on your phones.
 
@@ -120,16 +127,40 @@ Join the hotspot Wi-Fi network manually once on the receiving phone and make sur
 Make sure both phones are paired in Android Bluetooth settings, Bluetooth is turned on, and **Nearby devices** is allowed in **Settings › Access**.
 </details>
 
+<details>
+<summary><strong>Calls or texts only arrive when the phones are close</strong></summary>
+
+Open **Settings › Calls & texts › Wi-Fi / Tailscale link** while the phones are close and tap **Sync now over Bluetooth**. Away from home, both phones need Tailscale connected. Both clocks must be within two minutes of each other, so keep automatic date and time on.
+</details>
+
+<details>
+<summary><strong>Nothing from the Sender shows up on the other phone</strong></summary>
+
+After the first sync, open **Settings** on the Sender and answer **Share with…?** for that phone. Until you do, it gets no calls, texts or codes.
+</details>
+
 ## Privacy
 
 AutoHotspot has no accounts, analytics or telemetry, and never sends your
-device names, balances, battery readings or SMS messages off your devices.
-Bluetooth links run directly between phones you pair, and SMS parsing for
-Vodafone alerts and login codes happens only on-device when you turn those
+device names, balances, battery readings, calls or SMS messages to anyone but
+your own phones. Links run directly between phones you pair, and SMS parsing
+for Vodafone alerts and login codes happens only on-device when you turn those
 switches on.
 
-The only network request AutoHotspot makes is to `api.github.com` and
-`github.com` when you check for or download an app update from this repository.
+When Bluetooth is out of range, phones that have synced talk over your Wi-Fi or
+Tailscale on TCP port 47831. Every message is sealed with AES-256-GCM, using a
+key the two phones agree on over their Bluetooth bond, and anything else is
+dropped unanswered. While it listens, the app announces an unnamed
+`_autohotspot._tcp` service on the local network so your phones can find each
+other.
+
+With **Share calls & texts** or login codes on, a Sender shares only with phones
+you added on it or said yes to: when another phone syncs, **Settings** asks
+first. Change your mind for one phone in **Wi-Fi / Tailscale link**. Forgetting a
+phone there or unpairing it in Android's Bluetooth settings deletes its key.
+
+The only internet service AutoHotspot contacts is `api.github.com` and
+`github.com`, when you check for or download an app update from this repository.
 
 ### Permissions
 
@@ -140,9 +171,12 @@ The only network request AutoHotspot makes is to `api.github.com` and
 | **Wi-Fi & network state** (`ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE`) | Checks whether your phone joined Wi-Fi after waking a hotspot, detects unmetered Wi-Fi, and turns off the hotspot when you join another network. |
 | **Usage Access** (`PACKAGE_USAGE_STATS`, optional) | Reads cellular and tethered mobile data counters on the hotspot phone to calculate remaining GB and the 7-day burn chart. |
 | **Basic phone state** (`READ_BASIC_PHONE_STATE`, optional) | Reads the cellular network type (5G or LTE) and signal bar count on the hotspot phone. |
-| **Receive SMS** (`RECEIVE_SMS`, optional) | Off by default. Reads incoming SMS on the hotspot phone only when you enable Vodafone balance sync or offline SMS login-code forwarding. Message bodies are never stored or logged. |
+| **SMS** (`RECEIVE_SMS`, `SEND_SMS`, optional) | Off by default. Reads incoming SMS on the hotspot phone only when you enable Vodafone balance sync, login codes or **Share calls & texts**, and sends the replies you type on another phone. Message bodies are never stored or logged. |
+| **Phone, call log & contacts** (`READ_PHONE_STATE`, `READ_CALL_LOG`, `ANSWER_PHONE_CALLS`, `READ_CONTACTS`, optional) | Asked only on a Sender with **Share calls & texts** on. Notices a ringing call and its number, answers or declines it on request, and shows the contact's name. After a call it checks whether Android logged it as missed or rejected; nothing else in your call history is read. |
+| **Audio settings** (`MODIFY_AUDIO_SETTINGS`) | Switches the speaker on when you answer remotely with **Speaker**. |
+| **Local discovery** (`CHANGE_WIFI_MULTICAST_STATE`) | Lets your phones find each other on the same Wi-Fi. |
 | **Internet & install packages** (`INTERNET`, `REQUEST_INSTALL_PACKAGES`) | Checks GitHub Releases for newer versions and lets you install a downloaded APK update inside the app. |
-| **Run at startup** (`RECEIVE_BOOT_COMPLETED`) | Restarts the Bluetooth listener after a reboot when **Remote wake** is turned on. |
+| **Run at startup** (`RECEIVE_BOOT_COMPLETED`) | Restarts the listener after a reboot when **Remote wake**, login codes or **Share calls & texts** is on. |
 
 ## Contribute
 
@@ -185,8 +219,8 @@ cd mac-companion && ./build.sh
    ┌────────────────────────┐               ┌──────────────────────────────┐
    │ AutoHotspot (Client)   │  BT RFCOMM    │ HotspotHostService           │
    │  Home / QS Tile        │◄─────────────►│  HOTSPOT_ON / OFF            │
-   │  Widget / Smart Pick   │  1:1 unicast  │  STATUS (GB, 5G/LTE, bat)    │
-   │  Auto-Off / Join watch │  UUID socket  │  RING / OTP forward          │
+   │  Widget / Smart Pick   │  or AES-GCM   │  STATUS (GB, 5G/LTE, bat)    │
+   │  Calls / Texts / Codes │  TCP :47831   │  RING / OTP / CALL_* / SMS_* │
    └────────────────────────┘               └──────────────┬───────────────┘
                                                            │ notification
                                                            ▼
@@ -200,6 +234,12 @@ without root, the host posts a targeted local notification when it receives
 automation rule) watches for that notification and toggles the system hotspot.
 Each RFCOMM socket connects directly to one bonded Bluetooth MAC address using
 UUID `e9d4f2a0-7b1c-4a3e-9f5d-2c8b1e4a6d90`.
+
+Both links feed one command handler. Over TCP each line is
+`AHW1:<base64(iv | ciphertext | tag)>`, holding a JSON envelope with an id, a
+timestamp and the sender. Frames more than two minutes off or seen before are
+dropped, and events carry their own id so a text sent over both links is
+handled once.
 
 </details>
 

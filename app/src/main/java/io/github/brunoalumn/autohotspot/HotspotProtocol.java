@@ -26,6 +26,8 @@ final class HotspotProtocol {
     static final String RESP_PONG_PREFIX = "PONG:";
     static final String RESP_STATUS_PREFIX = "STATUS:";
     static final String RESP_ERR_PREFIX = "ERR:";
+    /** In a STATUS reply when this phone holds no Wi-Fi key for the one asking. */
+    static final String STATUS_NO_KEY = "\"nokey\":true";
 
     /** Assumed when a phone running v1.5 or older doesn't send the optional "cyc" key. */
     static final int DEFAULT_CYCLE_DAYS = 28;
