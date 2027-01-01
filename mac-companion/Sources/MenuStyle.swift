@@ -179,7 +179,7 @@ enum MenuStyle {
     }
 
     private static func batterySymbol(_ percent: Int) -> String {
-        if #available(macOS 13.0, *) {
+        if #available(macOS 14.0, *) {
             switch percent {
             case ..<13: return "battery.0percent"
             case ..<38: return "battery.25percent"
@@ -188,6 +188,12 @@ enum MenuStyle {
             default: return "battery.100percent"
             }
         }
-        return percent < 13 ? "battery.0" : percent < 60 ? "battery.25" : "battery.100"
+        switch percent {
+        case ..<13: return "battery.0"
+        case ..<38: return "battery.25"
+        case ..<63: return "battery.50"
+        case ..<88: return "battery.75"
+        default: return "battery.100"
+        }
     }
 }

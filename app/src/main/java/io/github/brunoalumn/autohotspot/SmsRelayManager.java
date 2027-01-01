@@ -219,7 +219,7 @@ final class SmsRelayManager {
     }
 
     static String dialable(String number) {
-        return number == null ? "" : number.replaceAll("[\\s().-]", "");
+        return number == null ? "" : number.replaceAll("[\\s\\u00A0\\u2007\\u202F().-]+", "");
     }
 
     static int notificationId(String hostMac, String number) {
@@ -229,7 +229,7 @@ final class SmsRelayManager {
     /** What went wrong on {@code host}, or on the way there when {@code reply} is null. */
     static String describeError(String host, String reply) {
         if (reply == null) return "Couldn't reach " + host;
-        switch (reply) {
+        switch (reply.trim()) {
             case "ERR:NO_SMS_PERM":
                 return "Allow SMS in AutoHotspot on " + host;
             case "ERR:NO_CALL_PERM":
@@ -274,6 +274,7 @@ final class SmsRelayManager {
             if (r.reply == null || r.isOk() || otpLine.isEmpty()) return;
             long left = PeerRelayClient.PUSH_BUDGET_MS
                     - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (left <= 0L) return;
             PeerRelayClient.exchange(app, mac, otpLine, true, left);
         };
     }
@@ -296,11 +297,18 @@ final class SmsRelayManager {
                 != PackageManager.PERMISSION_GRANTED) return ERR_NO_SMS_PERM;
         SmsManager manager = app.getSystemService(SmsManager.class);
         if (manager == null) return ERR_SMS_FAILED;
-        int sim = simFor(sms.to);
-        if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
+        ArrayList<String> parts;
+        try {
+            int sim = simFor(sms.to);
+            if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
+            parts = manager.divideMessage(sms.body);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
+            return ERR_SMS_FAILED;
+        }
+        if (parts == null || parts.isEmpty()) return ERR_SMS_FAILED;
 
         String action = ACTION_SENT + "." + WifiCrypto.newId();
-        ArrayList<String> parts = manager.divideMessage(sms.body);
         CountDownLatch pending = new CountDownLatch(parts.size());
         AtomicBoolean failed = new AtomicBoolean();
         BroadcastReceiver onSent = new BroadcastReceiver() {
@@ -327,7 +335,9 @@ final class SmsRelayManager {
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         } finally {
-            app.unregisterReceiver(onSent);
+            try {
+                app.unregisterReceiver(onSent);
+            } catch (IllegalArgumentException ignored) {}
         }
         return failed.get() ? ERR_SMS_FAILED : null;
     }

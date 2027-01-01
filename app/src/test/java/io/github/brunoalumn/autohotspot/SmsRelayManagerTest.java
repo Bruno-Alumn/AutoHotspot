@@ -100,13 +100,15 @@ public final class SmsRelayManagerTest {
 
     @Test
     public void offersReplyOnlyWhereATextCanGo() {
-        for (String ok : new String[] {"+34600111222", "600 111 222", "(600) 111-222", "22123"}) {
+        for (String ok : new String[] {"+34600111222", "600 111 222", "(600) 111-222", "22123",
+                "+34\u00A0600\u202F111\u00A0222"}) {
             assertTrue(ok, SmsRelayManager.isTextable(ok));
         }
         for (String no : new String[] {null, "", "BBVA", "12", "+", "1234567890123456"}) {
             assertFalse(no, SmsRelayManager.isTextable(no));
         }
         assertEquals("+34600111222", SmsRelayManager.dialable("+34 (600) 111-222"));
+        assertEquals("+34600111222", SmsRelayManager.dialable("+34\u00A0600\u202F111\u00A0222"));
     }
 
     @Test
@@ -164,7 +166,7 @@ public final class SmsRelayManagerTest {
         assertEquals("Share calls & texts is off on S24",
                 SmsRelayManager.describeError("S24", CallRelayManager.ERR_RELAY_OFF));
         assertEquals("S24 couldn't send the text",
-                SmsRelayManager.describeError("S24", SmsRelayManager.ERR_SMS_FAILED));
+                SmsRelayManager.describeError("S24", SmsRelayManager.ERR_SMS_FAILED + "\r\n"));
         assertEquals("S24 couldn't do that", SmsRelayManager.describeError("S24", "ERR:X"));
     }
 }

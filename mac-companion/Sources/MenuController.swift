@@ -12,6 +12,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         var note: String?
         var noteIsError = false
         var lastCheck: Date?
+        var lastAnsweredAt: Date?
         var isChecking = false
         var isStale = false
     }
@@ -31,7 +32,8 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     /// One run of Connect Best Phone, from the click until a phone is chosen.
     private struct PickRun {
-        let startedAt: Date
+        let id = UUID()
+        let startedUptime: TimeInterval
         /// Phones that have answered or failed, and whether they are near enough to join.
         var answered: [String: Bool] = [:]
         /// Phones worth waiting for: near last time, or never asked.
@@ -114,10 +116,17 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         render()
     }
 
+    deinit {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        offTimers.values.forEach { $0.invalidate() }
+        countdown?.invalidate()
+        readoutTimer?.invalidate()
+    }
+
     func start() {
+        guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = "autohotspot_menubar"
-        item.isVisible = true
         item.menu = menu
         item.button?.imagePosition = .imageLeading
         statusItem = item
@@ -195,6 +204,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private func statusFinished(_ phone: Phone, _ result: DeliveryResult) {
         var state = states[phone.address] ?? PhoneState()
         state.isChecking = false
+        state.lastAnsweredAt = Date()
         state.isStale = true
         state.route = .none
         switch result {
@@ -302,7 +312,10 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         guard let address = sender.representedObject as? String else { return }
         if store.isPinned(address) {
             cancelOffTimer(for: address)
+            courier.cancelAll(for: address)
+            states[address] = nil
             store.unpin(address)
+            courier.lookAround()
         } else {
             let phone = Phone(address: address, name: sender.title)
             store.pin(phone)
@@ -318,19 +331,20 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         let phones = store.pinned
         guard pick == nil, !phones.isEmpty else { return }
         let now = Date()
-        var run = PickRun(startedAt: now)
+        var run = PickRun(startedUptime: ProcessInfo.processInfo.systemUptime)
         var toAsk: [Phone] = []
         for phone in phones {
             let state = states[phone.address] ?? PhoneState()
             let isNear = !state.isStale && state.route == .bluetooth
-            if let last = state.lastCheck, !state.isChecking,
-               now.timeIntervalSince(last) < Self.pickReuse {
+            if let answered = state.lastAnsweredAt, !state.isChecking,
+               now.timeIntervalSince(answered) < Self.pickReuse {
                 run.answered[phone.address] = isNear
                 continue
             }
-            if state.lastCheck == nil || isNear { run.nearbyBefore.insert(phone.address) }
+            if state.lastAnsweredAt == nil || isNear { run.nearbyBefore.insert(phone.address) }
             toAsk.append(phone)
         }
+        let runId = run.id
         pick = run
         showBusy("Finding the best phone")
         // Bluetooth asks one phone at a time, so the ones that were near go first.
@@ -339,7 +353,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         nearFirst.forEach(checkStatus)
         for delay in [SmartPick.gatherWindow, SmartPick.gatherLimit] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.05) { [weak self] in
-                guard let self, self.pick?.startedAt == now else { return }
+                guard let self, self.pick?.id == runId else { return }
                 self.choosePickIfReady()
             }
         }
@@ -352,7 +366,8 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         let phones = store.pinned
         let waiting = phones.filter { run.answered[$0.address] == nil }
         guard SmartPick.gatherIsDone(
-            elapsed: Date().timeIntervalSince(run.startedAt), allAnswered: waiting.isEmpty,
+            elapsed: max(0, ProcessInfo.processInfo.systemUptime - run.startedUptime),
+            allAnswered: waiting.isEmpty,
             waitingOnNearby: waiting.contains { run.nearbyBefore.contains($0.address) }) else {
             return
         }
@@ -383,7 +398,8 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private func likelyBest(_ phones: [Phone], now: Date) -> SmartPick.Pick? {
         let candidates = phones.map { phone -> SmartPick.Candidate in
             let state = states[phone.address] ?? PhoneState()
-            let isRecent = now.timeIntervalSince(state.lastCheck ?? .distantPast) < liveWindow
+            let updatedAt = state.status?.updatedAt ?? .distantPast
+            let isRecent = now.timeIntervalSince(updatedAt) < liveWindow
             return SmartPick.Candidate(
                 address: phone.address, name: phone.name, status: state.status,
                 live: isRecent && !state.isStale && state.route == .bluetooth)
@@ -408,12 +424,12 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     }
 
     /// Picks saved timers up again after a relaunch or a sleep, unless they are long overdue.
-    private func restoreOffTimers() {
+    private func restoreOffTimers(minDelay: TimeInterval = 0) {
         let nowMs = Clock.nowMs()
         for (address, fireAtMs) in store.offTimers {
             if store.isPinned(address),
                OffTimer.restoreDelayMs(fireAtMs: fireAtMs, nowMs: nowMs) != nil {
-                armOffTimer(for: address, fireAtMs: fireAtMs)
+                armOffTimer(for: address, fireAtMs: fireAtMs, minDelay: minDelay)
             } else {
                 cancelOffTimer(for: address)
             }
@@ -425,18 +441,23 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     /// long as that was. They are set again from the saved times, once Bluetooth and the network
     /// have had a moment to come back.
     @objc private func didWake() {
+        // Drop timers that went stale during sleep immediately, and hold slightly overdue ones
+        // until Bluetooth and Wi-Fi have had a moment to come back.
+        restoreOffTimers(minDelay: Self.settleAfterWake)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleAfterWake) { [weak self] in
             guard let self else { return }
-            self.restoreOffTimers()
+            self.courier.lookAround(again: true)
             self.refreshForReadout()
             self.updater.checkIfDue()
         }
     }
 
-    private func armOffTimer(for address: String, fireAtMs: Int64) {
+    private func armOffTimer(for address: String, fireAtMs: Int64, minDelay: TimeInterval = 0) {
         offTimers[address]?.invalidate()
-        let timer = Timer(fire: Date(timeIntervalSince1970: Double(fireAtMs) / 1000), interval: 0,
-                          repeats: false) { [weak self] _ in self?.offTimerFired(address) }
+        let remaining = Double(OffTimer.remainingMs(fireAtMs: fireAtMs, nowMs: Clock.nowMs())) / 1000
+        let timer = Timer(timeInterval: max(minDelay, remaining), repeats: false) {
+            [weak self] _ in self?.offTimerFired(address)
+        }
         RunLoop.main.add(timer, forMode: .common)
         offTimers[address] = timer
         if countdown == nil {
@@ -456,7 +477,13 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     }
 
     private func offTimerFired(_ address: String) {
+        let fireAtMs = store.offTimers[address]
         cancelOffTimer(for: address)
+        if let fireAtMs,
+           OffTimer.restoreDelayMs(fireAtMs: fireAtMs, nowMs: Clock.nowMs()) == nil {
+            render()
+            return
+        }
         if let phone = store.pinned.first(where: { $0.address == address }) {
             send(.off, to: phone, because: "Timer")
         }
@@ -505,7 +532,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         guard let phone = phone(for: sender) else { return }
         setNote("Syncing over Bluetooth…", for: phone.address)
         showBusy("Syncing with \(phone.name)")
-        courier.sync(phone.address) { [weak self] synced in
+        courier.sync(phone.address, priority: .user) { [weak self] synced in
             self?.report(synced
                 ? "Linked. It can now be reached over Wi-Fi or Tailscale."
                 : "Couldn't sync. Keep it near, with AutoHotspot 1.9 or later.",

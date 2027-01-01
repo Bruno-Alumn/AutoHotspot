@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Lightweight listener for Host Mode (e.g. Z Flip5 / S24 Ultra) and for calls, texts and codes
@@ -72,8 +73,11 @@ public final class HotspotHostService extends Service {
     private static final EventDedupe EVENTS = new EventDedupe();
     private static WifiCrypto.ReplayGuard replays;
     private static final long NETWORK_SETTLE_MS = 2_000L;
+    private static final long TRIGGER_TIMEOUT_MS = 3_500L;
     /** Between asking Android for this service and Android delivering the start. */
-    private static volatile boolean startPending;
+    private static final AtomicInteger PENDING_STARTS = new AtomicInteger();
+    private static Handler triggerHandler;
+    private static Runnable cancelTrigger;
 
     static boolean shouldListen(Context context) {
         return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context)
@@ -81,20 +85,25 @@ public final class HotspotHostService extends Service {
     }
 
     static void start(Context context) {
-        Intent i = new Intent(context, HotspotHostService.class);
-        context.startForegroundService(i);
-        startPending = true;
+        PENDING_STARTS.incrementAndGet();
+        try {
+            context.startForegroundService(new Intent(context, HotspotHostService.class));
+        } catch (RuntimeException e) {
+            PENDING_STARTS.updateAndGet(n -> Math.max(0, n - 1));
+            throw e;
+        }
     }
 
     static void stop(Context context) {
         // Android ends the app when a service it was asked to bring to the foreground is stopped
         // before it got there. The start that is on its way finds nothing to listen for and stops
         // the service itself.
-        if (startPending) return;
+        if (PENDING_STARTS.get() > 0) return;
         context.stopService(new Intent(context, HotspotHostService.class));
     }
 
-    static void postTriggerNotification(Context context, String command, String senderName) {
+    static synchronized void postTriggerNotification(Context context, String command,
+                                                     String senderName) {
         ensureChannels(context);
         NotificationManager nm = context.getSystemService(NotificationManager.class);
         if (nm == null) return;
@@ -105,12 +114,16 @@ public final class HotspotHostService extends Service {
                 .setSmallIcon(R.drawable.ic_hotspot_tile)
                 .setContentTitle("AutoHotspot")
                 .setContentText(label)
+                .setTimeoutAfter(TRIGGER_TIMEOUT_MS)
                 .setAutoCancel(true)
                 .build();
+        if (triggerHandler == null) triggerHandler = new Handler(Looper.getMainLooper());
+        if (cancelTrigger != null) triggerHandler.removeCallbacks(cancelTrigger);
         nm.notify(NOTIF_TRIGGER_ID, n);
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+        cancelTrigger = () -> {
             try { nm.cancel(NOTIF_TRIGGER_ID); } catch (Throwable ignored) {}
-        }, 3500L);
+        };
+        triggerHandler.postDelayed(cancelTrigger, TRIGGER_TIMEOUT_MS);
     }
 
     private static void ensureChannels(Context context) {
@@ -162,14 +175,15 @@ public final class HotspotHostService extends Service {
             // background. Listening for as long as Android allows beats ending the app.
             Log.w(TAG, "Not in the foreground: " + e.getClass().getSimpleName());
         }
-        startPending = false;
-        if (!wanted) {
+        int remainingStarts = PENDING_STARTS.updateAndGet(n -> Math.max(0, n - 1));
+        if (!wanted && remainingStarts == 0) {
             // Switched off while this start was on its way. Only now may the service stop: Android
             // ends the app if a service it was asked to bring to the foreground never gets there.
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (!wanted) return START_NOT_STICKY;
         startAcceptLoop();
         startWifi();
         return START_STICKY;
@@ -297,18 +311,25 @@ public final class HotspotHostService extends Service {
     }
 
     private void stopWifi() {
-        if (bondReceiver != null) unregisterReceiver(bondReceiver);
-        bondReceiver = null;
+        if (bondReceiver != null) {
+            try {
+                unregisterReceiver(bondReceiver);
+            } catch (IllegalArgumentException ignored) {}
+            bondReceiver = null;
+        }
         if (networkCallback != null) {
             try {
-                getSystemService(ConnectivityManager.class)
-                        .unregisterNetworkCallback(networkCallback);
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
             } catch (RuntimeException e) {
                 Log.d(TAG, "Network callback already gone: " + e.getClass().getSimpleName());
             }
             networkCallback = null;
         }
-        if (discovery != null) discovery.stop();
+        if (discovery != null) {
+            discovery.stop();
+            discovery = null;
+        }
         if (wifiServer != null) wifiServer.close();
         wifiServer = null;
     }
@@ -423,8 +444,7 @@ public final class HotspotHostService extends Service {
             return reply != null ? reply : HotspotProtocol.RESP_ERR_PREFIX + "WIFI_SYNC";
         }
         if (line.startsWith(OtpForwarder.CMD_OTP_PREFIX)) {
-            OtpForwarder.OtpPayload otp = OtpForwarder.isOtpForwardEnabled(app)
-                    && !WifiPeerStore.isRelayPaused(app, mac)
+            OtpForwarder.OtpPayload otp = isOtpAllowed(app, mac)
                     ? OtpForwarder.parseOtpCommand(line, System.currentTimeMillis()) : null;
             if (otp != null) OtpForwarder.postOtpNotification(app, otp);
             return otp != null ? OtpForwarder.RESP_OK_OTP : HotspotProtocol.RESP_ERR_PREFIX + "OTP";
@@ -469,6 +489,11 @@ public final class HotspotHostService extends Service {
             Log.i(TAG, "Ringing for a paired phone");
         }
         return HotspotProtocol.responseFor(cmd, hostName);
+    }
+
+    /** Same approval gate as calls and texts: an unapproved paired phone cannot push codes. */
+    static boolean isOtpAllowed(Context app, String mac) {
+        return OtpForwarder.isOtpForwardEnabled(app) && WifiPeerStore.mayRelay(app, mac);
     }
 
     /** Reading the status can roll the plan over to a new cycle, which must happen once. */

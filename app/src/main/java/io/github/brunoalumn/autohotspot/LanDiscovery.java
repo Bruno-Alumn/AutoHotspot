@@ -31,6 +31,7 @@ final class LanDiscovery {
     private final Runnable stopSearch = this::stopSearch;
     /** The lookup under way, or null. Android may never report back on one. */
     private NsdManager.ResolveListener resolving;
+    private Runnable resolveTimeout;
     private boolean stopped;
     private NsdManager.RegistrationListener advertised;
     /** The advertisement being taken down before the next one goes up, or null. */
@@ -52,8 +53,19 @@ final class LanDiscovery {
 
     /** Advertises if needed and searches again. */
     void refresh() {
-        // Before the first sync there is nobody to look for and no key to answer with.
-        if (stopped || nsd == null || WifiPeerStore.peerKeys(app).isEmpty()) return;
+        if (stopped || nsd == null) return;
+        // Before the first sync (or after unpairing the last phone) there is nobody to look for
+        // and no key to answer with.
+        if (WifiPeerStore.peerKeys(app).isEmpty()) {
+            stopSearch();
+            toResolve.clear();
+            if (advertised != null) {
+                NsdManager.RegistrationListener old = advertised;
+                advertised = null;
+                try { nsd.unregisterService(old); } catch (RuntimeException ignored) {}
+            }
+            return;
+        }
         try {
             advertise();
             search();
@@ -96,6 +108,7 @@ final class LanDiscovery {
         stopped = true;
         if (active == this) active = null;
         resolving = null;
+        resolveTimeout = null;
         withdrawing = null;
         main.removeCallbacksAndMessages(null);
         stopSearch();
@@ -131,7 +144,14 @@ final class LanDiscovery {
                 main.post(() -> onWithdrawn(this));
             }
 
-            @Override public void onServiceRegistered(NsdServiceInfo i) {}
+            @Override
+            public void onServiceRegistered(NsdServiceInfo i) {
+                main.post(() -> {
+                    if (stopped || advertised != this) {
+                        try { nsd.unregisterService(this); } catch (RuntimeException ignored) {}
+                    }
+                });
+            }
         };
         nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener);
         advertised = listener;
@@ -158,7 +178,14 @@ final class LanDiscovery {
             }
 
             @Override public void onStopDiscoveryFailed(String type, int error) {}
-            @Override public void onDiscoveryStarted(String type) {}
+            @Override
+            public void onDiscoveryStarted(String type) {
+                main.post(() -> {
+                    if (stopped || searching != this) {
+                        try { nsd.stopServiceDiscovery(this); } catch (RuntimeException ignored) {}
+                    }
+                });
+            }
             @Override public void onDiscoveryStopped(String type) {}
             @Override public void onServiceLost(NsdServiceInfo service) {}
         };
@@ -195,9 +222,12 @@ final class LanDiscovery {
         resolving = listener;
         try {
             nsd.resolveService(toResolve.poll(), listener);
-            main.postDelayed(() -> onResolved(listener, ""), RESOLVE_MS);
+            resolveTimeout = () -> onResolved(listener, "");
+            main.postDelayed(resolveTimeout, RESOLVE_MS);
         } catch (RuntimeException e) {
             resolving = null;
+            resolveTimeout = null;
+            if (!stopped && !toResolve.isEmpty()) main.post(this::resolveNext);
         }
     }
 
@@ -209,7 +239,6 @@ final class LanDiscovery {
                 String ip = a == null ? "" : a.getHostAddress();
                 if (WifiPeerStore.isPrivateLanIp(ip)) return ip;
             }
-            return "";
         }
         InetAddress host = service.getHost();
         return host == null ? "" : host.getHostAddress();
@@ -218,6 +247,10 @@ final class LanDiscovery {
     private void onResolved(NsdManager.ResolveListener listener, String ip) {
         if (resolving != listener) return; // Timed out before.
         resolving = null;
+        if (resolveTimeout != null) {
+            main.removeCallbacks(resolveTimeout);
+            resolveTimeout = null;
+        }
         if (WifiPeerStore.isPrivateLanIp(ip)) {
             PeerRelayClient.execute(() -> {
                 // This phone finds its own advertisement too.

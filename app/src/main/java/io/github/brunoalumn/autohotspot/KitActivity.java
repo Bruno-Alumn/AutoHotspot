@@ -470,7 +470,22 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final boolean promptBlocked() {
-        return !Collections.disjoint(missingPermissions(), blockedPermissions);
+        return isPromptBlocked(missingPermissions(), blockedPermissions,
+                isSender() && notificationsMissing());
+    }
+
+    static boolean isPromptBlocked(List<String> missing, Set<String> blocked,
+                                   boolean senderNotificationsOff) {
+        if (missing.isEmpty()) return senderNotificationsOff;
+        return blocked.containsAll(missing);
+    }
+
+    static List<String> askablePermissions(List<String> requested, Set<String> blocked) {
+        List<String> out = new ArrayList<>(requested.size());
+        for (String p : requested) {
+            if (!blocked.contains(p)) out.add(p);
+        }
+        return out;
     }
 
     final List<String> missingPermissions() {
@@ -506,7 +521,8 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final void requestNotifications() {
-        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+        if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)
+                && !blockedPermissions.contains(Manifest.permission.POST_NOTIFICATIONS)) {
             request(REQ_ONE, List.of(Manifest.permission.POST_NOTIFICATIONS));
         } else {
             openNotificationSettings();
@@ -544,16 +560,17 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     private void request(int requestCode, List<String> permissions) {
-        if (!Collections.disjoint(permissions, blockedPermissions)) {
+        List<String> askable = askablePermissions(permissions, blockedPermissions);
+        if (askable.isEmpty()) {
             openAppInfo();
             return;
         }
         rationaleBefore.clear();
-        for (String p : permissions) {
+        for (String p : askable) {
             if (shouldShowRequestPermissionRationale(p)) rationaleBefore.add(p);
         }
         permissionsAskedAt = SystemClock.elapsedRealtime();
-        requestPermissions(permissions.toArray(new String[0]), requestCode);
+        requestPermissions(askable.toArray(new String[0]), requestCode);
     }
 
     @Override
@@ -566,8 +583,12 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         }
         boolean allGranted = true;
         boolean blocked = false;
-        for (int i = 0; i < permissions.length; i++) {
-            if (results[i] == PackageManager.PERMISSION_GRANTED) continue;
+        int count = Math.min(permissions.length, results.length);
+        for (int i = 0; i < count; i++) {
+            if (results[i] == PackageManager.PERMISSION_GRANTED) {
+                blockedPermissions.remove(permissions[i]);
+                continue;
+            }
             allGranted = false;
             if (shouldShowRequestPermissionRationale(permissions[i])) continue;
             // Dismissing the prompt looks the same as "Don't allow" for good, so only trust a
@@ -596,7 +617,11 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         try {
             startActivity(intent);
         } catch (RuntimeException e) {
-            startActivity(new Intent(Settings.ACTION_SETTINGS));
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (RuntimeException ignored) {
+                showFeedback("Couldn't open settings.", true);
+            }
         }
     }
 
@@ -662,6 +687,9 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
             UiPrefs.setQsTileAdded(this, true);
             refresh();
             showFeedback("Auto Hotspot is in Quick Settings", false);
+        } else if (result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_NOT_ADDED) {
+            showFeedback("Swipe down twice, tap Edit, then drag Auto Hotspot into your tiles.",
+                    false);
         }
     }
 
@@ -709,6 +737,8 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         if (stopsSharing) {
             HotspotPeerStore.setHostEnabled(this, false);
             stopHostServiceIfUnused();
+        } else {
+            startHostServiceIfAllowed();
         }
         restoredScroll = 0;
         mount();
@@ -842,6 +872,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final void show(Dialog dialog) {
+        if (isFinishing() || isDestroyed()) return;
         dialogs.removeIf(d -> !d.isShowing());
         dialogs.add(dialog);
         dialog.show();
@@ -853,8 +884,11 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final void showValidated(AlertDialog dialog, Submit submit) {
+        if (isFinishing() || isDestroyed()) return;
         show(dialog);
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (positive == null) return;
+        positive.setOnClickListener(v -> {
             if (submit.run()) {
                 UiKit.result(v, true);
                 dialog.dismiss();
@@ -914,7 +948,9 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     static String fieldText(TextInputLayout til) {
-        return til.getEditText().getText().toString();
+        EditText edit = til.getEditText();
+        Editable text = edit == null ? null : edit.getText();
+        return text == null ? "" : text.toString();
     }
 
     static boolean focusFirstError(TextInputLayout... fields) {

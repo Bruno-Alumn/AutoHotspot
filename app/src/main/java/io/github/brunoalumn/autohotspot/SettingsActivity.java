@@ -69,6 +69,7 @@ public final class SettingsActivity extends KitActivity {
     private UiKit.Row testRow;
     private UiKit.Row activityRow;
     private AlertDialog shareQuestion;
+    private boolean activityLogSubscribed;
     private UiKit.Row updateRow;
     private LinearLayout accessSlot;
     private String accessKey;
@@ -489,7 +490,7 @@ public final class SettingsActivity extends KitActivity {
 
     /** One phone at a time; answering refreshes the page, which asks about the next. */
     private void askToShare() {
-        if (shareQuestion != null || isFinishing()) return;
+        if (shareQuestion != null || isFinishing() || isDestroyed()) return;
         WifiPeerStore.Link link = RelayApproval.next(this);
         if (link == null) return;
         RelayApproval.cancel(this);
@@ -514,6 +515,10 @@ public final class SettingsActivity extends KitActivity {
 
     @Override
     protected void onDestroy() {
+        if (activityLogSubscribed) {
+            activityLogSubscribed = false;
+            RelayLog.shared().setListener(null);
+        }
         if (shareQuestion != null) {
             // Asked again when the page is back.
             shareQuestion.setOnDismissListener(null);
@@ -662,18 +667,24 @@ public final class SettingsActivity extends KitActivity {
         TextView result = kit.body("", R.color.on_surface_variant);
         result.setVisibility(View.GONE);
         result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        MaterialButton sync = kit.button("Sync now over Bluetooth", UiKit.Style.TONAL, null);
+        MaterialButton sync = kit.button(getString(R.string.wifi_sync_bluetooth),
+                UiKit.Style.TONAL, null);
         sync.setEnabled(!linkablePhones().isEmpty());
         sync.setOnClickListener(v -> {
             if (nearbyMissing()) {
                 requestNearby();
                 return;
             }
+            if (!isBluetoothOn()) {
+                UiKit.setTextOrGone(result, "Turn on Bluetooth to sync your phones.");
+                return;
+            }
             sync.setEnabled(false);
-            sync.setText("Syncing…");
+            sync.setText(R.string.wifi_syncing);
             syncPhones(summary -> {
-                sync.setEnabled(true);
-                sync.setText("Sync now over Bluetooth");
+                if (!sheet.isShowing()) return;
+                sync.setEnabled(!linkablePhones().isEmpty());
+                sync.setText(R.string.wifi_sync_bluetooth);
                 UiKit.setTextOrGone(result, summary);
                 fillWifiRows(sheet, rows);
             });
@@ -740,7 +751,7 @@ public final class SettingsActivity extends KitActivity {
                 }
                 WifiLinkTest.Result shown = found;
                 handler.post(() -> {
-                    if (isDestroyed()) return;
+                    if (isDestroyed() || !test.isAttachedToWindow()) return;
                     test.setEnabled(true);
                     result.setTextColor(kit.c(shown.isReachable()
                             ? R.color.success : R.color.error));
@@ -759,14 +770,14 @@ public final class SettingsActivity extends KitActivity {
         return row;
     }
 
-    private static String linkSummary(WifiPeerStore.Link link, boolean shares) {
+    static String linkSummary(WifiPeerStore.Link link, boolean shares) {
         if (link == null || !link.isSynced()) return "Not synced yet";
         String text = addressText(link.customHost, link.tailscaleIp, link.lanIp);
         if (text.isEmpty()) text = "Synced, but it had no Wi-Fi or Tailscale";
         return shares ? text : text + "\nCalls, texts and codes are off";
     }
 
-    private static String addressText(String custom, String tailscale, String lan) {
+    static String addressText(String custom, String tailscale, String lan) {
         List<String> parts = new ArrayList<>();
         if (!custom.isEmpty()) parts.add(custom);
         if (!tailscale.isEmpty()) parts.add("Tailscale " + tailscale);
@@ -813,6 +824,10 @@ public final class SettingsActivity extends KitActivity {
     /** Syncs every phone, then reports in one sentence. {@code onDone} may be null. */
     private void syncPhones(Consumer<String> onDone) {
         Map<String, String> phones = linkablePhones();
+        if (phones.isEmpty()) {
+            if (onDone != null) onDone.accept("No phones to sync.");
+            return;
+        }
         AtomicInteger left = new AtomicInteger(phones.size());
         List<String> unreachable = Collections.synchronizedList(new ArrayList<>());
         List<String> outdated = Collections.synchronizedList(new ArrayList<>());
@@ -837,7 +852,7 @@ public final class SettingsActivity extends KitActivity {
         }
     }
 
-    private static String syncSummary(int total, List<String> unreachable, List<String> outdated) {
+    static String syncSummary(int total, List<String> unreachable, List<String> outdated) {
         if (!unreachable.isEmpty()) {
             return "Couldn't reach " + String.join(" or ", unreachable)
                     + ". Keep it close, with Bluetooth on and AutoHotspot listening.";
@@ -960,12 +975,18 @@ public final class SettingsActivity extends KitActivity {
             if (!isDestroyed() && sheet.isShowing()) fillActivity(rows);
         };
         RelayLog log = RelayLog.shared();
-        log.setListener(() -> handler.post(refill));
         sheet.setOnDismissListener(d -> {
-            log.setListener(null);
+            if (activityLogSubscribed) {
+                activityLogSubscribed = false;
+                log.setListener(null);
+            }
             if (!isDestroyed()) refresh();
         });
         showSheet(sheet, list);
+        if (sheet.isShowing()) {
+            activityLogSubscribed = true;
+            log.setListener(() -> handler.post(refill));
+        }
     }
 
     private void fillActivity(LinearLayout rows) {
@@ -1215,7 +1236,12 @@ public final class SettingsActivity extends KitActivity {
         testFailed = false;
         showRoutineResult();
         // The question appears below the button that was just tapped.
-        scroll.post(() -> scroll.smoothScrollTo(0, scroll.getChildAt(0).getHeight()));
+        androidx.core.widget.NestedScrollView target = scroll;
+        target.post(() -> {
+            if (target.getChildCount() > 0) {
+                target.smoothScrollTo(0, target.getChildAt(0).getHeight());
+            }
+        });
     }
 
     private void onTestAnswered(View button, boolean worked) {

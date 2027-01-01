@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 
 MIN_MACOS=12.0
-VERSION=2.1.0
+VERSION=2.1.1
 # Apple Silicon and Intel in one binary. Set ARCHS=arm64 or ARCHS=x86_64 for a faster build of
 # one of them.
 ARCHS=${ARCHS:-"arm64 x86_64"}
@@ -46,7 +46,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSUIElement</key><true/>
@@ -66,5 +66,6 @@ PLIST
 plutil -lint "$APP/Contents/Info.plist"
 # "-" is an ad-hoc signature. Set CODESIGN_IDENTITY to use a certificate instead.
 codesign --force --sign "${CODESIGN_IDENTITY:--}" --identifier io.github.brunoalumn.autohotspot.mac "$APP"
+codesign --verify --strict "$APP"
 rm -rf "$WORK"
 echo "Built $APP $VERSION ($(lipo -archs "$APP/Contents/MacOS/AutoHotspotBar"))"

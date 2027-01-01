@@ -28,7 +28,7 @@ final class UpdateFlow {
 
     /** Register only while in front, so a message never lands on a screen nobody sees. */
     static void addListener(Listener listener) {
-        LISTENERS.add(listener);
+        if (!LISTENERS.contains(listener)) LISTENERS.add(listener);
         listener.onUpdateChanged();
         String message = heldMessage;
         heldMessage = null;
@@ -105,33 +105,39 @@ final class UpdateFlow {
         downloading = true;
         percent = 0;
         notifyChanged();
-        AppUpdater.downloadAndInstall(activity, release, new AppUpdater.DownloadCallback() {
-            @Override
-            public void onProgress(int value) {
-                percent = value;
-                notifyChanged();
-            }
+        try {
+            AppUpdater.downloadAndInstall(activity, release, new AppUpdater.DownloadCallback() {
+                @Override
+                public void onProgress(int value) {
+                    percent = value;
+                    notifyChanged();
+                }
 
-            @Override
-            public void onReadyToInstall() {
-                downloading = false;
-                notifyChanged();
-            }
+                @Override
+                public void onReadyToInstall() {
+                    downloading = false;
+                    notifyChanged();
+                }
 
-            @Override
-            public void onPermissionRequired() {
-                downloading = false;
-                notifyChanged();
-                say("Allow AutoHotspot to install apps, then tap Update again.", false);
-            }
+                @Override
+                public void onPermissionRequired() {
+                    downloading = false;
+                    notifyChanged();
+                    say("Allow AutoHotspot to install apps, then tap Update again.", false);
+                }
 
-            @Override
-            public void onError(String message) {
-                downloading = false;
-                notifyChanged();
-                say(message, true);
-            }
-        });
+                @Override
+                public void onError(String message) {
+                    downloading = false;
+                    notifyChanged();
+                    say(message, true);
+                }
+            });
+        } catch (RuntimeException e) {
+            downloading = false;
+            notifyChanged();
+            say("Couldn't start update download.", true);
+        }
     }
 
     /** The first line of the release notes that says something, without its Markdown. */

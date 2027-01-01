@@ -11,6 +11,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -20,6 +21,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -201,7 +204,8 @@ final class WifiPeerTransport {
                 if (in == null) continue;
                 // Both phones hold the same key, so without this check a frame could be bounced
                 // back at the phone that sent it, or a reply passed off as a request.
-                if (!peer.mac.equalsIgnoreCase(in.fromMac) || in.id.startsWith(REPLY_ID_PREFIX)) {
+                if (in.id.isEmpty() || !peer.mac.equalsIgnoreCase(in.fromMac)
+                        || in.id.startsWith(REPLY_ID_PREFIX)) {
                     return null;
                 }
                 long now = System.currentTimeMillis();
@@ -240,22 +244,49 @@ final class WifiPeerTransport {
      */
     static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
                           String payload, int connectTimeoutMs, int readTimeoutMs) {
-        if (hosts.isEmpty()) return null;
+        return exchange(hosts, port, peer, localName, payload, connectTimeoutMs, readTimeoutMs,
+                null, null);
+    }
+
+    /** Cancellable variant used when racing Bluetooth against Wi-Fi/Tailscale. */
+    static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
+                          String payload, int connectTimeoutMs, int readTimeoutMs,
+                          AtomicBoolean cancelled, AtomicReference<Closeable> active) {
+        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) return null;
+        if (cancelled != null && cancelled.get()) return null;
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
+        AtomicReference<Socket> currentSocket = new AtomicReference<>();
+        Closeable abort = () -> {
+            dial.close();
+            closeQuietly(currentSocket.get());
+        };
+        if (active != null) {
+            active.set(abort);
+            if (cancelled != null && cancelled.get()) {
+                closeQuietly(abort);
+                return null;
+            }
+        }
         try {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
+                    currentSocket.set(open);
+                    if (cancelled != null && cancelled.get()) return null;
                     String id = WifiCrypto.newId();
                     WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
                             payload, System.currentTimeMillis()), readTimeoutMs);
+                    if (cancelled != null && cancelled.get()) return null;
                     if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
                     // Something else answers at that address, or it dropped out.
+                } finally {
+                    currentSocket.set(null);
                 }
             }
             return null;
         } finally {
+            if (active != null) active.compareAndSet(abort, null);
             dial.close();
         }
     }
@@ -273,7 +304,9 @@ final class WifiPeerTransport {
     /** {@code clock} is this phone's, which only a test sets wrong. */
     static Probe probe(List<String> hosts, int port, PeerKey peer, String localName,
                        int connectTimeoutMs, int readTimeoutMs, LongSupplier clock) {
-        if (hosts.isEmpty()) return Probe.silent(null);
+        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) {
+            return Probe.silent(null);
+        }
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         String connected = null;
         try {
@@ -322,6 +355,7 @@ final class WifiPeerTransport {
 
     private static final class Dial implements Closeable {
         private final BlockingQueue<Socket> opened = new LinkedBlockingQueue<>();
+        private final List<Socket> connecting = new ArrayList<>();
         private final Socket failed = new Socket();
         private final long deadline;
         private int left;
@@ -333,26 +367,42 @@ final class WifiPeerTransport {
             left = hosts.size();
             for (String host : hosts) {
                 DIALERS.execute(() -> {
-                    Socket s = new Socket();
+                    Socket raw = new Socket();
+                    if (!registerConnecting(raw)) {
+                        closeQuietly(raw);
+                        return;
+                    }
+                    Socket s = raw;
                     try {
+                        s.setTcpNoDelay(true);
                         s.connect(new InetSocketAddress(host, port), timeoutMs);
                     } catch (IOException | RuntimeException e) {
                         closeQuietly(s);
                         s = failed;
                     }
-                    deliver(s);
+                    deliver(raw, s);
                 });
             }
         }
 
-        private synchronized void deliver(Socket s) {
+        private synchronized boolean registerConnecting(Socket s) {
+            if (closed) return false;
+            connecting.add(s);
+            return true;
+        }
+
+        private synchronized void deliver(Socket raw, Socket s) {
+            connecting.remove(raw);
             if (closed) closeQuietly(s);
             else opened.add(s);
         }
 
-        /** Null once every host failed or the time is up. */
+        /** Null once every host failed, the dial was closed, or the time is up. */
         Socket next() {
             while (left > 0) {
+                synchronized (this) {
+                    if (closed) return null;
+                }
                 Socket s;
                 try {
                     s = opened.poll(Math.max(0L, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
@@ -369,9 +419,14 @@ final class WifiPeerTransport {
 
         @Override
         public synchronized void close() {
+            if (closed) return;
             closed = true;
+            for (Socket s : connecting) closeQuietly(s);
+            connecting.clear();
             for (Socket s : opened) closeQuietly(s);
             opened.clear();
+            // Wake next() immediately if it is waiting on opened.poll().
+            opened.add(failed);
         }
     }
 

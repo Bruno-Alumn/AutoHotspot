@@ -67,8 +67,8 @@ final class HotspotProtocol {
             this.hostName = hostName == null ? "" : hostName;
             this.planEnabled = planEnabled;
             this.usageAccessGranted = usageAccessGranted;
-            this.remainingGb = Math.max(0.0, remainingGb);
-            this.totalGb = Math.max(0.0, totalGb);
+            this.remainingGb = Double.isFinite(remainingGb) ? Math.max(0.0, remainingGb) : 0.0;
+            this.totalGb = Double.isFinite(totalGb) ? Math.max(0.0, totalGb) : 0.0;
             this.daysLeft = Math.max(0, daysLeft);
             this.batteryPct = batteryPct;
             this.charging = charging;

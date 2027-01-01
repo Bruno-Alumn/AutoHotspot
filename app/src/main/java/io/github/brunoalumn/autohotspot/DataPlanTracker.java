@@ -127,10 +127,11 @@ final class DataPlanTracker {
                                      int cycleDays, long nowMs) {
         long nextRenewalMs = computeCycle(loadConfig(context), nowMs).nextRenewalMs;
         int safeCycle = Math.max(1, Math.min(365, cycleDays));
+        long cycleStartMs = Math.min(nowMs, nextRenewalMs - (long) safeCycle * DAY_MS);
         prefs(context).edit()
                 .putLong(KEY_TOTAL_GB, Double.doubleToRawLongBits(Math.max(0.1, totalGb)))
                 .putInt(KEY_CYCLE_DAYS, safeCycle)
-                .putLong(KEY_CYCLE_START_MS, nextRenewalMs - (long) safeCycle * DAY_MS)
+                .putLong(KEY_CYCLE_START_MS, cycleStartMs)
                 .putLong(KEY_ANCHOR_REMAINING_GB,
                         Double.doubleToRawLongBits(Math.max(0.0, remainingNowGb)))
                 .putLong(KEY_ANCHOR_TIME_MS, nowMs)

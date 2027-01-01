@@ -325,6 +325,64 @@ public final class WifiPeerTransportTest {
         assertNull(WifiPeerTransport.readLine(stream("x".repeat(50_000)), 10_000, 1_000L));
     }
 
+    @Test
+    public void ignoresFramesWithEmptyOrMultilineIds() throws Exception {
+        long now = System.currentTimeMillis();
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope("", now, OPPO, "Find N5", "PING"))));
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope("a\nb", now, OPPO, "Find N5", "PING"))));
+        assertTrue(handled.isEmpty());
+    }
+
+    @Test
+    public void cancellableExchangeAbortsWaitingSocketPromptly() throws Exception {
+        java.util.concurrent.CountDownLatch accepted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try (ServerSocket silent = new ServerSocket(0)) {
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = silent.accept()) {
+                    accepted.countDown();
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            });
+            serverThread.start();
+            java.util.concurrent.atomic.AtomicBoolean cancelled =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            java.util.concurrent.atomic.AtomicReference<java.io.Closeable> active =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            long start = System.nanoTime();
+            Thread canceller = new Thread(() -> {
+                try {
+                    accepted.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    Thread.sleep(50L);
+                    cancelled.set(true);
+                    java.io.Closeable c = active.get();
+                    if (c != null) c.close();
+                } catch (Exception ignored) {}
+            });
+            canceller.start();
+            Reply reply = WifiPeerTransport.exchange(LOOPBACK, silent.getLocalPort(), samsung,
+                    "Find N5", "PING", 2_000, 5_000, cancelled, active);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - start);
+            release.countDown();
+            canceller.join(2_000L);
+            serverThread.join(2_000L);
+            assertNull(reply);
+            assertTrue("should abort well before 5s read timeout, took " + elapsedMs + "ms",
+                    elapsedMs < 2_000L);
+        }
+    }
+
+    @Test
+    public void nullHostsOrPeerAreHandledSafely() {
+        assertNull(WifiPeerTransport.exchange(null, port, samsung, "Find N5", "PING", 100, 100));
+        assertNull(WifiPeerTransport.exchange(LOOPBACK, port, null, "Find N5", "PING", 100, 100));
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(null, port, samsung, "Find N5", 100, 100).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(LOOPBACK, port, null, "Find N5", 100, 100).outcome);
+    }
+
     private static ByteArrayInputStream stream(String s) {
         return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }

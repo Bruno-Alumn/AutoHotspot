@@ -174,7 +174,10 @@ enum UpdateCheck {
         let (prefix, suffix) = (assetPrefix.lowercased(), assetSuffix.lowercased())
         guard lower.hasPrefix(prefix), lower.hasSuffix(suffix),
               lower.count > prefix.count + suffix.count else { return nil }
-        return SemVer(String(name.dropFirst(prefix.count).dropLast(suffix.count)))
+        let raw = name.dropFirst(prefix.count).dropLast(suffix.count)
+        guard let first = raw.first, first.isASCII, first.isNumber,
+              raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return SemVer(String(raw))
     }
 
     /// The release's Mac download: of several, the one with the newest version in its name.
@@ -192,10 +195,16 @@ enum UpdateCheck {
     /// The link, if it is an https page or download of this project on github.com. The answer
     /// is opened in the browser, so nothing else gets through.
     static func trustedURL(_ text: String?) -> URL? {
-        guard let text, let parts = URLComponents(string: text), parts.scheme == "https",
-              parts.host == "github.com", parts.user == nil, parts.password == nil,
-              parts.port == nil,
-              parts.path.lowercased().hasPrefix("/\(repository.lowercased())/releases"),
+        guard let text, let parts = URLComponents(string: text),
+              parts.scheme?.lowercased() == "https",
+              parts.host?.lowercased() == "github.com",
+              parts.user == nil, parts.password == nil, parts.port == nil else { return nil }
+        let path = parts.path
+        let segments = path.split(separator: "/")
+        guard !segments.contains("..") else { return nil }
+        let lowerPath = path.lowercased()
+        let allowed = "/\(repository.lowercased())/releases"
+        guard lowerPath == allowed || lowerPath.hasPrefix(allowed + "/"),
               let url = parts.url else { return nil }
         return url
     }
@@ -281,6 +290,11 @@ final class UpdateChecker {
         configuration.urlCache = nil
         session = URLSession(configuration: configuration)
         available = savedUpdate()
+    }
+
+    deinit {
+        timer?.invalidate()
+        session.invalidateAndCancel()
     }
 
     /// Off until the user turns it on: by default the app contacts nothing but their phones.

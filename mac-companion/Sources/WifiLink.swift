@@ -102,9 +102,14 @@ enum NetAddress {
             ok = ipv4(host) != nil
         } else {
             ok = matches(host, "[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62})(?:\\.[A-Za-z0-9_-]{1,63})*\\.?")
-                || matches(host, "[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*")
+                || isIPv6(host)
         }
         return ok ? nil : "Enter a name like phone.tailnet.ts.net or an IP address"
+    }
+
+    private static func isIPv6(_ host: String) -> Bool {
+        var addr = in6_addr()
+        return host.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
     }
 
     private static func ipv4(_ ip: String) -> [Int]? {

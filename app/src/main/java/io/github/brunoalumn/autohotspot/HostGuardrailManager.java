@@ -208,8 +208,13 @@ final class HostGuardrailManager {
         long now = System.currentTimeMillis();
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(context);
         HotspotPeerStore.Peer active = null;
+        long latestWakeMs = 0L;
         for (HotspotPeerStore.Peer peer : peers) {
-            if (UiPrefs.activeWakeMs(context, peer.btAddress, now) > 0L) active = peer;
+            long wakeMs = UiPrefs.activeWakeMs(context, peer.btAddress, now);
+            if (wakeMs > latestWakeMs) {
+                latestWakeMs = wakeMs;
+                active = peer;
+            }
         }
         if (active == null) return;
         String nudgeKey = KEY_LAST_NUDGE_PREFIX + active.btAddress;

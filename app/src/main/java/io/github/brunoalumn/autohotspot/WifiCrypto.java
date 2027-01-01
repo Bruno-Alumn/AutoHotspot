@@ -76,6 +76,9 @@ final class WifiCrypto {
 
     /** One line without the trailing newline. */
     static String seal(byte[] key, Envelope envelope) throws GeneralSecurityException {
+        if (key == null || key.length != KEY_BYTES) {
+            throw new GeneralSecurityException("Key must be 256 bits");
+        }
         byte[] plain;
         try {
             plain = new JSONObject()
@@ -101,7 +104,8 @@ final class WifiCrypto {
      * caller still has to check its age and id with a {@link ReplayGuard}.
      */
     static Envelope open(byte[] key, String frame) {
-        if (key == null || frame == null || !frame.startsWith(FRAME_PREFIX)) return null;
+        if (key == null || key.length != KEY_BYTES
+                || frame == null || !frame.startsWith(FRAME_PREFIX)) return null;
         try {
             byte[] raw = Base64.getDecoder().decode(frame.substring(FRAME_PREFIX.length()).trim());
             if (raw.length <= IV_BYTES + TAG_BITS / 8) return null;
@@ -141,7 +145,8 @@ final class WifiCrypto {
          * time, so restarting the app doesn't make a recorded frame new again.
          */
         ReplayGuard(String saved, Consumer<String> save) {
-            this.save = save;
+            this.save = save == null ? state -> {} : save;
+            if (saved == null || saved.isEmpty()) return;
             for (String line : saved.split("\n")) {
                 int space = line.indexOf(' ');
                 if (space <= 0) continue;
@@ -152,7 +157,8 @@ final class WifiCrypto {
         }
 
         synchronized boolean accept(String id, long ts, long nowMs) {
-            if (id == null || id.isEmpty() || !isFresh(ts, nowMs)) return false;
+            if (id == null || id.isEmpty() || id.indexOf('\n') >= 0 || id.indexOf('\r') >= 0
+                    || !isFresh(ts, nowMs)) return false;
             seen.values().removeIf(until -> until < nowMs);
             if (seen.containsKey(id)) return false;
             if (seen.size() >= MAX_IDS) {

@@ -31,6 +31,7 @@ final class DailyBurnChartView extends View {
     private final Paint budget = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint label = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Path bar = new Path();
+    private final float[] barRadii = new float[8];
     private DailyBurnStore.BurnSummary summary;
 
     DailyBurnChartView(Context context) {
@@ -86,7 +87,7 @@ final class DailyBurnChartView extends View {
         }
         // Large system fonts shrink only as far as needed to keep neighbours apart.
         float room = column - 2f * density;
-        if (widest > room) label.setTextSize(labelSizePx * room / widest);
+        if (room > 0f && widest > room) label.setTextSize(labelSizePx * room / widest);
 
         float descent = label.descent();
         float line = Math.max(1f, density);
@@ -104,10 +105,13 @@ final class DailyBurnChartView extends View {
                     : DailyBurnStore.isOverBudget(day, summary.dailyBudgetGb) ? overColor
                     : day.isToday ? todayColor : dayColor);
             float r = Math.min(Math.min(4f * density, barWidth / 2f), barHeight);
+            barRadii[0] = r;
+            barRadii[1] = r;
+            barRadii[2] = r;
+            barRadii[3] = r;
             bar.rewind();
             bar.addRoundRect(center - barWidth / 2f, barBottom - barHeight,
-                    center + barWidth / 2f, barBottom,
-                    new float[] {r, r, r, r, 0f, 0f, 0f, 0f}, Path.Direction.CW);
+                    center + barWidth / 2f, barBottom, barRadii, Path.Direction.CW);
             canvas.drawPath(bar, fill);
             label.setColor(day.isToday ? todayLabelColor : labelColor);
             label.setTypeface(UiKit.font(day.isToday ? UiKit.BOLD : UiKit.MEDIUM));

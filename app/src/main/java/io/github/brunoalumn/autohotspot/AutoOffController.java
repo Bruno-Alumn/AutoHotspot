@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
@@ -40,6 +41,8 @@ final class AutoOffController {
         void onAutoOffSent(HotspotPeerStore.Peer peer, boolean ok, String msg);
     }
 
+    /** Holds only the application context; cleared by {@link #stopMonitoring()}. */
+    @SuppressLint("StaticFieldLeak")
     private static Session session;
 
     private AutoOffController() {}

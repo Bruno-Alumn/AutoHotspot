@@ -58,6 +58,7 @@ final class SmsComposeDialog {
     }
 
     void show(String peerMac, String peerName) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         AlertDialog previous = dialog;
         dialog = null;
         if (previous != null && previous.isShowing()) previous.dismiss();
@@ -123,7 +124,7 @@ final class SmsComposeDialog {
         activity.show(dialog);
         send = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         // Set after showing, so a tap doesn't close the dialog before the text is on its way.
-        send.setOnClickListener(this::send);
+        if (send != null) send.setOnClickListener(this::send);
         number.requestFocus();
     }
 
@@ -168,10 +169,10 @@ final class SmsComposeDialog {
                     setStatus("That contact has no number to text.", R.color.error);
                     return;
                 }
+                pickedNumber = pickedNow;
                 to.getEditText().setText(pickedNow);
                 to.setError(null);
-                pickedNumber = pickedNow;
-                if (!who.isEmpty() && !who.equals(pickedNow)) to.setHelperText(who);
+                to.setHelperText(!who.isEmpty() && !who.equals(pickedNow) ? who : NUMBER_HELPER);
                 setStatus("", R.color.on_surface_variant);
                 message.getEditText().requestFocus();
             });

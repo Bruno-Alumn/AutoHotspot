@@ -64,9 +64,14 @@ public final class VodafoneSmsReceiver extends BroadcastReceiver {
                 OtpForwarder.OtpPayload otp =
                         forwardOtp ? OtpForwarder.extractOtp(sender, body, now) : null;
                 if (relayTexts) {
-                    SmsRelayManager.noteSim(sender, intent.getIntExtra(
+                    int subId = intent.getIntExtra(
                             SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
-                            SubscriptionManager.INVALID_SUBSCRIPTION_ID));
+                            SubscriptionManager.INVALID_SUBSCRIPTION_ID);
+                    if (!SubscriptionManager.isValidSubscriptionId(subId)) {
+                        subId = intent.getIntExtra("subscription",
+                                SubscriptionManager.INVALID_SUBSCRIPTION_ID);
+                    }
+                    SmsRelayManager.noteSim(sender, subId);
                     // The code travels with the text, so it doesn't buzz a second time.
                     sends.add(done -> SmsRelayManager.forwardIncoming(context, sender, body, otp, done));
                 } else if (otp != null && !otpSent) {
@@ -77,11 +82,19 @@ public final class VodafoneSmsReceiver extends BroadcastReceiver {
             }
             if (!sends.isEmpty()) {
                 PendingResult pending = goAsync();
+                Runnable finish = PeerRelayClient.once(pending::finish);
                 AtomicInteger left = new AtomicInteger(sends.size());
                 Runnable done = () -> {
-                    if (left.decrementAndGet() == 0) pending.finish();
+                    if (left.decrementAndGet() == 0) finish.run();
                 };
-                for (Consumer<Runnable> send : sends) send.accept(done);
+                for (Consumer<Runnable> send : sends) {
+                    try {
+                        send.accept(done);
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Could not relay SMS: " + e.getClass().getSimpleName());
+                        done.run();
+                    }
+                }
             }
         } catch (RuntimeException e) {
             // Malformed messages must not crash the app. The exception class alone: its message

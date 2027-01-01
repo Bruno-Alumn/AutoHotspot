@@ -63,6 +63,8 @@ final class PhoneCourier {
     private let bluetooth = BluetoothLink()
     private let browser = LanBrowser()
     private var exchanges: [Exchange] = []
+    private var syncTickets: [String: BluetoothLink.Ticket] = [:]
+    private var syncCompletions: [String: [(Bool) -> Void]] = [:]
     private var lastSyncTry: [String: Date] = [:]
     private var unpaired = UnpairWatch()
     private var recheckQueued: Set<String> = []
@@ -138,6 +140,7 @@ final class PhoneCourier {
         guard !store.link(for: address).key.isEmpty else { return false }
         if unpaired.confirm(address, nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1000)) {
             store.removeLink(address)
+            lookAround()
             onLinksChanged?()
         } else if recheckQueued.insert(address).inserted {
             let delay = Double(UnpairWatch.confirmMs) / 1000 + 1
@@ -173,7 +176,10 @@ final class PhoneCourier {
         exchange.wifiStarted = true
         let link = store.link(for: exchange.address)
         guard let peer = peer(exchange.address, link) else {
-            wifiFinished(exchange, nil)
+            exchange.wifiOpen = false
+            if !exchange.bluetoothOpen {
+                finish(exchange, .failure(exchange.bluetoothError ?? .unreachable))
+            }
             return
         }
         exchange.wifi = WifiExchange.start(
@@ -191,7 +197,9 @@ final class PhoneCourier {
         exchange.wifiOpen = false
         guard let reply else {
             if !exchange.bluetoothOpen {
-                finish(exchange, .failure(exchange.bluetoothError ?? .unreachable))
+                let error = (exchange.bluetoothError == .bluetoothOff ? nil : exchange.bluetoothError)
+                    ?? .unreachable
+                finish(exchange, .failure(error))
             }
             return
         }
@@ -270,20 +278,45 @@ final class PhoneCourier {
         sync(address)
     }
 
+    /// Drops any in-flight exchanges and syncs for a phone removed from the menu.
+    func cancelAll(for address: String) {
+        for exchange in exchanges where exchange.address == address {
+            exchange.completion = nil
+            exchange.timers.forEach { $0.cancel() }
+            exchange.timers.removeAll()
+            if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
+            exchange.ticket = nil
+            exchange.wifi?.cancel()
+            exchange.wifi = nil
+        }
+        exchanges.removeAll { $0.address == address }
+        if let ticket = syncTickets.removeValue(forKey: address) {
+            bluetooth.cancel(ticket)
+        }
+        syncCompletions.removeValue(forKey: address)
+        lastSyncTry[address] = nil
+    }
+
     /// Swaps keys and addresses over Bluetooth, and only over Bluetooth. `completion` gets false
     /// when the phone couldn't be reached or runs a version that can't sync.
-    func sync(_ address: String, completion: ((Bool) -> Void)? = nil) {
-        guard bluetoothIsOn else {
+    func sync(_ address: String, priority: BluetoothLink.Priority = .background,
+              completion: ((Bool) -> Void)? = nil) {
+        guard bluetoothIsOn, isPaired(address) else {
             DispatchQueue.main.async { completion?(false) }
             return
         }
+        if let completion { syncCompletions[address, default: []].append(completion) }
+        guard syncTickets[address] == nil else { return }
         lastSyncTry[address] = Date()
         var line = ""
         store.updateLink(address) {
             line = WifiSync.begin(&$0, phoneAddress: address, localName: localName)
         }
-        bluetooth.send(line, to: address, priority: .background) { [weak self] result in
+        syncTickets[address] = bluetooth.send(line, to: address, priority: priority) {
+            [weak self] result in
             guard let self else { return }
+            self.syncTickets[address] = nil
+            let callbacks = self.syncCompletions.removeValue(forKey: address) ?? []
             var synced = false
             switch result {
             case .success(let reply):
@@ -300,7 +333,7 @@ final class PhoneCourier {
                 self.onLinksChanged?()
                 self.lookAround(again: true)
             }
-            completion?(synced)
+            callbacks.forEach { $0(synced) }
         }
     }
 

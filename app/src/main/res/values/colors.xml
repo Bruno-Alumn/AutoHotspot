@@ -17,8 +17,6 @@
     <color name="outline_variant">#D5DAE5</color>
 
     <color name="success">#0A7049</color>
-    <color name="on_success">#FFFFFF</color>
-    <color name="success_container">#D8F5E7</color>
     <color name="warning">#8A5000</color>
     <color name="on_warning">#FFFFFF</color>
     <color name="warning_container">#FFEFD0</color>

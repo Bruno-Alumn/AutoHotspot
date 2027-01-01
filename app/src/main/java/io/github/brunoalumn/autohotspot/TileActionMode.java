@@ -5,9 +5,11 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.service.quicksettings.TileService;
 import java.util.List;
 import java.util.Locale;
 
@@ -84,6 +86,10 @@ final class TileActionMode {
                         ? "Couldn't wake a phone" : message, RESULT_TIMEOUT_MS);
             }
             if (onTileUpdate != null) onTileUpdate.run();
+            try {
+                TileService.requestListeningState(app,
+                        new ComponentName(app, AutoHotspotTileService.class));
+            } catch (RuntimeException ignored) {}
         });
         // The result is posted to this thread, so it always lands after this notification.
         if (started) {

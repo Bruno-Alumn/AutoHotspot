@@ -97,6 +97,13 @@ final class LiveDotView extends View {
     }
 
     @Override
+    public void onVisibilityAggregated(boolean isVisible) {
+        super.onVisibilityAggregated(isVisible);
+        if (isVisible) restartPulse();
+        else stopPulse();
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
         stopPulse();
         super.onDetachedFromWindow();

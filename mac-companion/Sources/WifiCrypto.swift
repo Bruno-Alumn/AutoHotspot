@@ -63,8 +63,9 @@ enum WifiCrypto {
               let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key)),
               let text = String(data: plain, encoding: .utf8),
               let json = JSONFields(text),
-              let id = json.string("id"), let ts = json.double("ts"), ts.isFinite, abs(ts) < 9e15,
-              let payload = json.string("payload") else { return nil }
+              let id = json.exactString("id"), let ts = json.double("ts"),
+              ts.isFinite, abs(ts) < 9e15,
+              let payload = json.exactString("payload") else { return nil }
         return Envelope(id: id, ts: Int64(ts), fromMac: json.string("fromMac") ?? "",
                         fromName: json.string("fromName") ?? "", payload: payload)
     }
@@ -96,7 +97,10 @@ enum WifiCrypto {
     private static func decodeBase64(_ text: String) -> Data? {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return nil }
-        while trimmed.count % 4 != 0, !trimmed.hasSuffix("=") { trimmed.append("=") }
+        let remainder = trimmed.count % 4
+        if !trimmed.hasSuffix("="), remainder == 2 || remainder == 3 {
+            trimmed.append(String(repeating: "=", count: 4 - remainder))
+        }
         return Data(base64Encoded: trimmed)
     }
 

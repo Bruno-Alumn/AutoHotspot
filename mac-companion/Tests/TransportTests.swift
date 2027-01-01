@@ -404,4 +404,39 @@ func transportTests() {
         expectEqual(nowhere.outcome, .unreachable)
         expectEqual(nowhere.remoteIp, "")
     }
+
+    test("releases exchanges promptly when finished or cancelled instead of waiting for readTimeout") {
+        let phone = PretendPhone(key: key)
+        let slow = LineServer { _ in
+            Thread.sleep(forTimeInterval: 2)
+            return nil
+        }
+        defer { [phone.server, slow].forEach { $0.stop() } }
+
+        weak var weakDone: WifiExchange?
+        let finished = DispatchSemaphore(value: 0)
+        do {
+            let ex = WifiExchange.start(
+                targets: [phone.target], peer: peer, localName: "Mac", payload: "PING",
+                connectTimeout: 5, readTimeout: 20, callbackQueue: .global()) { _ in
+                finished.signal()
+            }
+            weakDone = ex
+        }
+        expect(finished.wait(timeout: .now() + 3) == .success)
+        for _ in 0..<20 where weakDone != nil { Thread.sleep(forTimeInterval: 0.05) }
+        expectNil(weakDone, "finished exchange must not stay retained for readTimeout")
+
+        weak var weakCancelled: WifiExchange?
+        do {
+            let ex = WifiExchange.start(
+                targets: [.host("127.0.0.1", port: slow.port)], peer: peer, localName: "Mac",
+                payload: "PING", connectTimeout: 5, readTimeout: 20, callbackQueue: .global()) { _ in }
+            weakCancelled = ex
+            Thread.sleep(forTimeInterval: 0.1)
+            ex.cancel()
+        }
+        for _ in 0..<20 where weakCancelled != nil { Thread.sleep(forTimeInterval: 0.05) }
+        expectNil(weakCancelled, "cancelled exchange must not stay retained for readTimeout")
+    }
 }

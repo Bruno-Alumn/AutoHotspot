@@ -2,6 +2,17 @@
 
 All notable changes to AutoHotspot are documented here.
 
+## 2.1.1
+
+**Android**
+- Hardened OTP forwarding so codes respect `mayRelay()` sharing checks, guarded pending foreground-service starts with `AtomicInteger`, validated `BootReceiver` intents, and tightened dual-SIM call/SMS subscription selection and speakerphone timer cleanup.
+- Fixed encrypted Wi-Fi/Tailscale link edge cases: cancellable exchange and dial socket cleanup, monotonic replay/timeout clocks, strict 256-bit key and newline-safe `ReplayGuard` validation, strict RFC 4291 IPv6 parsing, and NSD listener cleanup.
+- Fixed Android 12–16 askable permission filtering, bounded `DAILY_BURN_EXECUTOR`, added fold/unfold inset handling and API 33+ `OnBackInvokedCallback`, added `data_extraction_rules.xml` and a monochrome adaptive icon, and cleared all source and resource lint warnings.
+
+**macOS menu bar companion (`AutoHotspotBar.app`)**
+- Fixed unpadded base64 decoding, JSON boolean and `NaN` parsing, `WifiExchange` timer cleanup, strict `inet_pton` IP validation, and mid-open `BluetoothLink` cancellation.
+- Hardened updater URL traversal checks, fixed macOS 13 Ventura SF Symbol fallbacks, preserved Tuckaway `autosaveName` visibility handling, and added `codesign --verify --strict` to `build.sh`.
+
 ## 2.1.0
 
 **Android**

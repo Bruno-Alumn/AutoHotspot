@@ -12,6 +12,7 @@ keystore.properties
 *.apk
 *.aab
 *.idsig
+AutoHotspotBar-macos-*.zip
 
 # IDE & OS files
 .idea/

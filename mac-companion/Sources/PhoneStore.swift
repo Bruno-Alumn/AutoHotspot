@@ -80,7 +80,8 @@ final class PhoneStore {
         link.tailscaleIp = saved["tailscaleIp"] as? String ?? ""
         link.lanIp = saved["lanIp"] as? String ?? ""
         link.customHost = saved["customHost"] as? String ?? ""
-        link.port = saved["port"] as? Int ?? WifiLink.defaultPort
+        let rawPort = saved["port"] as? Int ?? WifiLink.defaultPort
+        link.port = (1...65535).contains(rawPort) ? rawPort : WifiLink.defaultPort
         link.syncedAtMs = (saved["syncedAt"] as? NSNumber)?.int64Value ?? 0
         return link
     }

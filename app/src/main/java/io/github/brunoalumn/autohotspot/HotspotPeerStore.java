@@ -60,7 +60,7 @@ final class HotspotPeerStore {
         return parseJson(raw);
     }
 
-    static void savePeer(Context context, Peer peer) {
+    static synchronized void savePeer(Context context, Peer peer) {
         List<Peer> peers = loadPeers(context);
         List<Peer> updated = new ArrayList<>();
         boolean replaced = false;
@@ -76,7 +76,7 @@ final class HotspotPeerStore {
         savePeers(context, updated);
     }
 
-    static void removePeer(Context context, String btAddress) {
+    static synchronized void removePeer(Context context, String btAddress) {
         List<Peer> peers = loadPeers(context);
         List<Peer> updated = new ArrayList<>();
         for (Peer existing : peers) {

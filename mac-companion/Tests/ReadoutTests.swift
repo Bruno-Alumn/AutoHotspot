@@ -28,6 +28,8 @@ func readoutTests() {
         expectEqual(BarReadout.gb(63.6), "64G")
         expectEqual(BarReadout.gb(999.4), "999G")
         expectEqual(BarReadout.gb(-3), "0.0G")
+        expectEqual(BarReadout.gb(.nan), "0.0G")
+        expectEqual(BarReadout.gb(.infinity), "0.0G")
     }
 
     test("leaves out what the phone doesn't measure") {

@@ -39,9 +39,14 @@ public final class SwitchHostReceiver extends BroadcastReceiver {
         PendingResult pending = goAsync();
         Handler main = new Handler(Looper.getMainLooper());
         AtomicBoolean finished = new AtomicBoolean();
+        Runnable[] finishRef = new Runnable[1];
         Runnable finish = () -> {
-            if (finished.compareAndSet(false, true)) pending.finish();
+            if (finished.compareAndSet(false, true)) {
+                main.removeCallbacks(finishRef[0]);
+                pending.finish();
+            }
         };
+        finishRef[0] = finish;
         main.postDelayed(finish, MAX_RUN_MS);
 
         HotspotClient.sendCommand(app, target, HotspotProtocol.CMD_ON, (ok, message) -> {

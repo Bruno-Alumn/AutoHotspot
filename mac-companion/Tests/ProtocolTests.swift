@@ -90,6 +90,19 @@ func protocolTests() {
         expectEqual(status("\"bat\":true")?.batteryPct, -1)
         expectEqual(status("\"sig\":\"x\"")?.signalBars, -1)
         expectEqual(status("\"net\":5")?.netType, "5")
+        expectEqual(status("\"host\":true")?.hostName, "true")
+        expectEqual(status("\"host\":false")?.hostName, "false")
+        // Non-finite numbers in strings or direct init never poison status or formatting.
+        let bad = try unwrap(status("\"plan\":true,\"usage\":true,\"remGb\":\"NaN\",\"totGb\":\"Infinity\""))
+        expectEqual(bad.remainingGb, 0)
+        expectEqual(bad.totalGb, 0)
+        let direct = HostStatus(planEnabled: true, usageAccessGranted: true, remainingGb: .nan,
+                                totalGb: .infinity, daysLeft: 5, batteryPct: 50, charging: false,
+                                updatedAtMs: now)
+        expectEqual(direct.remainingGb, 0)
+        expectEqual(direct.totalGb, 0)
+        expectEqual(PhoneText.gb(.nan), "0.0")
+        expectEqual(PhoneText.gb(.infinity), "0.0")
     }
 
     test("Android's escaped slashes and non-ASCII names survive") {

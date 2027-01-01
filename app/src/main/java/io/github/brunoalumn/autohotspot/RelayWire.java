@@ -29,6 +29,7 @@ final class RelayWire {
         int brace = line.indexOf(":{");
         if (brace <= 0) return "";
         String name = line.substring(0, brace).trim();
+        if (name.isEmpty()) return "";
         JSONObject o = body(name + ":", line);
         String id = o == null ? "" : o.optString("id", "");
         return id.isEmpty() ? "" : name + "|" + id;
@@ -43,9 +44,10 @@ final class RelayWire {
 
     /** Cuts between characters, never through an emoji. */
     static String clip(String s, int max) {
+        if (s == null || max <= 0) return "";
         if (s.length() <= max) return s;
         int end = max - 1;
-        if (Character.isHighSurrogate(s.charAt(end - 1))) end--;
+        if (end > 0 && Character.isHighSurrogate(s.charAt(end - 1))) end--;
         return s.substring(0, end) + "…";
     }
 

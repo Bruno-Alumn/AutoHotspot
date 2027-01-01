@@ -217,6 +217,12 @@ final class PeerSession {
         HotspotClient.sendCommand(app, peer, command, (ok, text) -> {
             busyAddress = null;
             busyCommand = null;
+            if (!isSaved(app, key)) {
+                forget(app, key);
+                notifyChanged();
+                for (Listener l : LISTENERS) l.onCommandFinished(ok);
+                return;
+            }
             if (ok) {
                 REACHABLE.add(key);
             } else {
@@ -270,18 +276,20 @@ final class PeerSession {
     }
 
     static void forget(Context context, String btAddress) {
-        clearWakeState(context, btAddress);
-        UiPrefs.setMeteredNudgeDismissed(context, btAddress, false);
-        STATUSES.remove(btAddress);
-        REACHABLE.remove(btAddress);
-        MESSAGES.remove(btAddress);
-        HotspotPeerStore.clearPeerStatus(context, btAddress);
-        WifiPeerStore.remove(context, btAddress);
+        String key = WifiPeerStore.normalizeMac(btAddress);
+        clearWakeState(context, key);
+        UiPrefs.setMeteredNudgeDismissed(context, key, false);
+        STATUSES.remove(key);
+        REACHABLE.remove(key);
+        MESSAGES.remove(key);
+        HotspotPeerStore.clearPeerStatus(context, key);
+        WifiPeerStore.remove(context, key);
     }
 
     private static boolean isSaved(Context context, String btAddress) {
+        String key = WifiPeerStore.normalizeMac(btAddress);
         for (HotspotPeerStore.Peer p : HotspotPeerStore.loadPeers(context)) {
-            if (p.btAddress.equals(btAddress)) return true;
+            if (p.btAddress.equalsIgnoreCase(key)) return true;
         }
         return false;
     }

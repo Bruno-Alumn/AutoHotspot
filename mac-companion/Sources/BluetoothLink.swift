@@ -44,6 +44,7 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private let outgoing: NSMutableData
     private var written = 0
     private(set) var isOpeningChannel = false
+    private var abortedWhileOpening = false
 
     init(address: String, line: String, completion: @escaping (LinkSession, LinkResult) -> Void) {
         self.address = address
@@ -75,6 +76,12 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         tearDown()
     }
 
+    /// Prevents a session cancelled mid-open from sending its command once the channel opens,
+    /// while still finishing so the queue advances after `openRFCOMMChannelSync` unwinds.
+    func abortWhileOpening() {
+        abortedWhileOpening = true
+    }
+
     @objc func sdpQueryComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
         guard completion != nil, channel == nil, !isOpeningChannel else { return }
         guard status == kIOReturnSuccess else {
@@ -102,10 +109,11 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
         let status = device.openRFCOMMChannelSync(&opened, withChannelID: channelID, delegate: self)
         isOpeningChannel = false
 
-        // The timeout can fire while the call above is waiting.
-        guard completion != nil else {
+        // The timeout or a cancel can arrive while the call above pumps the run loop.
+        guard completion != nil, !abortedWhileOpening else {
             opened?.setDelegate(nil)
             opened?.close()
+            if abortedWhileOpening { finish(.failure(.unreachable)) }
             return
         }
         guard status == kIOReturnSuccess, let opened else {
@@ -132,10 +140,15 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!,
                            data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
-        guard completion != nil, let dataPointer else { return }
+        guard completion != nil, let dataPointer, dataLength > 0 else { return }
         received.append(dataPointer.assumingMemoryBound(to: UInt8.self), count: dataLength)
         if let newline = received.firstIndex(of: UInt8(ascii: "\n")) {
-            finishWithReply(received[..<newline])
+            let line = received[..<newline]
+            if line.count > Self.maxReplyBytes {
+                finish(.failure(.badReply))
+            } else {
+                finishWithReply(line)
+            }
         } else if received.count > Self.maxReplyBytes {
             finish(.failure(.badReply))
         }
@@ -178,9 +191,10 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func tearDown() {
         timer?.invalidate()
         timer = nil
-        Self.lingering.insert(self)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.lingerTime) {
-            Self.lingering.remove(self)
+        if Self.lingering.insert(self).inserted {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.lingerTime) {
+                Self.lingering.remove(self)
+            }
         }
         if let channel {
             self.channel = nil
@@ -249,11 +263,16 @@ final class BluetoothLink {
         ticket.completion = nil
         ticket.started = nil
         queue.removeAll { $0 === ticket }
-        // A session that is opening its channel can't be stopped; its result is ignored instead.
-        if let current = active, current.ticket === ticket, !current.session.isOpeningChannel {
-            current.session.cancel()
-            active = nil
-            startNext()
+        // A session that is opening its channel can't be stopped mid-call, but it must not send
+        // its command once the channel opens; it will close and advance the queue upon return.
+        if let current = active, current.ticket === ticket {
+            if current.session.isOpeningChannel {
+                current.session.abortWhileOpening()
+            } else {
+                current.session.cancel()
+                active = nil
+                startNext()
+            }
         }
     }
 

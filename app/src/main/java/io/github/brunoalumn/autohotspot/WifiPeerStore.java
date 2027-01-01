@@ -8,6 +8,7 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -31,7 +32,7 @@ final class WifiPeerStore {
     private static final Pattern IPV4 = Pattern.compile("[0-9]{1,3}(?:\\.[0-9]{1,3}){3}");
     private static final Pattern HOST_NAME = Pattern.compile(
             "[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62})(?:\\.[A-Za-z0-9_-]{1,63})*\\.?");
-    private static final Pattern IPV6 = Pattern.compile("[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*");
+    private static final Pattern HEX_GROUP = Pattern.compile("[0-9A-Fa-f]{1,4}");
 
     static final class Link {
         final String mac;
@@ -177,7 +178,8 @@ final class WifiPeerStore {
                 link.tailscaleIp = o.optString("tailscaleIp", "");
                 link.lanIp = o.optString("lanIp", "");
                 link.customHost = o.optString("customHost", "");
-                link.port = o.optInt("port", WifiPeerTransport.PORT);
+                int port = o.optInt("port", WifiPeerTransport.PORT);
+                link.port = port > 0 && port <= 65535 ? port : WifiPeerTransport.PORT;
                 link.syncedAtMs = o.optLong("syncedAt", 0L);
                 link.sentAddresses = o.optString("sent", "");
                 link.relayPaused = o.optBoolean("paused", false);
@@ -311,21 +313,57 @@ final class WifiPeerStore {
 
     /** An error to show under the field, or null. Empty is fine: it means automatic. */
     static String hostError(String host) {
-        if (host.isEmpty()) return null;
+        if (host == null || host.isEmpty()) return null;
         boolean ok = host.length() <= 253 && (host.matches("[0-9.]+") ? ipv4(host) != null
-                : HOST_NAME.matcher(host).matches() || IPV6.matcher(host).matches());
+                : HOST_NAME.matcher(host).matches() || isIpv6(host));
         return ok ? null : "Enter a name like phone.tailnet.ts.net or an IP address";
+    }
+
+    /** Strict RFC 4291 IPv6 literal check (no DNS lookup). */
+    static boolean isIpv6(String host) {
+        if (host == null || host.isEmpty() || host.indexOf(':') < 0) return false;
+        int doubleColon = host.indexOf("::");
+        if (doubleColon >= 0 && host.indexOf("::", doubleColon + 2) >= 0) return false;
+        boolean compressed = doubleColon >= 0;
+        String[] halves = compressed ? new String[] {
+                host.substring(0, doubleColon), host.substring(doubleColon + 2)
+        } : new String[] {host};
+        int groups = 0;
+        for (int h = 0; h < halves.length; h++) {
+            String part = halves[h];
+            if (part.isEmpty()) continue;
+            if (part.startsWith(":") || part.endsWith(":")) return false;
+            String[] fields = part.split(":", -1);
+            for (int i = 0; i < fields.length; i++) {
+                String f = fields[i];
+                if (f.indexOf('.') >= 0) {
+                    // Embedded IPv4 is only valid as the final 32 bits.
+                    if (h != halves.length - 1 || i != fields.length - 1 || ipv4(f) == null) {
+                        return false;
+                    }
+                    groups += 2;
+                } else if (HEX_GROUP.matcher(f).matches()) {
+                    groups++;
+                } else {
+                    return false;
+                }
+            }
+        }
+        return compressed ? groups < 8 : groups == 8;
     }
 
     /** This phone's own addresses. Reads interfaces only, so it never touches the network. */
     static Addresses localAddresses() {
         List<String[]> found = new ArrayList<>();
         try {
-            for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!nic.isUp()) continue;
-                for (InetAddress a : Collections.list(nic.getInetAddresses())) {
-                    if (a instanceof Inet4Address) {
-                        found.add(new String[] {nic.getName(), a.getHostAddress()});
+            Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
+            if (nics != null) {
+                for (NetworkInterface nic : Collections.list(nics)) {
+                    if (!nic.isUp()) continue;
+                    for (InetAddress a : Collections.list(nic.getInetAddresses())) {
+                        if (a instanceof Inet4Address) {
+                            found.add(new String[] {nic.getName(), a.getHostAddress()});
+                        }
                     }
                 }
             }

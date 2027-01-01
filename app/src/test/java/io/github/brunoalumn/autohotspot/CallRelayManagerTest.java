@@ -277,6 +277,13 @@ public final class CallRelayManagerTest {
     }
 
     @Test
+    public void ringBookSeparatesHostAndCallId() {
+        CallRelayManager.RingBook book = new CallRelayManager.RingBook();
+        book.end("AA", "BC");
+        assertTrue(book.ring("AAB", "C"));
+    }
+
+    @Test
     public void relayIsOffUntilTurnedOnAndAReceiverKeepsItsCalls() {
         FakeContext context = new FakeContext();
         assertFalse(CallRelayManager.isRelayEnabled(context));

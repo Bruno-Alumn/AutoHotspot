@@ -65,4 +65,27 @@ public final class DataPlanTrackerTest {
         assertTrue(parsed.charging);
         assertEquals("64.3 GB", parsed.formattedGbLeft());
     }
+
+    @Test
+    public void shrinkingCycleLengthKeepsAnchorRemainingGb() {
+        FakeContext ctx = new FakeContext();
+        long now = 1_700_000_000_000L;
+        DataPlanTracker.saveConfig(ctx, 150.0, 100.0, 20, 28, now);
+        // Shortening cycle to 7 days when renewal was 20 days away must not put cycleStart in the future.
+        DataPlanTracker.updateKeepingRenewal(ctx, 100.0, 42.5, 7, now);
+        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(ctx);
+        DataPlanTracker.CycleSnapshot snap = DataPlanTracker.computeCycle(cfg, now);
+        assertFalse(snap.rolledOver);
+        assertEquals(42.5, snap.effectiveAnchorGb, 0.001);
+        assertTrue(cfg.cycleStartMs <= now);
+    }
+
+    @Test
+    public void hostStatusSanitizesNonFiniteNumbers() {
+        HotspotProtocol.HostStatus status = new HotspotProtocol.HostStatus(
+                "S24", true, true, Double.NaN, Double.POSITIVE_INFINITY, 5, 80, false, 123L);
+        assertEquals(0.0, status.remainingGb, 0.0);
+        assertEquals(0.0, status.totalGb, 0.0);
+        assertTrue(HotspotProtocol.formatStatusResponse(status).startsWith("STATUS:{"));
+    }
 }

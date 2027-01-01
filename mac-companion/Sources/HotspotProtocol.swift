@@ -80,8 +80,8 @@ struct HostStatus: Equatable {
         self.hostName = hostName
         self.planEnabled = planEnabled
         self.usageAccessGranted = usageAccessGranted
-        self.remainingGb = max(0, remainingGb)
-        self.totalGb = max(0, totalGb)
+        self.remainingGb = remainingGb.isFinite ? max(0, remainingGb) : 0
+        self.totalGb = totalGb.isFinite ? max(0, totalGb) : 0
         self.daysLeft = max(0, daysLeft)
         self.batteryPct = batteryPct
         self.charging = charging
@@ -160,9 +160,15 @@ struct JSONFields {
     func string(_ key: String) -> String? {
         switch object[key] {
         case let text as String: return text
-        case let number as NSNumber: return number.stringValue
+        case let number as NSNumber:
+            return CFGetTypeID(number) == CFBooleanGetTypeID()
+                ? (number.boolValue ? "true" : "false") : number.stringValue
         default: return nil
         }
+    }
+
+    func exactString(_ key: String) -> String? {
+        object[key] as? String
     }
 
     func bool(_ key: String) -> Bool? {
@@ -182,8 +188,13 @@ struct JSONFields {
     func double(_ key: String) -> Double? {
         switch object[key] {
         case let number as NSNumber:
-            return CFGetTypeID(number) == CFBooleanGetTypeID() ? nil : number.doubleValue
-        case let text as String: return Double(text)
+            guard CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else {
+                return nil
+            }
+            return number.doubleValue
+        case let text as String:
+            guard let value = Double(text), value.isFinite else { return nil }
+            return value
         default: return nil
         }
     }

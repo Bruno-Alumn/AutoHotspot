@@ -125,4 +125,27 @@ public final class WifiCryptoTest {
         }
         assertTrue(guard.accept("b", NOW, NOW));
     }
+
+    @Test
+    public void rejectsNon256BitKeysWhenSealingOrOpening() throws Exception {
+        byte[] shortKey = new byte[16];
+        try {
+            WifiCrypto.seal(shortKey, envelope());
+            org.junit.Assert.fail("expected GeneralSecurityException for 128-bit key");
+        } catch (java.security.GeneralSecurityException expected) {}
+        try {
+            WifiCrypto.seal(null, envelope());
+            org.junit.Assert.fail("expected GeneralSecurityException for null key");
+        } catch (java.security.GeneralSecurityException expected) {}
+        assertNull(WifiCrypto.open(shortKey, WifiCrypto.seal(KEY, envelope())));
+    }
+
+    @Test
+    public void replayGuardRejectsLineBreaksAndHandlesNullInit() {
+        WifiCrypto.ReplayGuard guard = new WifiCrypto.ReplayGuard(null, null);
+        assertFalse(guard.accept("id\ninjected", NOW, NOW));
+        assertFalse(guard.accept("id\rinjected", NOW, NOW));
+        assertTrue(guard.accept("clean-id", NOW, NOW));
+        assertFalse(guard.accept("clean-id", NOW, NOW));
+    }
 }

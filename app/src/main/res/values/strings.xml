@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="renews_on">Renews %1$s</string>
+    <string name="wifi_syncing">Syncing…</string>
+    <string name="wifi_sync_bluetooth">Sync now over Bluetooth</string>
+</resources>

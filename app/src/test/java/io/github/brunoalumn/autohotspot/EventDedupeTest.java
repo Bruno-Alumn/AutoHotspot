@@ -77,8 +77,17 @@ public final class EventDedupeTest {
         assertEquals("OTP|x", RelayWire.eventKey(OtpForwarder.formatOtpCommand(
                 new OtpForwarder.OtpPayload("7741", "Bank", NOW), "x")));
         for (String line : new String[] {null, "", "PING", "OTP:{\"code\":\"7741\"}", "SMS_IN:{",
-                "CALL_ANSWER:{\"call\":\"7\"}", ":{\"id\":\"7\"}"}) {
+                "CALL_ANSWER:{\"call\":\"7\"}", ":{\"id\":\"7\"}", "   :{\"id\":\"7\"}"}) {
             assertEquals(line, "", RelayWire.eventKey(line));
         }
+    }
+
+    @Test
+    public void clipHandlesSmallAndNullBoundsSafely() {
+        assertEquals("", RelayWire.clip(null, 5));
+        assertEquals("", RelayWire.clip("abc", 0));
+        assertEquals("", RelayWire.clip("abc", -1));
+        assertEquals("…", RelayWire.clip("abc", 1));
+        assertEquals("a…", RelayWire.clip("abc", 2));
     }
 }

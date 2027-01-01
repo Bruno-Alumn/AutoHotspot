@@ -1,14 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <!-- RemoteViews only: the launcher inflates this, so no custom or Material views. -->
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:id="@android:id/background"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg"
     android:clipToOutline="true"
-    android:orientation="vertical"
     android:padding="8dp"
     tools:ignore="HardcodedText">
 
@@ -16,6 +15,7 @@
         android:id="@+id/widget_header"
         android:layout_width="match_parent"
         android:layout_height="32dp"
+        android:layout_alignParentTop="true"
         android:layout_marginBottom="4dp"
         android:gravity="center_vertical"
         android:orientation="horizontal"
@@ -60,8 +60,10 @@
     <LinearLayout
         android:id="@+id/widget_slots"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
+        android:layout_height="match_parent"
+        android:layout_alignParentBottom="true"
+        android:layout_alignWithParentIfMissing="true"
+        android:layout_below="@id/widget_header"
         android:baselineAligned="false"
         android:orientation="horizontal">
 
@@ -176,12 +178,14 @@
     <TextView
         android:id="@+id/widget_empty"
         android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
+        android:layout_height="match_parent"
+        android:layout_alignParentBottom="true"
+        android:layout_alignWithParentIfMissing="true"
+        android:layout_below="@id/widget_header"
         android:gravity="center"
         android:maxLines="2"
         android:text="No phones yet. Tap to add one."
         android:textColor="@color/on_surface_variant"
         android:textSize="13sp"
         android:visibility="gone" />
-</LinearLayout>
+</RelativeLayout>

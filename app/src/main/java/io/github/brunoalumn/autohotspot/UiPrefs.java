@@ -78,12 +78,16 @@ final class UiPrefs {
     }
 
     static void clearWake(Context context, String btAddress) {
-        if (!btAddress.equalsIgnoreCase(prefs(context).getString(KEY_LAST_WAKE_ADDRESS, ""))) return;
+        if (btAddress == null
+                || !btAddress.equalsIgnoreCase(prefs(context).getString(KEY_LAST_WAKE_ADDRESS, ""))) {
+            return;
+        }
         prefs(context).edit().remove(KEY_LAST_WAKE_ADDRESS).remove(KEY_LAST_WAKE_TIME_MS).apply();
     }
 
     /** When this phone last accepted a wake inside the 10-minute window, or 0. */
     static long activeWakeMs(Context context, String btAddress, long nowMs) {
+        if (btAddress == null) return 0L;
         SharedPreferences p = prefs(context);
         if (!btAddress.equalsIgnoreCase(p.getString(KEY_LAST_WAKE_ADDRESS, ""))) return 0L;
         long at = p.getLong(KEY_LAST_WAKE_TIME_MS, 0L);
@@ -136,7 +140,8 @@ final class UiPrefs {
     }
 
     private static String meteredKey(String btAddress) {
-        return KEY_METERED_DISMISSED_PREFIX + btAddress.trim().toUpperCase(Locale.ROOT);
+        return KEY_METERED_DISMISSED_PREFIX
+                + (btAddress == null ? "" : btAddress.trim().toUpperCase(Locale.ROOT));
     }
 
     private static SharedPreferences prefs(Context context) {

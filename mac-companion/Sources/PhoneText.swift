@@ -28,7 +28,7 @@ enum PhoneText {
 
     /// "42.3", or "150" from 100 GB up.
     static func gb(_ value: Double) -> String {
-        let safe = max(0, value)
+        let safe = value.isFinite ? max(0, value) : 0
         return String(format: safe >= 99.95 ? "%.0f" : "%.1f", locale: locale, safe)
     }
 
@@ -179,7 +179,7 @@ enum BarReadout {
 
     /// "64G", or "4.2G" under 10 GB, where the tenths still matter.
     static func gb(_ value: Double) -> String {
-        let safe = max(0, value)
+        let safe = value.isFinite ? max(0, value) : 0
         return String(format: safe >= 9.95 ? "%.0fG" : "%.1fG", locale: locale, safe)
     }
 

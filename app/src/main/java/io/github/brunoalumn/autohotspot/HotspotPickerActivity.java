@@ -7,10 +7,13 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
@@ -57,6 +60,7 @@ public final class HotspotPickerActivity extends Activity
     };
     private final Consumer<Boolean> blurListener = enabled -> applyBackdrop();
     private final Map<String, PeerCardView> cards = new LinkedHashMap<>();
+    private OnBackInvokedCallback backCallback;
 
     private UiKit kit;
     private LinearLayout sheet;
@@ -74,6 +78,11 @@ public final class HotspotPickerActivity extends Activity
         getWindow().setDecorFitsSystemWindows(false);
         PeerSession.addListener(this);
         getWindowManager().addCrossWindowBlurEnabledListener(blurListener);
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = this::dismissSheet;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
         applyBackdrop();
         mountSheet();
         if (savedInstanceState == null) animateIn();
@@ -94,6 +103,12 @@ public final class HotspotPickerActivity extends Activity
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        if (sheet != null) sheet.animate().cancel();
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
         PeerSession.removeListener(this);
         getWindowManager().removeCrossWindowBlurEnabledListener(blurListener);
         super.onDestroy();
@@ -102,7 +117,7 @@ public final class HotspotPickerActivity extends Activity
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        mountSheet();
+        if (!dismissing) mountSheet();
     }
 
     @Override
@@ -221,6 +236,7 @@ public final class HotspotPickerActivity extends Activity
         });
 
         setContentView(backdrop);
+        backdrop.requestApplyInsets();
         WindowInsetsController bars = getWindow().getInsetsController();
         if (bars != null) {
             int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
@@ -250,7 +266,9 @@ public final class HotspotPickerActivity extends Activity
         copy.addView(statusLine, kit.fullWidth(1));
         row.addView(copy, kit.weighted(1f, 0));
         row.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
-            v.animate().rotationBy(360f).setDuration(500).start();
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                v.animate().rotationBy(360f).setDuration(500).start();
+            }
             PeerSession.poll(this);
         }), kit.square(48, 4));
         header.addView(row, kit.fullWidth(0));
@@ -416,8 +434,14 @@ public final class HotspotPickerActivity extends Activity
     private void openWifiPanel() {
         try {
             startActivity(new Intent(Settings.Panel.ACTION_WIFI));
-        } catch (Throwable ignored) {
-            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+        } catch (RuntimeException ignored) {
+            try {
+                startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+            } catch (RuntimeException ignoredAgain) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                } catch (RuntimeException ignoredLast) {}
+            }
         }
         finish();
     }
@@ -443,7 +467,11 @@ public final class HotspotPickerActivity extends Activity
         float dim = getWindow().getAttributes().dimAmount;
         sheet.animate().translationYBy(Math.max(0f, distance)).setDuration(200)
                 .setInterpolator(new AccelerateInterpolator())
-                .setUpdateListener(a -> getWindow().setDimAmount(dim * (1f - a.getAnimatedFraction())))
+                .setUpdateListener(a -> {
+                    if (!isDestroyed()) {
+                        getWindow().setDimAmount(dim * (1f - a.getAnimatedFraction()));
+                    }
+                })
                 .withEndAction(this::finishQuietly)
                 .start();
     }
@@ -470,6 +498,7 @@ public final class HotspotPickerActivity extends Activity
                     sheet.animate().cancel();
                     sheet.setAlpha(1f);
                     downY = e.getRawY() - sheet.getTranslationY();
+                    if (velocity != null) velocity.recycle();
                     velocity = VelocityTracker.obtain();
                     track(e);
                     return true;
@@ -487,8 +516,9 @@ public final class HotspotPickerActivity extends Activity
                         velocity = null;
                     }
                     float moved = sheet.getTranslationY();
+                    int height = sheet.getHeight();
                     boolean dismiss = e.getActionMasked() == MotionEvent.ACTION_UP
-                            && (moved > sheet.getHeight() * DISMISS_FRACTION
+                            && ((height > 0 && moved > height * DISMISS_FRACTION)
                             || (moved > 0f && vy > flingVelocity));
                     if (dismiss) {
                         dismissSheet();

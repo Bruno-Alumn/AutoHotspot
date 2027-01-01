@@ -76,10 +76,11 @@ public final class CallActionReceiver extends BroadcastReceiver {
             else CallRelayManager.finishTyped(app, call, "Sent via " + call.host);
             return;
         }
-        String error = SmsRelayManager.describeError(call.host, r.reply);
-        boolean stillRinging = r.reply == null
-                || CallRelayManager.ERR_NO_CALL_PERM.equals(r.reply)
-                || CallRelayManager.ERR_CALL_FAILED.equals(r.reply);
+        String reply = r.reply == null ? null : r.reply.trim();
+        String error = SmsRelayManager.describeError(call.host, reply);
+        boolean stillRinging = reply == null
+                || CallRelayManager.ERR_NO_CALL_PERM.equals(reply)
+                || CallRelayManager.ERR_CALL_FAILED.equals(reply);
         if (stillRinging) {
             CallRelayManager.onActionFailed(app, call, error, !text.isEmpty());
         } else {

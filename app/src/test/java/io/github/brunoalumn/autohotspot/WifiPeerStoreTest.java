@@ -248,9 +248,36 @@ public final class WifiPeerStoreTest {
 
     @Test
     public void checksTypedAddresses() {
+        assertNull(WifiPeerStore.hostError(null));
         for (String ok : new String[] {"", "100.101.1.1", "s24", "s24.tail1234.ts.net",
-                "fd7a:115c:a1e0::1"}) assertNull(ok, WifiPeerStore.hostError(ok));
+                "fd7a:115c:a1e0::1", "::1", "::ffff:192.168.1.20",
+                "2001:db8:85a3:0:0:8a2e:370:7334"}) {
+            assertNull(ok, WifiPeerStore.hostError(ok));
+        }
         for (String bad : new String[] {"300.1.1.1", "1.2.3", "http://s24", "s24:47831", "a b",
-                "-x", "s24/x"}) assertNotNull(bad, WifiPeerStore.hostError(bad));
+                "-x", "s24/x", ":", ":::", "cafe:47831", "fd7a::1::2", "fd7a:115c:a1e0::1:"}) {
+            assertNotNull(bad, WifiPeerStore.hostError(bad));
+        }
+    }
+
+    @Test
+    public void clampsOutOfRangePersistedPort() {
+        List<Link> parsed = WifiPeerStore.parseLinks(
+                "[{\"mac\":\"AA:BB:CC:DD:EE:01\",\"port\":0},{\"mac\":\"AA:BB:CC:DD:EE:02\",\"port\":99999}]");
+        assertEquals(2, parsed.size());
+        assertEquals(WifiPeerTransport.PORT, parsed.get(0).port);
+        assertEquals(WifiPeerTransport.PORT, parsed.get(1).port);
+    }
+
+    @Test
+    public void otpRequiresPeerApprovalJustLikeCallsAndTexts() {
+        OtpForwarder.setOtpForwardEnabled(samsung, true);
+        syncFromOppo();
+        assertFalse("unapproved synced peer must not push OTPs",
+                HotspotHostService.isOtpAllowed(samsung, OPPO));
+        WifiPeerStore.setRelayAllowed(samsung, OPPO, true);
+        assertTrue(HotspotHostService.isOtpAllowed(samsung, OPPO));
+        WifiPeerStore.setRelayAllowed(samsung, OPPO, false);
+        assertFalse(HotspotHostService.isOtpAllowed(samsung, OPPO));
     }
 }

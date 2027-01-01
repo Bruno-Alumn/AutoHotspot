@@ -66,10 +66,11 @@ func linkTests() {
 
     test("accepts names and addresses a person would type, and nothing else") {
         for host in ["", "phone.tailnet.ts.net", "find-n5", "100.101.1.2", "192.168.1.30",
-                     "fd7a:115c:a1e0::1", "phone.local."] {
+                     "fd7a:115c:a1e0::1", "::1", "::ffff:192.168.1.30", "phone.local."] {
             expectNil(NetAddress.hostError(host), host)
         }
-        for host in ["1.2.3", "300.1.1.1", "has space", "http://phone", "phone:47831", "-phone",
+        for host in ["1.2.3", "300.1.1.1", "has space", "http://phone", "phone:47831",
+                     "cafe:47831", ":", "::::", "fd7a::1::2", "99999::1", "-phone",
                      "a..b", String(repeating: "a", count: 254)] {
             expect(NetAddress.hostError(host) != nil, host)
         }
@@ -346,5 +347,14 @@ func linkTests() {
                     ["a": now + 45 * 60_000, "b": now + 60 * 60_000])
         store.setOffTimer(nil, for: "a")
         expectEqual(store.offTimers, ["b": now + 60 * 60_000])
+    }
+
+    test("clamps an out-of-range persisted port back to the default") {
+        let defaults = freshDefaults()
+        defaults.set([phoneAddress: ["port": 0, "lanIp": "192.168.1.30"]], forKey: "wifiLinks")
+        let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+        defaults.set([phoneAddress: ["port": 99999]], forKey: "wifiLinks")
+        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
     }
 }

@@ -177,8 +177,9 @@ final class SmartHostPicker {
      * calling back, if a pick is already running.
      */
     static boolean pick(Context context, List<HotspotPeerStore.Peer> peers, PickCallback callback) {
+        List<HotspotPeerStore.Peer> copy = peers == null ? List.of() : new ArrayList<>(peers);
         if (!RUNNING.compareAndSet(false, true)) return false;
-        gather(context.getApplicationContext(), new ArrayList<>(peers), best -> {
+        gather(context.getApplicationContext(), copy, best -> {
             RUNNING.set(false);
             if (callback != null) callback.onPicked(best);
         });
@@ -194,9 +195,10 @@ final class SmartHostPicker {
      */
     static boolean pickAndWake(Context context, List<HotspotPeerStore.Peer> peers,
                                Callback callback) {
+        List<HotspotPeerStore.Peer> copy = peers == null ? List.of() : new ArrayList<>(peers);
         if (!RUNNING.compareAndSet(false, true)) return false;
         Context app = context.getApplicationContext();
-        gather(app, new ArrayList<>(peers), best -> {
+        gather(app, copy, best -> {
             if (best == null) {
                 RUNNING.set(false);
                 if (callback != null) callback.onComplete(null, false, "No paired phones yet");
@@ -215,43 +217,48 @@ final class SmartHostPicker {
     private static void gather(Context app, List<HotspotPeerStore.Peer> peers,
                                PickCallback callback) {
         Thread worker = new Thread(() -> {
-            long startedAt = System.currentTimeMillis();
-            int n = peers.size();
-            AtomicReferenceArray<Candidate> answers = new AtomicReferenceArray<>(n);
-            CountDownLatch pending = new CountDownLatch(n);
-            for (int i = 0; i < n; i++) {
-                int slot = i;
-                HotspotPeerStore.Peer peer = peers.get(i);
-                HotspotClient.queryStatus(app, peer, (status, live) -> {
-                    // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely
-                    // out of range too: it ranks with the phones that didn't answer.
-                    answers.set(slot, new Candidate(peer, status,
-                            live && !HotspotClient.routeOf(peer.btAddress).isWifi()));
-                    pending.countDown();
-                });
-            }
+            PickResult best = null;
             try {
-                pending.await(GATHER_WINDOW_MS, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-
-            List<Candidate> candidates = new ArrayList<>(n);
-            for (int i = 0; i < n; i++) {
-                Candidate c = answers.get(i);
-                if (c == null) {
+                long startedAt = System.currentTimeMillis();
+                int n = peers.size();
+                AtomicReferenceArray<Candidate> answers = new AtomicReferenceArray<>(n);
+                CountDownLatch pending = new CountDownLatch(n);
+                for (int i = 0; i < n; i++) {
+                    int slot = i;
                     HotspotPeerStore.Peer peer = peers.get(i);
-                    HotspotProtocol.HostStatus cached =
-                            HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
-                    // Our check may be queued behind another one that this phone just answered.
-                    c = new Candidate(peer, cached,
-                            cached != null && cached.updatedAtMs >= startedAt
-                                    && !HotspotClient.routeOf(peer.btAddress).isWifi());
+                    HotspotClient.queryStatus(app, peer, (status, live) -> {
+                        // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely
+                        // out of range too: it ranks with the phones that didn't answer.
+                        answers.set(slot, new Candidate(peer, status,
+                                live && !HotspotClient.routeOf(peer.btAddress).isWifi()));
+                        pending.countDown();
+                    });
                 }
-                candidates.add(c);
+                try {
+                    pending.await(GATHER_WINDOW_MS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+
+                List<Candidate> candidates = new ArrayList<>(n);
+                for (int i = 0; i < n; i++) {
+                    Candidate c = answers.get(i);
+                    if (c == null) {
+                        HotspotPeerStore.Peer peer = peers.get(i);
+                        HotspotProtocol.HostStatus cached =
+                                HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
+                        // Our check may be queued behind another one that this phone just answered.
+                        c = new Candidate(peer, cached,
+                                cached != null && cached.updatedAtMs >= startedAt
+                                        && !HotspotClient.routeOf(peer.btAddress).isWifi());
+                    }
+                    candidates.add(c);
+                }
+                best = pickBest(candidates, System.currentTimeMillis());
+            } finally {
+                PickResult result = best;
+                main().post(() -> callback.onPicked(result));
             }
-            PickResult best = pickBest(candidates, System.currentTimeMillis());
-            main().post(() -> callback.onPicked(best));
         }, "smart-pick");
         worker.start();
     }

@@ -44,6 +44,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
@@ -60,6 +62,11 @@ public final class MainActivity extends KitActivity
     private static final long NETWORK_SETTLE_MS = 300L;
     private static final int PLAN_SPLIT_WIDTH_DP = 560;
     private static final String STATE_ADD_PENDING = "add_pending";
+    private static final ExecutorService DAILY_BURN_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "daily-burn");
+        t.setDaemon(true);
+        return t;
+    });
 
     private enum HostState { OFF, PERMISSION_NEEDED, BLUETOOTH_OFF, READY }
 
@@ -75,11 +82,13 @@ public final class MainActivity extends KitActivity
         @Override
         public void onReceive(Context context, Intent intent) {
             refresh();
-            if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) {
+            if (intent != null && intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)
+                    == BluetoothAdapter.STATE_ON) {
                 pollPeers();
             }
         }
     };
+    private boolean bluetoothRegistered;
     /** Joining or leaving Wi-Fi changes what a woken phone's card should offer. */
     private final ConnectivityManager.NetworkCallback networkCallback =
             new ConnectivityManager.NetworkCallback() {
@@ -130,6 +139,7 @@ public final class MainActivity extends KitActivity
     private LinearLayout planCard;
     private String planShape = "";
     private Consumer<HotspotProtocol.HostStatus> planBinder;
+    private int dailyBurnGeneration;
 
     // ── Lifecycle ──
 
@@ -166,14 +176,23 @@ public final class MainActivity extends KitActivity
     @Override
     protected void onResume() {
         super.onResume();
-        ContextCompat.registerReceiver(this, bluetoothReceiver,
-                new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED);
+        if (!bluetoothRegistered) {
+            ContextCompat.registerReceiver(this, bluetoothReceiver,
+                    new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                    ContextCompat.RECEIVER_EXPORTED);
+            bluetoothRegistered = true;
+        }
         watchNetwork();
         HotspotSleepTimer.restoreIfPending(this, PeerSession::onSleepTimerFired);
         startHostServiceIfAllowed();
         // Settings may have changed the role behind this screen.
         if (!role().equals(mountedRole)) mount();
-        refresh();
+        else refresh();
+        if (addPending) {
+            boolean add = granted(Manifest.permission.BLUETOOTH_CONNECT);
+            addPending = false;
+            if (add && isReceiver()) handler.post(this::showAddPhoneSheet);
+        }
         pollPeers();
         handler.postDelayed(tick, TICK_MS);
     }
@@ -181,9 +200,19 @@ public final class MainActivity extends KitActivity
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
-        unregisterReceiver(bluetoothReceiver);
+        handler.removeCallbacks(refreshPeers);
+        if (bluetoothRegistered) {
+            bluetoothRegistered = false;
+            try {
+                unregisterReceiver(bluetoothReceiver);
+            } catch (IllegalArgumentException ignored) {}
+        }
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
-        if (watchingNetwork && cm != null) cm.unregisterNetworkCallback(networkCallback);
+        if (watchingNetwork && cm != null) {
+            try {
+                cm.unregisterNetworkCallback(networkCallback);
+            } catch (RuntimeException ignored) {}
+        }
         watchingNetwork = false;
         super.onPause();
     }
@@ -244,6 +273,7 @@ public final class MainActivity extends KitActivity
         planCard = null;
         planShape = "";
         planBinder = null;
+        dailyBurnGeneration++;
         firstBind = true;
 
         String role = role();
@@ -596,7 +626,7 @@ public final class MainActivity extends KitActivity
         Context app = getApplicationContext();
         boolean started = SmartHostPicker.pick(app, peers, best -> {
             pickingBest = false;
-            if (isDestroyed()) return;
+            if (isFinishing() || isDestroyed()) return;
             refreshPeers();
             if (best == null) return;
             if (PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
@@ -643,6 +673,7 @@ public final class MainActivity extends KitActivity
         bestShown = best;
         for (int i = 0; i < models.size(); i++) {
             PeerCardView card = peerCards.get(models.get(i).address);
+            if (card == null) continue;
             // Nor should another phone's Connect stand out while one is in use or none can answer.
             card.setBestActionShown(best || inUse || (blocked && models.size() >= 2));
             card.bind(models.get(i));
@@ -865,6 +896,7 @@ public final class MainActivity extends KitActivity
 
     @SuppressLint("MissingPermission") // Checked on the first line.
     private void showAddPhoneSheet() {
+        if (isFinishing() || isDestroyed()) return;
         if (!granted(Manifest.permission.BLUETOOTH_CONNECT)) {
             addPending = true;
             requestMissingPermissions();
@@ -1185,15 +1217,17 @@ public final class MainActivity extends KitActivity
                     PeerUiModel.gaugeDescription(s.remainingGb, s.totalGb));
             gauge.setPaceMarker(usageOk ? s.daysLeft / (float) s.cycleDays : -1f);
             days.setText(s.daysLeft == 1 ? "1 day left" : s.daysLeft + " days left");
-            renews.setText("Renews " + DateUtils.formatDateTime(this, snapshot.nextRenewalMs,
-                    DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_MONTH
-                            | DateUtils.FORMAT_NO_YEAR));
+            renews.setText(getString(R.string.renews_on, DateUtils.formatDateTime(
+                    this, snapshot.nextRenewalMs, DateUtils.FORMAT_SHOW_DATE
+                            | DateUtils.FORMAT_ABBREV_MONTH | DateUtils.FORMAT_NO_YEAR)));
             if (!usageOk) return;
+            int burnGen = ++dailyBurnGeneration;
             Context app = getApplicationContext();
-            new Thread(() -> {
+            DAILY_BURN_EXECUTOR.execute(() -> {
                 DailyBurnStore.BurnSummary week =
                         DailyBurnStore.queryLast7Days(app, s.remainingGb, s.daysLeft, now);
                 handler.post(() -> {
+                    if (isDestroyed() || burnGen != dailyBurnGeneration) return;
                     boolean known = !week.days.isEmpty();
                     if (known) {
                         chart.setData(week);
@@ -1205,7 +1239,7 @@ public final class MainActivity extends KitActivity
                             ? "About " + PeerUiModel.formatGb(s.remainingGb / s.daysLeft)
                             + " GB/day until then" : "");
                 });
-            }, "daily-burn").start();
+            });
         };
     }
 

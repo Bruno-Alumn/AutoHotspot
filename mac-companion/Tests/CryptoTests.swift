@@ -108,16 +108,27 @@ func cryptoTests() {
         expectNil(WifiCrypto.open(key: key, frame: try sealed("{\"ts\":1,\"payload\":\"p\"}")))
         expectNil(WifiCrypto.open(key: key, frame: try sealed("{\"id\":\"i\",\"payload\":\"p\"}")))
         expectNil(WifiCrypto.open(key: key, frame: try sealed("{\"id\":\"i\",\"ts\":1}")))
+        expectNil(WifiCrypto.open(key: key, frame: try sealed("{\"id\":123,\"ts\":1,\"payload\":\"p\"}")))
+        expectNil(WifiCrypto.open(key: key, frame: try sealed("{\"id\":\"i\",\"ts\":1,\"payload\":true}")))
         // The sender's address and name are optional, as on Android.
         expectEqual(WifiCrypto.open(key: key, frame: try sealed("{\"id\":\"i\",\"ts\":1,\"payload\":\"p\"}")),
                     .init(id: "i", ts: 1, fromMac: "", fromName: "", payload: "p"))
     }
 
     test("opens frames whether or not the base64 is padded or has spaces around it") {
-        let sealed = try WifiCrypto.seal(key: key, envelope: envelope())
-        expectEqual(WifiCrypto.open(key: key, frame: sealed + " \r"), envelope())
-        let unpadded = sealed.replacingOccurrences(of: "=", with: "")
-        expectEqual(WifiCrypto.open(key: key, frame: unpadded), envelope())
+        // Cover all three raw-byte length classes mod 3: 0, 1 (needs ==), and 2 (needs =).
+        for suffix in ["", "a", "ab"] {
+            var env = envelope()
+            env.payload += suffix
+            let sealed = try WifiCrypto.seal(key: key, envelope: env)
+            expectEqual(WifiCrypto.open(key: key, frame: sealed + " \r"), env, "padded '\(suffix)'")
+            let unpadded = sealed.replacingOccurrences(of: "=", with: "")
+            expectEqual(WifiCrypto.open(key: key, frame: unpadded), env, "unpadded '\(suffix)'")
+            if sealed.hasSuffix("==") {
+                // Single '=' where '==' is required must be rejected as malformed padding.
+                expectNil(WifiCrypto.open(key: key, frame: String(sealed.dropLast())))
+            }
+        }
     }
 
     test("keys are exactly 256 bits") {

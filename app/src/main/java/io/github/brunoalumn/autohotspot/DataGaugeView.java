@@ -22,6 +22,10 @@ final class DataGaugeView extends View {
     private float pace = -1f;
     private ValueAnimator animator;
 
+    DataGaugeView(Context context) {
+        this(context, Math.round(8f * context.getResources().getDisplayMetrics().density));
+    }
+
     DataGaugeView(Context context, int fixedHeightPx) {
         super(context);
         this.fixedHeightPx = Math.max(1, fixedHeightPx);

@@ -12,6 +12,7 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.provider.Settings;
 import android.util.Log;
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -197,12 +198,13 @@ final class PeerRelayClient {
         boolean bluetoothOpen = problem == Problem.NONE;
         Long lastWifi = LAST_WIFI.get(key);
         boolean wifiFirst = sticky && wifiOpen && lastWifi != null
-                && System.currentTimeMillis() - lastWifi < ROUTE_MEMORY_MS;
+                && monotonicMs() - lastWifi < ROUTE_MEMORY_MS;
 
         long start = System.nanoTime();
         long deadline = start + TimeUnit.MILLISECONDS.toNanos(budgetMs);
         BlockingQueue<Result> finished = new LinkedBlockingQueue<>();
         AtomicReference<BluetoothSocket> socket = new AtomicReference<>();
+        AtomicReference<Closeable> wifiActive = new AtomicReference<>();
         AtomicBoolean cancelled = new AtomicBoolean();
         boolean bluetoothStarted = false;
         boolean wifiStarted = false;
@@ -234,7 +236,7 @@ final class PeerRelayClient {
                     POOL.execute(() -> {
                         Result r = null;
                         try {
-                            r = overWifi(app, link, line, deadline);
+                            r = overWifi(app, link, line, deadline, cancelled, wifiActive);
                         } catch (RuntimeException e) {
                             // An uncaught one on this thread would end the app. Never log the line.
                             Log.d(TAG, "Wi-Fi link failed: " + e.getClass().getSimpleName());
@@ -260,6 +262,7 @@ final class PeerRelayClient {
         } finally {
             cancelled.set(true);
             closeQuietly(socket.get());
+            closeQuietly(wifiActive.get());
         }
         if (overWifi != null) return overWifi;
         return new Result(null, Route.NONE, problem != Problem.NONE ? problem : Problem.UNREACHABLE);
@@ -286,11 +289,14 @@ final class PeerRelayClient {
     }
 
     /** Null when no address answered with this phone's key. */
-    private static Result overWifi(Context app, WifiPeerStore.Link link, String line, long deadline) {
+    private static Result overWifi(Context app, WifiPeerStore.Link link, String line, long deadline,
+                                   AtomicBoolean cancelled, AtomicReference<Closeable> active) {
         long left = msLeft(deadline);
-        if (left < MIN_ATTEMPT_MS) return null;
+        if (left < MIN_ATTEMPT_MS || cancelled.get()) return null;
         WifiPeerTransport.Reply reply = WifiPeerTransport.exchange(link.hosts(), link.port,
-                link.peerKey(), localName(app), line, (int) Math.min(left, WIFI_CONNECT_MS), (int) left);
+                link.peerKey(), localName(app), line, (int) Math.min(left, WIFI_CONNECT_MS),
+                (int) left, cancelled, active);
+        if (cancelled.get()) return null;
         if (reply == null) {
             LAST_WIFI.remove(link.mac);
             return null;
@@ -301,7 +307,7 @@ final class PeerRelayClient {
 
     /** That phone was just reached, or just wrote, over Wi-Fi. */
     static void noteWifi(Context app, String mac, String remoteIp) {
-        LAST_WIFI.put(WifiPeerStore.normalizeMac(mac), System.currentTimeMillis());
+        LAST_WIFI.put(WifiPeerStore.normalizeMac(mac), monotonicMs());
         WifiPeerStore.noteAddress(app, mac, remoteIp);
     }
 
@@ -379,9 +385,9 @@ final class PeerRelayClient {
         return WATCHDOG.schedule(() -> closeQuietly(socket), Math.max(0L, ms), TimeUnit.MILLISECONDS);
     }
 
-    private static void closeQuietly(BluetoothSocket socket) {
-        if (socket == null) return;
-        try { socket.close(); } catch (Throwable ignored) {}
+    private static void closeQuietly(Closeable c) {
+        if (c == null) return;
+        try { c.close(); } catch (Throwable ignored) {}
     }
 
     /**
@@ -478,8 +484,15 @@ final class PeerRelayClient {
      */
     static void forEachTarget(Context context, Consumer<String> send, Runnable onDone) {
         Context app = context.getApplicationContext();
-        Runnable done = once(onDone);
-        WATCHDOG.schedule(done, PUSH_BUDGET_MS, TimeUnit.MILLISECONDS);
+        AtomicReference<ScheduledFuture<?>> timer = new AtomicReference<>();
+        Runnable done = once(() -> {
+            ScheduledFuture<?> f = timer.get();
+            if (f != null) f.cancel(false);
+            if (onDone != null) onDone.run();
+        });
+        if (onDone != null) {
+            timer.set(WATCHDOG.schedule(done, PUSH_BUDGET_MS, TimeUnit.MILLISECONDS));
+        }
         // Texts arrive on the main thread, and asking Bluetooth for its pairings can take a while.
         POOL.execute(() -> {
             List<String> targets;
@@ -518,8 +531,15 @@ final class PeerRelayClient {
 
     /** Off the main thread, for a broadcast that must finish in time whatever happens. */
     static void runWithin(long ms, Runnable work, Runnable onDone) {
-        Runnable done = once(onDone);
-        WATCHDOG.schedule(done, ms, TimeUnit.MILLISECONDS);
+        AtomicReference<ScheduledFuture<?>> timer = new AtomicReference<>();
+        Runnable done = once(() -> {
+            ScheduledFuture<?> f = timer.get();
+            if (f != null) f.cancel(false);
+            if (onDone != null) onDone.run();
+        });
+        if (onDone != null) {
+            timer.set(WATCHDOG.schedule(done, ms, TimeUnit.MILLISECONDS));
+        }
         POOL.execute(() -> {
             try {
                 work.run();
@@ -546,13 +566,14 @@ final class PeerRelayClient {
 
     /** After any Bluetooth contact, so the Wi-Fi link sets itself up and follows new addresses. */
     private static void syncIfNeeded(Context app, String mac, boolean keyLost) {
-        long now = System.currentTimeMillis();
+        long monoNow = monotonicMs();
         Long tried = LAST_SYNC_TRY.get(mac);
-        if (tried != null && now - tried < (keyLost ? KEY_LOST_RETRY_MS : SYNC_RETRY_MS)) return;
+        if (tried != null && monoNow - tried < (keyLost ? KEY_LOST_RETRY_MS : SYNC_RETRY_MS)) return;
         WifiPeerStore.Link link = WifiPeerStore.find(app, mac);
-        if (!keyLost && link != null && link.isSynced() && Math.abs(now - link.syncedAtMs) < RESYNC_MS
+        if (!keyLost && link != null && link.isSynced()
+                && Math.abs(System.currentTimeMillis() - link.syncedAtMs) < RESYNC_MS
                 && link.sentAddresses.equals(WifiPeerStore.localAddresses().signature())) return;
-        LAST_SYNC_TRY.put(mac, now);
+        LAST_SYNC_TRY.put(mac, monoNow);
         POOL.execute(() -> {
             try {
                 sync(app, mac);
@@ -566,7 +587,7 @@ final class PeerRelayClient {
     static SyncResult sync(Context context, String mac) {
         Context app = context.getApplicationContext();
         String key = WifiPeerStore.normalizeMac(mac);
-        LAST_SYNC_TRY.put(key, System.currentTimeMillis());
+        LAST_SYNC_TRY.put(key, monotonicMs());
         BluetoothAdapter adapter = adapter(app);
         if (bluetoothProblem(app, adapter, key) != Problem.NONE) return SyncResult.UNREACHABLE;
         WifiPeerStore.Addresses local = WifiPeerStore.localAddresses();

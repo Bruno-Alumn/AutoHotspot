@@ -113,6 +113,7 @@ func updateTests() {
         expectNil(UpdateCheck.pickAsset([]).map(\.version))
         for name in ["AutoHotspot-v2.1.0.apk", "AutoHotspotBar-macos-v2.1.0.zip.sha256",
                      "AutoHotspotBar-macos-v2.1.0.dmg", "AutoHotspotBar-macos-v.zip",
+                     "AutoHotspotBar-macos-vv2.1.0.zip", "AutoHotspotBar-macos-v 2.1.0 .zip",
                      "AutoHotspotBar-macos-vlatest.zip", "AutoHotspotBar-macos-v2.1.0 (1).zip",
                      "Old-AutoHotspotBar-macos-v2.1.0.zip", "AutoHotspotBar-linux-v2.1.0.zip"] {
             expectNil(UpdateCheck.assetVersion(name), name)
@@ -126,13 +127,17 @@ func updateTests() {
 
     test("only opens links into this project on GitHub") {
         expectEqual(UpdateCheck.trustedURL("\(base)/tag/v2.1.0")?.absoluteString, "\(base)/tag/v2.1.0")
-        expectEqual(UpdateCheck.trustedURL("https://github.com/bruno-alumn/autohotspot/releases/latest")?
-            .host, "github.com")
+        expectEqual(UpdateCheck.trustedURL(base)?.absoluteString, base)
+        expectEqual(UpdateCheck.trustedURL("HTTPS://GitHub.com/bruno-alumn/autohotspot/releases/latest")?
+            .host?.lowercased(), "github.com")
         for link in [nil, "", "not a link", "http://github.com/Bruno-Alumn/AutoHotspot/releases/x.zip",
                      "https://github.com.evil.example/Bruno-Alumn/AutoHotspot/releases/x.zip",
                      "https://evil.example/Bruno-Alumn/AutoHotspot/releases/x.zip",
                      "https://github.com/Someone-Else/AutoHotspot/releases/x.zip",
                      "https://github.com/Bruno-Alumn/AutoHotspot-Fork/releases/x.zip",
+                     "https://github.com/Bruno-Alumn/AutoHotspot/releases-evil/x.zip",
+                     "https://github.com/Bruno-Alumn/AutoHotspot/releases/../../../evil/repo",
+                     "https://github.com/Bruno-Alumn/AutoHotspot/releases/%2e%2e/%2e%2e/evil",
                      "https://github.com@evil.example/Bruno-Alumn/AutoHotspot/releases/x.zip",
                      "https://user:pw@github.com/Bruno-Alumn/AutoHotspot/releases/x.zip",
                      "https://github.com:8443/Bruno-Alumn/AutoHotspot/releases/x.zip",

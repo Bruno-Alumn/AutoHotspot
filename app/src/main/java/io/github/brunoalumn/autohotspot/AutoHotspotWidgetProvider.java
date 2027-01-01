@@ -66,9 +66,11 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     private static String message;
     private static long messageAtMs;
     private static String failedAddress;
+    private static Runnable pendingMessageClear;
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent == null) return;
         String action = intent.getAction();
         if (ACTION_WIDGET_CONNECT.equals(action)) {
             connect(context.getApplicationContext(), intent.getStringExtra(EXTRA_BT_ADDRESS));
@@ -82,6 +84,15 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] appWidgetIds) {
         updateAllWidgets(context);
+    }
+
+    @Override
+    public void onDisabled(Context context) {
+        if (pendingMessageClear != null) {
+            Main.HANDLER.removeCallbacks(pendingMessageClear);
+            pendingMessageClear = null;
+        }
+        super.onDisabled(context);
     }
 
     /** Redraws every placed widget from saved state. Safe to call from any thread. */
@@ -138,16 +149,18 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 showMessage(app, "No answer from " + PeerUiModel.compactName(peer.name),
                         peer.btAddress);
             }
-            pending.finish();
+            if (pending != null) pending.finish();
         };
         Main.HANDLER.postDelayed(deadline, BROADCAST_DEADLINE_MS);
 
         HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_ON, (ok, text) -> {
-            if (ok) PeerSession.onWakeAccepted(app, peer);
             if (job == connectJob) {
                 busyAddress = null;
+                if (ok) clearMessage();
+            }
+            if (ok) PeerSession.onWakeAccepted(app, peer);
+            if (job == connectJob) {
                 if (ok) {
-                    clearMessage();
                     updateAllWidgets(app);
                 } else {
                     showMessage(app, shortMessage(text), peer.btAddress);
@@ -156,6 +169,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
             // Past the deadline the broadcast is already finished and must not be again.
             if (!Main.HANDLER.hasCallbacks(deadline)) return;
             Main.HANDLER.removeCallbacks(deadline);
+            if (pending == null) return;
             if (ok) {
                 Main.HANDLER.postDelayed(pending::finish, WIFI_NUDGE_MS);
             } else {
@@ -182,7 +196,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
         Runnable deadline = () -> {
             CHECKING.clear();
             updateAllWidgets(app);
-            pending.finish();
+            if (pending != null) pending.finish();
         };
         Main.HANDLER.postDelayed(deadline, BROADCAST_DEADLINE_MS);
 
@@ -208,7 +222,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 } else {
                     showMessage(app, "No phones nearby", null);
                 }
-                pending.finish();
+                if (pending != null) pending.finish();
             });
         }
     }
@@ -312,14 +326,23 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     }
 
     private static void showMessage(Context app, String text, String failedPeer) {
+        if (pendingMessageClear != null) Main.HANDLER.removeCallbacks(pendingMessageClear);
         message = text;
         messageAtMs = System.currentTimeMillis();
         failedAddress = failedPeer;
         updateAllWidgets(app);
-        Main.HANDLER.postDelayed(() -> updateAllWidgets(app), MESSAGE_TTL_MS + 50L);
+        pendingMessageClear = () -> {
+            pendingMessageClear = null;
+            updateAllWidgets(app);
+        };
+        Main.HANDLER.postDelayed(pendingMessageClear, MESSAGE_TTL_MS + 50L);
     }
 
     private static void clearMessage() {
+        if (pendingMessageClear != null) {
+            Main.HANDLER.removeCallbacks(pendingMessageClear);
+            pendingMessageClear = null;
+        }
         message = null;
         failedAddress = null;
     }

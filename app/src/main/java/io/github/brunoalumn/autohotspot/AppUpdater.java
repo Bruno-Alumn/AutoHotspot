@@ -100,7 +100,8 @@ final class AppUpdater {
         Context app = context.getApplicationContext();
         SharedPreferences prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         long now = System.currentTimeMillis();
-        if (!force && (now - prefs.getLong(KEY_LAST_CHECK_MS, 0L)) < AUTO_CHECK_COOLDOWN_MS) {
+        long since = now - prefs.getLong(KEY_LAST_CHECK_MS, 0L);
+        if (!force && since >= 0L && since < AUTO_CHECK_COOLDOWN_MS) {
             return;
         }
         String currentVersion = installedVersionName(app);
@@ -306,7 +307,11 @@ final class AppUpdater {
                 if (loc == null || loc.isEmpty()) {
                     throw new IOException("Redirect without Location");
                 }
-                current = loc;
+                String resolved = new URL(new URL(current), loc).toString();
+                if (!resolved.startsWith("https://")) {
+                    throw new IOException("Non-HTTPS redirect");
+                }
+                current = resolved;
                 continue;
             }
             return conn;

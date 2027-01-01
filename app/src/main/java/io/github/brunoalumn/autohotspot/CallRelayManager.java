@@ -24,11 +24,15 @@ import android.os.Looper;
 import android.provider.CallLog;
 import android.provider.ContactsContract;
 import android.telecom.TelecomManager;
+import android.telephony.SubscriptionInfo;
+import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.util.Log;
 import android.widget.RemoteViews;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.json.JSONException;
@@ -68,7 +72,7 @@ final class CallRelayManager {
     /** Android announces a call twice, the second time with its number. */
     private static final long NUMBER_WAIT_MS = 1_000L;
     /** The audio route can only change once the call is up, and Android may reset it once. */
-    private static final long[] SPEAKER_DELAYS_MS = {400L, 900L, 1_800L};
+    private static final long[] SPEAKER_DELAYS_MS = {400L, 1_000L, 2_000L, 3_000L};
     private static final int MAX_ENDED = 32;
     private static final long DONE_TIMEOUT_MS = 4_000L;
     /** The log dates a call from just before Android says it rings. */
@@ -266,6 +270,7 @@ final class CallRelayManager {
     }
 
     private static final CallTracker TRACKER = new CallTracker();
+    private static final List<Runnable> SPEAKER_TASKS = new ArrayList<>();
     private static Handler mainHandler;
     private static Runnable ringWithoutNumber;
     private static boolean speakerForced;
@@ -278,6 +283,12 @@ final class CallRelayManager {
 
     /** Main thread. {@code number} is null when Android left it out of this announcement. */
     static void onPhoneState(Context context, String state, String number, Runnable onDone) {
+        if (!TelephonyManager.EXTRA_STATE_RINGING.equals(state)
+                && !TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state)
+                && !TelephonyManager.EXTRA_STATE_IDLE.equals(state)) {
+            if (onDone != null) onDone.run();
+            return;
+        }
         Context app = context.getApplicationContext();
         if (ringWithoutNumber != null) {
             main().removeCallbacks(ringWithoutNumber);
@@ -290,7 +301,7 @@ final class CallRelayManager {
             if (numberFollows && !TRACKER.isRinging()) {
                 ringWithoutNumber = () -> pushRing(app, "", null);
                 main().postDelayed(ringWithoutNumber, NUMBER_WAIT_MS);
-                onDone.run();
+                if (onDone != null) onDone.run();
             } else {
                 pushRing(app, number, onDone);
             }
@@ -300,19 +311,24 @@ final class CallRelayManager {
         if (!answered) releaseSpeaker(app);
         CallEvent end = TRACKER.end(answered, System.currentTimeMillis());
         if (end == null) {
-            onDone.run();
+            if (onDone != null) onDone.run();
             return;
         }
         boolean unsure = TRACKER.isUnsure();
         long since = rangAtMs - LOG_MARGIN_MS;
         // Looking at the log comes on top of the budget that broadcast() keeps to.
         Runnable done = PeerRelayClient.once(onDone);
-        main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
-        PeerRelayClient.runWithin(PeerRelayClient.PUSH_BUDGET_MS, () -> {
-            boolean missed = unsure ? wasMissed(app, since, end.missed) : end.missed;
-            CallEvent told = new CallEvent(end.id, missed, end.num, "", "", "", end.ts);
-            PeerRelayClient.broadcast(app, formatEnd(describe(app, told)), done);
-        }, null);
+        if (onDone != null) main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
+        PeerRelayClient.execute(() -> {
+            try {
+                boolean missed = unsure ? wasMissed(app, since, end.missed) : end.missed;
+                CallEvent told = new CallEvent(end.id, missed, end.num, "", "", "", end.ts);
+                PeerRelayClient.broadcast(app, formatEnd(describe(app, told)), done);
+            } catch (RuntimeException e) {
+                done.run();
+                throw e;
+            }
+        });
     }
 
     /**
@@ -349,8 +365,16 @@ final class CallRelayManager {
             return;
         }
         CallEvent ring = new CallEvent(id, false, number, "", "", "", System.currentTimeMillis());
-        PeerRelayClient.runWithin(PeerRelayClient.PUSH_BUDGET_MS, () ->
-                PeerRelayClient.broadcast(app, formatRing(describe(app, ring)), onDone), null);
+        Runnable done = PeerRelayClient.once(onDone);
+        if (onDone != null) main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
+        PeerRelayClient.execute(() -> {
+            try {
+                PeerRelayClient.broadcast(app, formatRing(describe(app, ring)), done);
+            } catch (RuntimeException e) {
+                done.run();
+                throw e;
+            }
+        });
     }
 
     private static CallEvent describe(Context app, CallEvent e) {
@@ -416,10 +440,29 @@ final class CallRelayManager {
         if (granted(context, Manifest.permission.READ_PHONE_STATE)) {
             TelephonyManager tm = context.getSystemService(TelephonyManager.class);
             try {
-                ringing = tm != null && tm.getCallState() == TelephonyManager.CALL_STATE_RINGING;
+                ringing = isAnySimRinging(context, tm);
             } catch (RuntimeException ignored) {}
         }
         return ringing && TRACKER.matches(callId) ? null : ERR_NOT_RINGING;
+    }
+
+    /** Checks every active SIM on dual-SIM phones so a ringing secondary SIM isn't missed. */
+    @SuppressLint("MissingPermission")
+    @SuppressWarnings("deprecation")
+    private static boolean isAnySimRinging(Context context, TelephonyManager tm) {
+        if (tm == null) return false;
+        if (tm.getCallState() == TelephonyManager.CALL_STATE_RINGING) return true;
+        SubscriptionManager sm = context.getSystemService(SubscriptionManager.class);
+        List<SubscriptionInfo> subs = sm == null ? null : sm.getActiveSubscriptionInfoList();
+        if (subs == null) return false;
+        for (SubscriptionInfo sub : subs) {
+            TelephonyManager subTm = tm.createForSubscriptionId(sub.getSubscriptionId());
+            if (subTm != null
+                    && subTm.getCallStateForSubscription() == TelephonyManager.CALL_STATE_RINGING) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @SuppressLint("MissingPermission")
@@ -456,13 +499,27 @@ final class CallRelayManager {
 
     private static void scheduleSpeaker(Context context) {
         Context app = context.getApplicationContext();
-        for (long delay : SPEAKER_DELAYS_MS) main().postDelayed(() -> speakerOn(app), delay);
+        main().post(() -> {
+            cancelPendingSpeaker();
+            for (long delay : SPEAKER_DELAYS_MS) {
+                Runnable task = () -> speakerOn(app);
+                SPEAKER_TASKS.add(task);
+                main().postDelayed(task, delay);
+            }
+        });
+    }
+
+    private static void cancelPendingSpeaker() {
+        for (Runnable task : SPEAKER_TASKS) main().removeCallbacks(task);
+        SPEAKER_TASKS.clear();
     }
 
     @SuppressWarnings("deprecation")
     private static void speakerOn(Context app) {
         AudioManager audio = app.getSystemService(AudioManager.class);
-        if (audio == null || audio.getMode() != AudioManager.MODE_IN_CALL) return;
+        if (audio == null) return;
+        int mode = audio.getMode();
+        if (mode != AudioManager.MODE_IN_CALL && mode != AudioManager.MODE_IN_COMMUNICATION) return;
         try {
             for (AudioDeviceInfo device : audio.getAvailableCommunicationDevices()) {
                 if (device.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) continue;
@@ -483,6 +540,7 @@ final class CallRelayManager {
     /** The request outlives the call, so without this the next one would be on speaker too. */
     @SuppressWarnings("deprecation")
     private static void releaseSpeaker(Context app) {
+        cancelPendingSpeaker();
         if (!speakerForced) return;
         speakerForced = false;
         AudioManager audio = app.getSystemService(AudioManager.class);
@@ -508,14 +566,14 @@ final class CallRelayManager {
 
         /** False when that call is over, so that its ring must not appear. */
         synchronized boolean ring(String hostMac, String id) {
-            if (ended.contains(hostMac + id)) return false;
+            if (ended.contains(hostMac + "|" + id)) return false;
             showing.put(hostMac, id);
             return true;
         }
 
         /** Notes the call as over. True when the ring showing may be its own, and has to go. */
         synchronized boolean end(String hostMac, String id) {
-            ended.add(hostMac + id);
+            ended.add(hostMac + "|" + id);
             if (ended.size() > MAX_ENDED) ended.remove(ended.iterator().next());
             return clear(hostMac, id);
         }
