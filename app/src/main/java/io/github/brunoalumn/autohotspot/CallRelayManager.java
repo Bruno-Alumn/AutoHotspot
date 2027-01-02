@@ -178,7 +178,7 @@ final class CallRelayManager {
     private static CallEvent parse(String prefix, String line) {
         JSONObject o = RelayWire.body(prefix, line);
         String id = RelayWire.optString(o, "id");
-        if (o == null || id.isEmpty()) return null;
+        if (o == null || id.isEmpty() || id.length() > RelayWire.MAX_ID) return null;
         return new CallEvent(id, o.optBoolean("missed", false),
                 RelayWire.optString(o, "num"), RelayWire.optString(o, "name"),
                 RelayWire.optString(o, "host"), RelayWire.optString(o, "hostMac"),

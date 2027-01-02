@@ -196,4 +196,17 @@ public final class SmsRelayManagerTest {
         assertTrue("taken out", SmsRelayManager.mayForgetSim(3, java.util.Set.of(1, 2)));
         assertTrue("can't tell", SmsRelayManager.mayForgetSim(1, null));
     }
+
+    @Test
+    public void refusesATextWithAnOverlongId() {
+        String longest = "i".repeat(64);
+        String rest = "\",\"to\":\"+34600111222\",\"num\":\"+34600111222\",\"body\":\"Hi\"}";
+        assertEquals(longest, SmsRelayManager.parseSend("SMS_SEND:{\"id\":\"" + longest + rest).id);
+        assertEquals(longest, SmsRelayManager.parseIncoming("SMS_IN:{\"id\":\"" + longest + rest).id);
+        // Its repeats couldn't be told apart, so it isn't sent at all rather than sent twice.
+        assertNull(SmsRelayManager.parseSend("SMS_SEND:{\"id\":\"" + longest + "i" + rest));
+        assertNull(SmsRelayManager.parseDeclineSms(
+                "CALL_DECLINE_SMS:{\"id\":\"" + longest + "i" + rest));
+        assertNull(SmsRelayManager.parseIncoming("SMS_IN:{\"id\":\"" + longest + "i" + rest));
+    }
 }

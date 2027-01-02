@@ -31,7 +31,6 @@ final class RelayTest {
     static final long ECHO_WAIT_MS = 12_000L;
 
     private static final long BOUNCE_DELAY_MS = 400L;
-    private static final int MAX_ID = 64;
 
     /** One test, as it travels. */
     static final class Ping {
@@ -106,7 +105,8 @@ final class RelayTest {
         if (o == null) return null;
         Ping ping = new Ping(RelayWire.optString(o, "id"), RelayWire.optString(o, "kind"),
                 o.optBoolean("echo", false), RelayWire.optString(o, "re"), o.optLong("ts", 0L));
-        if (ping.id.isEmpty() || ping.id.length() > MAX_ID || ping.re.length() > MAX_ID) return null;
+        if (ping.id.isEmpty() || ping.id.length() > RelayWire.MAX_ID
+                || ping.re.length() > RelayWire.MAX_ID) return null;
         return ping;
     }
 

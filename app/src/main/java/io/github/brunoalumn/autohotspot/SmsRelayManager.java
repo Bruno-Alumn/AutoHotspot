@@ -218,7 +218,7 @@ final class SmsRelayManager {
     static IncomingSms parseIncoming(String line) {
         JSONObject o = RelayWire.body(CMD_IN_PREFIX, line);
         String id = RelayWire.optString(o, "id");
-        if (o == null || id.isEmpty()) return null;
+        if (o == null || id.isEmpty() || id.length() > RelayWire.MAX_ID) return null;
         IncomingSms sms = new IncomingSms(id, RelayWire.optString(o, "num"),
                 RelayWire.optString(o, "name"), RelayWire.optString(o, "body"),
                 RelayWire.optString(o, "host"), RelayWire.optString(o, "hostMac"),
@@ -255,15 +255,18 @@ final class SmsRelayManager {
         return parseOutgoing(CallRelayManager.CMD_DECLINE_SMS_PREFIX, line);
     }
 
-    /** Null without a number that can get a text and something to say. */
+    /**
+     * Null without a number that can get a text and something to say. Also null when the id is too
+     * long to remember, since the text would then be sent again with every repeat.
+     */
     private static OutgoingSms parseOutgoing(String prefix, String line) {
         JSONObject o = RelayWire.body(prefix, line);
         if (o == null) return null;
         OutgoingSms sms = new OutgoingSms(RelayWire.optString(o, "id"),
                 RelayWire.optString(o, "to"), RelayWire.optString(o, "body"),
                 RelayWire.optString(o, "call"));
-        return isTextable(sms.to) && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY
-                ? sms : null;
+        return sms.id.length() <= RelayWire.MAX_ID && isTextable(sms.to)
+                && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY ? sms : null;
     }
 
     /** Senders like "BBVA" and hidden callers can't be answered. */

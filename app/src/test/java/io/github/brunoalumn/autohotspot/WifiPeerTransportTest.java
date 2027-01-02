@@ -336,6 +336,20 @@ public final class WifiPeerTransportTest {
     }
 
     @Test
+    public void ignoresFramesWithOverlongIds() throws Exception {
+        long now = System.currentTimeMillis();
+        long old = now - WifiCrypto.MAX_SKEW_MS - 5_000L;
+        // Up to 4096 ids are remembered, on disk too, and a frame has room for one this long.
+        String huge = "x".repeat(90_000);
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope(huge, now, OPPO, "Find N5", "PING"))));
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + huge, old, OPPO, "Find N5", "PING"))));
+        assertTrue(handled.isEmpty());
+        assertNotNull(raw(WifiCrypto.seal(KEY, new Envelope(
+                "x".repeat(64), now, OPPO, "Find N5", "PING"))));
+    }
+
+    @Test
     public void cancellableExchangeAbortsWaitingSocketPromptly() throws Exception {
         java.util.concurrent.CountDownLatch accepted = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);

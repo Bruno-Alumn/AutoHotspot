@@ -9,7 +9,9 @@ final class RelayWire {
     static final int MAX_NAME = 60;
     static final int MAX_NUMBER = 40;
     /** Room for a UUID. Ids are kept for a while, and a frame could carry one of 90 KB. */
-    static final int MAX_REQUEST_ID = 64;
+    static final int MAX_ID = 64;
+    /** Longer than any command, whose name is kept along with the id. */
+    private static final int MAX_COMMAND = 32;
 
     private RelayWire() {}
 
@@ -30,16 +32,19 @@ final class RelayWire {
         return o == null || o.isNull(key) ? "" : o.optString(key, "");
     }
 
-    /** "CALL_RING" and the event's id joined, or "" for a command that carries no id. */
+    /**
+     * "CALL_RING" and the event's id joined, or "" for a command that carries no id or one that is
+     * too long.
+     */
     static String eventKey(String line) {
         if (line == null) return "";
         int brace = line.indexOf(":{");
         if (brace <= 0) return "";
         String name = line.substring(0, brace).trim();
-        if (name.isEmpty()) return "";
+        if (name.isEmpty() || name.length() > MAX_COMMAND) return "";
         JSONObject o = body(name + ":", line);
         String id = optString(o, "id");
-        return id.isEmpty() ? "" : name + "|" + id;
+        return id.isEmpty() || id.length() > MAX_ID ? "" : name + "|" + id;
     }
 
     /**
@@ -50,7 +55,7 @@ final class RelayWire {
     static String eventKey(String line, String requestId) {
         String event = eventKey(line);
         if (!event.isEmpty() || requestId == null || requestId.isEmpty()
-                || requestId.length() > MAX_REQUEST_ID) return event;
+                || requestId.length() > MAX_ID) return event;
         String cmd = HotspotProtocol.normalizeCommand(line);
         return HotspotProtocol.isAction(cmd) ? cmd + "|" + requestId : "";
     }

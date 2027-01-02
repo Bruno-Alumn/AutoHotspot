@@ -244,7 +244,8 @@ final class WifiPeerTransport {
                 if (in == null) continue;
                 // Both phones hold the same key, so without this check a frame could be bounced
                 // back at the phone that sent it, or a reply passed off as a request.
-                if (in.id.isEmpty() || !peer.mac.equalsIgnoreCase(in.fromMac)
+                if (in.id.isEmpty() || in.id.length() > RelayWire.MAX_ID
+                        || !peer.mac.equalsIgnoreCase(in.fromMac)
                         || in.id.startsWith(REPLY_ID_PREFIX)) {
                     return null;
                 }

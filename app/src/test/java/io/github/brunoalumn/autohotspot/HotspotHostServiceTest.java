@@ -226,4 +226,20 @@ public final class HotspotHostServiceTest {
         }
         assertEquals(2, rings.get());
     }
+
+    @Test
+    public void nothingAFrameCarriesMakesAnEventKeyLong() {
+        String real = WifiCrypto.newId();
+        for (String name : List.of("SMS_SEND", "SMS_IN", "CALL_RING", "CALL_END", "OTP",
+                "CALL_ANSWER_SPEAKER", "CALL_DECLINE_SMS", "RELAY_TEST")) {
+            assertEquals(name + "|" + real, RelayWire.eventKey(name + ":{\"id\":\"" + real + "\"}"));
+        }
+        // As much as fits in a line; 512 of them are remembered.
+        String huge = "x".repeat(100_000);
+        for (String line : List.of("SMS_SEND:{\"id\":\"" + huge + "\"}",
+                "CALL_ANSWER:{\"id\":\"" + huge + "\"}", huge + ":{\"id\":\"1\"}")) {
+            assertTrue(line.length() < WifiPeerTransport.MAX_LINE_BYTES);
+            assertEquals("", RelayWire.eventKey(line, real));
+        }
+    }
 }

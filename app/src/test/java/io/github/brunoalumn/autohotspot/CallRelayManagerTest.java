@@ -393,4 +393,14 @@ public final class CallRelayManagerTest {
                 CallRelayManager.declineSmsProblem(true, CallRelayManager.ERR_NO_CALL_PERM));
         assertNull(CallRelayManager.declineSmsProblem(true, null));
     }
+
+    @Test
+    public void refusesACallWithAnOverlongId() {
+        String longest = "i".repeat(64);
+        assertEquals(longest, CallRelayManager.parseRing(
+                "CALL_RING:{\"id\":\"" + longest + "\"}").id);
+        assertNull(CallRelayManager.parseRing("CALL_RING:{\"id\":\"" + longest + "i\"}"));
+        // The ids of calls that are over are kept.
+        assertNull(CallRelayManager.parseEnd("CALL_END:{\"id\":\"" + longest + "i\"}"));
+    }
 }
