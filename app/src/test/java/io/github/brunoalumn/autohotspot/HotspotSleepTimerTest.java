@@ -5,6 +5,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.After;
 import org.junit.Test;
 
 public final class HotspotSleepTimerTest {
@@ -125,5 +126,111 @@ public final class HotspotSleepTimerTest {
                 HotspotSleepTimer.delayMs(NOW - 8 * 60 * MINUTE, NOW, limit));
         assertEquals("a restart keeps the short limit", HotspotSleepTimer.STALE,
                 HotspotSleepTimer.restoreDelayMs(NOW - 6 * MINUTE, NOW));
+    }
+
+    // ── With the clock changed under a running timer ──
+
+    private static final String PHONE = "AA:BB:CC:DD:EE:01";
+
+    private static final class TestClock implements HotspotSleepTimer.Clock {
+        long wall = NOW;
+        long elapsed = 7 * MINUTE;
+        int boot = 3;
+
+        void pass(long ms) {
+            wall += ms;
+            elapsed += ms;
+        }
+
+        @Override public long wallMs() { return wall; }
+        @Override public long elapsedMs() { return elapsed; }
+        @Override public int bootCount(android.content.Context context) { return boot; }
+    }
+
+    private final TestClock clock = new TestClock();
+    private final FakeContext context = new FakeContext();
+
+    @After
+    public void stopTheTimer() {
+        HotspotSleepTimer.cancel(context);
+        HotspotSleepTimer.clock = HotspotSleepTimer.SYSTEM_CLOCK;
+    }
+
+    private void start(int minutes) {
+        HotspotSleepTimer.clock = clock;
+        HotspotSleepTimer.schedule(context, new HotspotPeerStore.Peer("S24", PHONE, "", ""),
+                minutes, null);
+    }
+
+    private long left() {
+        return HotspotSleepTimer.getActiveTimerForPeer(context, PHONE, clock.wall);
+    }
+
+    /** The alarm on the way to the end, which sets the next one. */
+    private void alarm() {
+        boolean[] finished = new boolean[1];
+        HotspotSleepTimer.onAlarm(context, () -> finished[0] = true);
+        assertTrue("the broadcast must be finished", finished[0]);
+    }
+
+    @Test
+    public void aClockSetBackDoesNotMakeTheTimerLonger() {
+        start(60);
+        clock.pass(34 * MINUTE);
+        clock.wall -= 60 * MINUTE;
+        alarm();
+        assertEquals(26 * MINUTE, left());
+        clock.pass(10 * MINUTE);
+        HotspotSleepTimer.restoreIfPending(context, null);
+        assertEquals(16 * MINUTE, left());
+    }
+
+    @Test
+    public void aClockSetBackByDaysDoesNotRestartTheTimer() {
+        start(15);
+        clock.pass(9 * MINUTE);
+        clock.wall -= 3 * 24 * 60 * MINUTE;
+        assertEquals("before anything set it again", 6 * MINUTE, left());
+        alarm();
+        assertEquals(6 * MINUTE, left());
+    }
+
+    @Test
+    public void aClockSetForwardNeitherDropsNorShortensTheTimer() {
+        start(60);
+        clock.pass(30 * MINUTE);
+        clock.wall += 5 * 60 * MINUTE;
+        alarm();
+        assertEquals(30 * MINUTE, left());
+        HotspotSleepTimer.restoreIfPending(context, null);
+        assertEquals(30 * MINUTE, left());
+    }
+
+    @Test
+    public void afterARestartTheTimerGoesByTheClockAsItWasLastSet() {
+        start(60);
+        clock.pass(20 * MINUTE);
+        clock.wall -= 2 * 60 * MINUTE;
+        alarm();
+        // The phone restarts, which takes two minutes.
+        clock.wall += 2 * MINUTE;
+        clock.elapsed = MINUTE;
+        clock.boot++;
+        HotspotSleepTimer.restoreIfPending(context, null);
+        assertEquals(38 * MINUTE, left());
+        clock.pass(8 * MINUTE);
+        clock.wall -= 60 * MINUTE;
+        alarm();
+        assertEquals(30 * MINUTE, left());
+    }
+
+    @Test
+    public void aTimerFoundLongAfterItsEndIsDropped() {
+        start(30);
+        clock.pass(8 * 60 * MINUTE);
+        alarm();
+        assertEquals(0L, left());
+        clock.pass(-7 * 60 * MINUTE - 45 * MINUTE);
+        assertEquals("gone for good", 0L, left());
     }
 }

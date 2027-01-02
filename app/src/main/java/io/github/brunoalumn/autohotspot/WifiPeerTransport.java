@@ -9,11 +9,13 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +31,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -42,7 +45,12 @@ final class WifiPeerTransport {
     /** Longer than any relayed text once encrypted, short enough that strangers can't fill memory. */
     static final int MAX_LINE_BYTES = 128 * 1024;
 
-    private static final int READ_TIMEOUT_MS = 5_000;
+    static final int READ_TIMEOUT_MS = 5_000;
+    /**
+     * The phone hangs up on a connection that says nothing for {@link #READ_TIMEOUT_MS}, which is
+     * less than one address may take to answer. So one that waited this long is opened anew.
+     */
+    private static final long MAX_IDLE_MS = READ_TIMEOUT_MS - 1_000L;
     /** Covers read + handler + write so a stalled TCP peer cannot pin a server thread. */
     private static final long SERVE_WATCHDOG_MS = 25_000L;
     private static final int MAX_CLIENTS = 8;
@@ -417,20 +425,31 @@ final class WifiPeerTransport {
                 && peer.mac.equalsIgnoreCase(out.fromMac) ? out : null;
     }
 
-    private static final class Dial implements Closeable {
+    static final class Dial implements Closeable {
         private final BlockingQueue<Socket> opened = new LinkedBlockingQueue<>();
+        /** When each connection in {@link #opened} opened. */
+        private final Map<Socket, Long> openedAt = new IdentityHashMap<>();
         private final List<Socket> connecting = new ArrayList<>();
         private final Socket failed = new Socket();
         private final long deadline;
+        private final int timeoutMs;
         private int left;
-        private int pendingAlive;
+        /** Hosts that have neither connected nor failed yet. */
+        private int unresolved;
         private boolean closed;
 
         Dial(List<String> hosts, int port, int timeoutMs) {
+            this(hosts, port, timeoutMs, InetSocketAddress::new);
+        }
+
+        /** {@code lookup} finds the address of a host, which can take long for a name. */
+        Dial(List<String> hosts, int port, int timeoutMs,
+             BiFunction<String, Integer, InetSocketAddress> lookup) {
             // Looking up a host name isn't covered by the connect timeout.
             deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs + 250L);
             left = hosts.size();
-            pendingAlive = hosts.size();
+            unresolved = hosts.size();
+            this.timeoutMs = timeoutMs;
             for (String host : hosts) {
                 DIALERS.execute(() -> {
                     Socket raw = new Socket();
@@ -441,7 +460,7 @@ final class WifiPeerTransport {
                     Socket s = raw;
                     try {
                         s.setTcpNoDelay(true);
-                        s.connect(new InetSocketAddress(host, port), timeoutMs);
+                        s.connect(lookup.apply(host, port), timeoutMs);
                     } catch (IOException | RuntimeException e) {
                         closeQuietly(s);
                         s = failed;
@@ -459,15 +478,20 @@ final class WifiPeerTransport {
 
         private synchronized void deliver(Socket raw, Socket s) {
             connecting.remove(raw);
-            if (s == failed) pendingAlive = Math.max(0, pendingAlive - 1);
-            if (closed) closeQuietly(s);
-            else opened.add(s);
+            unresolved--;
+            if (closed) {
+                closeQuietly(s);
+                return;
+            }
+            if (s != failed) openedAt.put(s, System.nanoTime());
+            opened.add(s);
         }
 
-        boolean hasMore() {
-            synchronized (this) {
-                return !closed && pendingAlive > 0;
-            }
+        /** Whether {@link #next} may still have a connection to give. */
+        synchronized boolean hasMore() {
+            // A name can take longer to look up than next() waits for it.
+            return !closed && (!openedAt.isEmpty()
+                    || unresolved > 0 && System.nanoTime() < deadline);
         }
 
         /** Null once every host failed, the dial was closed, or the time is up. */
@@ -485,13 +509,39 @@ final class WifiPeerTransport {
                 }
                 if (s == null) return null;
                 left--;
-                if (s != failed) {
-                    synchronized (this) {
-                        pendingAlive = Math.max(0, pendingAlive - 1);
-                    }
+                if (s == failed) continue;
+                Long at;
+                synchronized (this) {
+                    at = openedAt.remove(s);
+                }
+                if (at == null || TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - at)
+                        < MAX_IDLE_MS) {
                     return s;
                 }
+                s = reopened(s);
+                if (s != null) return s;
             }
+            return null;
+        }
+
+        /** A new connection to the same address, or null when it can't be reached any more. */
+        private Socket reopened(Socket idle) {
+            SocketAddress address = idle.getRemoteSocketAddress();
+            closeQuietly(idle);
+            Socket s = new Socket();
+            if (!registerConnecting(s)) return null;
+            try {
+                s.setTcpNoDelay(true);
+                s.connect(address, timeoutMs);
+            } catch (IOException | RuntimeException e) {
+                closeQuietly(s);
+                s = null;
+            }
+            synchronized (this) {
+                if (s != null) connecting.remove(s);
+                if (!closed) return s;
+            }
+            closeQuietly(s);
             return null;
         }
 
@@ -503,6 +553,7 @@ final class WifiPeerTransport {
             connecting.clear();
             for (Socket s : opened) closeQuietly(s);
             opened.clear();
+            openedAt.clear();
             // Wake next() immediately if it is waiting on opened.poll().
             opened.add(failed);
         }

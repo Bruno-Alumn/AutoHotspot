@@ -10,6 +10,7 @@ import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -41,7 +42,11 @@ public final class HotspotSleepTimer {
     private static final String PREFS = "autohotspot_sleep_timer";
     private static final String KEY_ADDRESS = "peerAddress";
     private static final String KEY_NAME = "peerName";
+    /** The end by the wall clock, which is all that is left of it after a restart. */
     private static final String KEY_FIRE_AT = "fireAtMs";
+    /** The end by {@link Clock#elapsedMs}, and the run of the phone in which that holds. */
+    private static final String KEY_END_ELAPSED = "endElapsedMs";
+    private static final String KEY_BOOT = "bootCount";
     private static final long MINUTE_MS = 60_000L;
     static final long MAX_DELAY_MS = PRESET_MINUTES[PRESET_MINUTES.length - 1] * MINUTE_MS;
 
@@ -54,37 +59,69 @@ public final class HotspotSleepTimer {
             PendingResult pending = goAsync();
             Runnable finish = PeerRelayClient.once(pending::finish);
             new Handler(Looper.getMainLooper()).postDelayed(finish, BROADCAST_DEADLINE_MS);
-            PeerRelayClient.execute(() -> {
-                HotspotPeerStore.Peer peer;
-                int armed;
-                synchronized (HotspotSleepTimer.class) {
-                    SharedPreferences p = prefs(app);
-                    String address = p.getString(KEY_ADDRESS, "");
-                    long fireAtMs = p.getLong(KEY_FIRE_AT, 0L);
-                    if (address.isEmpty() || fireAtMs <= 0L) {
-                        finish.run();
-                        return;
-                    }
-                    long delayMs = delayMs(fireAtMs, System.currentTimeMillis(), LATE_ALARM_MS);
-                    if (delayMs == STALE) {
-                        cancel(app);
-                        finish.run();
-                        return;
-                    }
-                    if (delayMs > 0L) {
-                        // One of the alarms on the way to the end, see alarmDelayMs().
-                        rearm(app, fireAtMs, delayMs, PeerSession::onSleepTimerFired);
-                        finish.run();
-                        return;
-                    }
-                    peer = new HotspotPeerStore.Peer(p.getString(KEY_NAME, address),
-                            address, "", "");
-                    armed = generation;
-                }
-                fire(app, peer, armed, PeerSession::onSleepTimerFired, finish);
-            });
+            PeerRelayClient.execute(() -> onAlarm(app, finish));
         }
     }
+
+    /** Turns the hotspot off, or sets the next alarm when this was one on the way to the end. */
+    static void onAlarm(Context app, Runnable finish) {
+        HotspotPeerStore.Peer peer;
+        int armed;
+        synchronized (HotspotSleepTimer.class) {
+            SharedPreferences p = prefs(app);
+            String address = p.getString(KEY_ADDRESS, "");
+            if (address.isEmpty() || p.getLong(KEY_FIRE_AT, 0L) <= 0L) {
+                finish.run();
+                return;
+            }
+            long delayMs = delayMs(leftMs(app, clock.wallMs()), 0L, LATE_ALARM_MS);
+            if (delayMs == STALE) {
+                cancel(app);
+                finish.run();
+                return;
+            }
+            if (delayMs > 0L) {
+                // One of the alarms on the way to the end, see alarmDelayMs().
+                rearm(app, delayMs, PeerSession::onSleepTimerFired);
+                finish.run();
+                return;
+            }
+            peer = new HotspotPeerStore.Peer(p.getString(KEY_NAME, address), address, "", "");
+            armed = generation;
+        }
+        fire(app, peer, armed, PeerSession::onSleepTimerFired, finish);
+    }
+
+    /** The phone's clocks, which only a test replaces. */
+    interface Clock {
+        long wallMs();
+
+        /** Since the phone started, sleep included. Nobody can set it. */
+        long elapsedMs();
+
+        /** Changes with every restart of the phone; negative when unknown. */
+        int bootCount(Context context);
+    }
+
+    static final Clock SYSTEM_CLOCK = new Clock() {
+        @Override
+        public long wallMs() {
+            return System.currentTimeMillis();
+        }
+
+        @Override
+        public long elapsedMs() {
+            return SystemClock.elapsedRealtime();
+        }
+
+        @Override
+        public int bootCount(Context context) {
+            return Settings.Global.getInt(context.getContentResolver(),
+                    Settings.Global.BOOT_COUNT, -1);
+        }
+    };
+
+    static volatile Clock clock = SYSTEM_CLOCK;
 
     interface Listener {
         /** Called on the main thread once the host answered or couldn't be reached. */
@@ -109,8 +146,8 @@ public final class HotspotSleepTimer {
         prefs(app).edit()
                 .putString(KEY_ADDRESS, peer.btAddress)
                 .putString(KEY_NAME, peer.name)
-                .putLong(KEY_FIRE_AT, System.currentTimeMillis() + delayMs)
                 .apply();
+        saveEnd(app, delayMs);
         arm(app, peer, delayMs, listener);
     }
 
@@ -129,36 +166,65 @@ public final class HotspotSleepTimer {
     }
 
     /**
-     * Picks a saved timer up again after a restart, or realigns a running one with the clock and
+     * Picks a saved timer up again after a restart, or sets a running one again and
      * hands it the new listener. Safe to call on every resume.
      */
     static synchronized void restoreIfPending(Context context, Listener listener) {
         Context app = context.getApplicationContext();
         SharedPreferences prefs = prefs(app);
         String address = prefs.getString(KEY_ADDRESS, "");
-        long fireAtMs = prefs.getLong(KEY_FIRE_AT, 0L);
-        if (address.isEmpty() || fireAtMs <= 0L) return;
-        long nowMs = System.currentTimeMillis();
+        if (address.isEmpty() || prefs.getLong(KEY_FIRE_AT, 0L) <= 0L) return;
         // A timer still armed in this process only waits for a late alarm. Either way one that
         // slept through the night is dropped.
-        long delayMs = delayMs(fireAtMs, nowMs, pending != null ? LATE_ALARM_MS : STALE_AFTER_MS);
+        long delayMs = delayMs(leftMs(app, clock.wallMs()), 0L,
+                pending != null ? LATE_ALARM_MS : STALE_AFTER_MS);
         if (delayMs == STALE) {
             cancel(app);
             return;
         }
-        rearm(app, fireAtMs, delayMs, listener);
+        rearm(app, delayMs, listener);
     }
 
     /** Arms the saved timer again. Class lock held. */
-    private static void rearm(Context app, long fireAtMs, long delayMs, Listener listener) {
+    private static void rearm(Context app, long delayMs, Listener listener) {
         SharedPreferences prefs = prefs(app);
-        long endMs = System.currentTimeMillis() + delayMs;
-        // The clock was set back: without a new end, every alarm would find the timer not yet due.
-        if (endMs < fireAtMs) prefs.edit().putLong(KEY_FIRE_AT, endMs).apply();
+        // The wall clock may have been changed since, and a restart leaves nothing else to go by.
+        saveEnd(app, delayMs);
         // Turning off needs only the address and name.
         String address = prefs.getString(KEY_ADDRESS, "");
         arm(app, new HotspotPeerStore.Peer(prefs.getString(KEY_NAME, address), address, "", ""),
                 delayMs, listener);
+    }
+
+    private static void saveEnd(Context app, long delayMs) {
+        int boot = bootCount(app);
+        SharedPreferences.Editor edit = prefs(app).edit()
+                .putLong(KEY_FIRE_AT, clock.wallMs() + delayMs)
+                .putInt(KEY_BOOT, boot);
+        if (boot >= 0) edit.putLong(KEY_END_ELAPSED, clock.elapsedMs() + delayMs);
+        edit.apply();
+    }
+
+    /**
+     * Time until the saved end, negative once it has passed. Within one run of the phone this
+     * doesn't go by the wall clock: setting that back would keep the hotspot on for longer, and
+     * setting it forward would drop the timer as one that was missed.
+     */
+    private static long leftMs(Context context, long wallNowMs) {
+        SharedPreferences prefs = prefs(context);
+        int boot = prefs.getInt(KEY_BOOT, -1);
+        if (boot >= 0 && boot == bootCount(context)) {
+            return prefs.getLong(KEY_END_ELAPSED, 0L) - clock.elapsedMs();
+        }
+        return prefs.getLong(KEY_FIRE_AT, 0L) - wallNowMs;
+    }
+
+    private static int bootCount(Context context) {
+        try {
+            return clock.bootCount(context);
+        } catch (RuntimeException e) {
+            return -1;
+        }
     }
 
     /** Milliseconds until this phone's hotspot is turned off, or 0 without a timer for it. */
@@ -166,7 +232,7 @@ public final class HotspotSleepTimer {
         if (btAddress == null || btAddress.trim().isEmpty()) return 0L;
         SharedPreferences prefs = prefs(context);
         if (!btAddress.trim().equalsIgnoreCase(prefs.getString(KEY_ADDRESS, ""))) return 0L;
-        return remainingMs(prefs.getLong(KEY_FIRE_AT, 0L), nowMs);
+        return remainingMs(leftMs(context, nowMs), 0L);
     }
 
     // ── Pure helpers ──
@@ -277,10 +343,10 @@ public final class HotspotSleepTimer {
                 if (onComplete != null) onComplete.run();
                 return;
             }
-            long fireAtMs = prefs(app).getLong(KEY_FIRE_AT, 0L);
+            boolean stale = prefs(app).getLong(KEY_FIRE_AT, 0L) > 0L
+                    && delayMs(leftMs(app, clock.wallMs()), 0L, LATE_ALARM_MS) == STALE;
             cancel(app);
-            if (fireAtMs > 0L
-                    && delayMs(fireAtMs, System.currentTimeMillis(), LATE_ALARM_MS) == STALE) {
+            if (stale) {
                 if (onComplete != null) onComplete.run();
                 return;
             }

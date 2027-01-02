@@ -90,8 +90,18 @@ final class WifiExchange {
     /// Above Android's SmsRelayManager.SENT_WAIT_MS (6 s) while leaving room for 2-host failover.
     static let defaultPerHostReadCap: TimeInterval = 7.5
 
+    /// The phone hangs up on a connection that says nothing for 5 s, which is less than one address
+    /// may take to answer. So one that waited this long is opened anew.
+    private static let maxIdle: TimeInterval = 4
+
+    private struct Opened {
+        let connection: NWConnection
+        let target: WifiTransport.Target
+        let at: DispatchTime
+    }
+
     private var dialing: [NWConnection] = []
-    private var opened: [NWConnection] = []
+    private var opened: [Opened] = []
     private var asking: NWConnection?
     private var dialTimer: DispatchWorkItem?
     private var readTimer: DispatchWorkItem?
@@ -185,14 +195,7 @@ final class WifiExchange {
     private func dial() {
         activeSelf = self
         for target in targets {
-            guard let connection = Self.connection(to: target, timeout: connectTimeout) else {
-                continue
-            }
-            dialing.append(connection)
-            connection.stateUpdateHandler = { [weak self] state in
-                self?.stateChanged(connection, state)
-            }
-            connection.start(queue: queue)
+            dial(target)
         }
         if dialing.isEmpty {
             finish(nil)
@@ -209,23 +212,55 @@ final class WifiExchange {
         queue.asyncAfter(deadline: .now() + connectTimeout + 0.25, execute: timer)
     }
 
-    private func stateChanged(_ connection: NWConnection, _ state: NWConnection.State) {
+    @discardableResult
+    private func dial(_ target: WifiTransport.Target) -> NWConnection? {
+        guard let connection = Self.connection(to: target, timeout: connectTimeout) else {
+            return nil
+        }
+        dialing.append(connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let connection else { return }
+            self?.stateChanged(connection, target, state)
+        }
+        connection.start(queue: queue)
+        return connection
+    }
+
+    /// Opens a new connection in place of one the phone has hung up on by now.
+    private func redial(_ idle: Opened, before deadline: DispatchTime) {
+        Self.drop(idle.connection)
+        guard let connection = dial(idle.target) else {
+            askNext()
+            return
+        }
+        queue.asyncAfter(deadline: min(.now() + connectTimeout, deadline)) {
+            [weak self, weak connection] in
+            guard let self, let connection, !self.finished,
+                  let index = self.dialing.firstIndex(where: { $0 === connection }) else { return }
+            self.dialing.remove(at: index)
+            Self.drop(connection)
+            self.askNext()
+        }
+    }
+
+    private func stateChanged(_ connection: NWConnection, _ target: WifiTransport.Target,
+                              _ state: NWConnection.State) {
         guard !finished else { return }
         if let index = dialing.firstIndex(where: { $0 === connection }) {
             switch state {
             case .ready:
                 dialing.remove(at: index)
-                opened.append(connection)
+                opened.append(Opened(connection: connection, target: target, at: .now()))
                 askNext()
             case .waiting, .failed, .cancelled:
                 // "Waiting" means refused or no route. This is one attempt, not a standing link.
                 dialing.remove(at: index)
                 Self.drop(connection)
-                finishIfNothingIsLeft()
+                askNext()
             default:
                 break
             }
-        } else if let index = opened.firstIndex(where: { $0 === connection }) {
+        } else if let index = opened.firstIndex(where: { $0.connection === connection }) {
             switch state {
             case .waiting, .failed, .cancelled:
                 opened.remove(at: index)
@@ -256,7 +291,8 @@ final class WifiExchange {
             finishIfNothingIsLeft()
             return
         }
-        let connection = opened.removeFirst()
+        let next = opened.removeFirst()
+        let connection = next.connection
         if connectedIp == nil { connectedIp = Self.remoteIp(of: connection) }
         let now = DispatchTime.now()
         let deadline = readDeadline ?? (now + readTimeout)
@@ -264,6 +300,10 @@ final class WifiExchange {
         guard now < deadline else {
             Self.drop(connection)
             finish(nil)
+            return
+        }
+        guard now < next.at + Self.maxIdle else {
+            redial(next, before: deadline)
             return
         }
         let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
@@ -362,7 +402,7 @@ final class WifiExchange {
         dialTimer = nil
         readTimer?.cancel()
         readTimer = nil
-        (dialing + opened + [asking].compactMap { $0 }).forEach(Self.drop)
+        (dialing + opened.map(\.connection) + [asking].compactMap { $0 }).forEach(Self.drop)
         dialing.removeAll()
         opened.removeAll()
         asking = nil

@@ -499,6 +499,84 @@ public final class WifiPeerTransportTest {
         }
     }
 
+    /**
+     * Two addresses of one phone, where the path the question took first goes dead. The phone hangs
+     * up on a connection that stays silent, which the other one has been all along.
+     */
+    @Test
+    public void theNextAddressStillWorksAfterThePhoneHungUpOnItsIdleConnection() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger questions =
+                new java.util.concurrent.atomic.AtomicInteger();
+        try (ServerSocket lan = new ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"));
+             ServerSocket tailscale = new ServerSocket(lan.getLocalPort(), 5,
+                     java.net.InetAddress.getByName("::1"))) {
+            for (ServerSocket address : List.of(lan, tailscale)) {
+                Thread accepting = new Thread(() -> {
+                    while (true) {
+                        Socket s;
+                        try {
+                            s = address.accept();
+                        } catch (java.io.IOException closed) {
+                            return;
+                        }
+                        Thread t = new Thread(() -> serveAllButTheFirst(s, questions));
+                        t.setDaemon(true);
+                        t.start();
+                    }
+                });
+                accepting.setDaemon(true);
+                accepting.start();
+            }
+            Reply reply = WifiPeerTransport.exchange(List.of("127.0.0.1", "::1"),
+                    lan.getLocalPort(), samsung, "Find N5", "PING", 1_000, 12_000, null, null,
+                    WifiPeerTransport.READ_TIMEOUT_MS + 700L);
+            assertNotNull("the second address is there and must be asked", reply);
+            assertEquals("PONG:S24", reply.payload);
+            assertEquals(2, questions.get());
+        }
+    }
+
+    /** As {@link Server} does it, except that the very first question gets no answer. */
+    private static void serveAllButTheFirst(Socket socket,
+                                            java.util.concurrent.atomic.AtomicInteger questions) {
+        try (Socket s = socket) {
+            Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                    s, 100_000, WifiPeerTransport.READ_TIMEOUT_MS));
+            if (in == null) return;
+            if (questions.incrementAndGet() == 1) {
+                Thread.sleep(12_000L);
+                return;
+            }
+            s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope("re:" + in.id,
+                    System.currentTimeMillis(), SAMSUNG, "S24", "PONG:S24")) + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    @Test
+    public void aNameStillBeingLookedUpAfterTheDialIsNoAddressToTurnTo() throws Exception {
+        java.util.concurrent.CountDownLatch found = new java.util.concurrent.CountDownLatch(1);
+        try (WifiPeerTransport.Dial dial = new WifiPeerTransport.Dial(
+                List.of("127.0.0.1", "my-phone.example"), port, 200, (host, p) -> {
+                    if (!host.equals("127.0.0.1")) {
+                        try {
+                            found.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {}
+                    }
+                    return new java.net.InetSocketAddress("127.0.0.1", p);
+                })) {
+            try (Socket connected = dial.next()) {
+                assertNotNull(connected);
+                assertTrue("there is still time for the other one", dial.hasMore());
+                Thread.sleep(600L);
+                // next() has nothing to give any more, so the connected one must not be given up.
+                assertFalse(dial.hasMore());
+            }
+            assertNull(dial.next());
+            found.countDown();
+        }
+    }
+
     private static ByteArrayInputStream stream(String s) {
         return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }

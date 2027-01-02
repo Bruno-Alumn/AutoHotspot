@@ -545,6 +545,40 @@ func transportTests() {
         expectEqual(got?.payload, "PONG:S24")
     }
 
+    test("the next address still works after the phone hung up on its idle connection") {
+        // Two addresses of one phone, where the path the question took first goes dead. Like the
+        // phone, LineServer hangs up on a connection that stays silent for 5 s.
+        let phone = PretendPhone(key: key)
+        let lock = NSLock()
+        var questions = 0
+        let answer: (String) -> String? = { line in
+            lock.lock()
+            questions += 1
+            let isFirst = questions == 1
+            lock.unlock()
+            if isFirst {
+                Thread.sleep(forTimeInterval: 12)
+                return nil
+            }
+            return phone.answer(line)
+        }
+        let addresses = [LineServer(answer), LineServer(answer)]
+        defer { ([phone.server] + addresses).forEach { $0.stop() } }
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        WifiExchange.start(
+            targets: addresses.map { .host("127.0.0.1", port: $0.port) },
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 1, readTimeout: 12, perHostReadCap: 5.7, callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 15) == .success)
+        expectEqual(got?.payload, "PONG:S24")
+        expectEqual(phone.handled, ["Mac|PING"])
+    }
+
     test("PathChangeFilter triggers only on transitions to a new satisfied interface set") {
         var filter = PathChangeFilter()
         expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "initial snapshot ignored")
