@@ -15,11 +15,19 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Test;
 
 public final class RelayTestTest {
     private static final long NOW = 1_790_000_000_000L;
     private static final String MAC = "AA:BB:CC:DD:EE:01";
+
+    @After
+    public void cleanWaiting() {
+        RelayTest.forget("w1");
+        RelayTest.forget("w2");
+        RelayTest.forget("w3");
+    }
 
     // ── Wire format ──
 
@@ -81,13 +89,18 @@ public final class RelayTestTest {
     @Test
     public void rejectsMalformedTests() {
         for (String line : new String[] {null, "", "RELAY_TEST", "RELAY_TEST:", "RELAY_TEST:{",
-                "RELAY_TEST:{}", "RELAY_TEST:{\"id\":\"\"}", "RELAY_TEST:{\"id\":\"  \"}",
+                "RELAY_TEST:{}", "RELAY_TEST:{\"id\":null}", "RELAY_TEST:{\"id\":\"\"}",
+                "RELAY_TEST:{\"id\":\"  \"}",
                 "RELAY_TEST:[1]", "RELAY_TEST:hello", "SMS_IN:{\"id\":\"t1\"}",
                 "CALL_RING:{\"id\":\"t1\"}", "relay_test:{\"id\":\"t1\"}",
                 "RELAY_TEST:{\"id\":\"" + "x".repeat(65) + "\"}",
                 "RELAY_TEST:{\"id\":\"t1\",\"re\":\"" + "x".repeat(65) + "\"}"}) {
             assertNull(line, RelayTest.parse(line));
         }
+        Ping nullRe = RelayTest.parse("RELAY_TEST:{\"id\":\"t1\",\"kind\":null,\"re\":null}");
+        assertNotNull(nullRe);
+        assertEquals(RelayTest.KIND_CALL, nullRe.kind);
+        assertEquals("", nullRe.re);
         assertNotNull(RelayTest.parse("RELAY_TEST:{\"id\":\"" + "x".repeat(64) + "\"}"));
     }
 
@@ -296,5 +309,14 @@ public final class RelayTestTest {
                 CallRelayManager.testButtonText("Decline"));
         assertEquals("The button works. This was only a test.",
                 CallRelayManager.testButtonText(null));
+    }
+
+    @Test
+    public void failWaitingUnblocksEchoFutureImmediately() {
+        java.util.concurrent.CompletableFuture<PeerRelayClient.Route> wait =
+                RelayTest.expect("echo-fail-1");
+        assertFalse(wait.isDone());
+        RelayTest.failWaiting("echo-fail-1");
+        assertTrue(wait.isCompletedExceptionally());
     }
 }

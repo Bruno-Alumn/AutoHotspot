@@ -3,6 +3,7 @@ package io.github.brunoalumn.autohotspot;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -23,6 +24,8 @@ final class UpdateFlow {
     /** A result that arrived while no screen was in front; the next one shows it. */
     private static String heldMessage;
     private static boolean heldIsError;
+    /** An APK installer intent deferred while the app was backgrounded (avoids Android BAL block). */
+    private static Intent pendingInstall;
 
     private UpdateFlow() {}
 
@@ -33,6 +36,11 @@ final class UpdateFlow {
         String message = heldMessage;
         heldMessage = null;
         if (message != null) listener.onUpdateMessage(message, heldIsError);
+        if (pendingInstall != null && listener instanceof Activity) {
+            Intent install = pendingInstall;
+            pendingInstall = null;
+            launchInstaller((Activity) listener, install);
+        }
     }
 
     static void removeListener(Listener listener) {
@@ -114,9 +122,15 @@ final class UpdateFlow {
                 }
 
                 @Override
-                public void onReadyToInstall() {
+                public void onReadyToInstall(Intent installIntent) {
                     downloading = false;
                     notifyChanged();
+                    Activity foreground = activeActivity();
+                    if (foreground != null) {
+                        launchInstaller(foreground, installIntent);
+                    } else {
+                        pendingInstall = installIntent;
+                    }
                 }
 
                 @Override
@@ -148,6 +162,24 @@ final class UpdateFlow {
             if (!trimmed.isEmpty()) return trimmed;
         }
         return "";
+    }
+
+    private static Activity activeActivity() {
+        for (Listener l : LISTENERS) {
+            if (l instanceof Activity) {
+                Activity a = (Activity) l;
+                if (!a.isFinishing() && !a.isDestroyed()) return a;
+            }
+        }
+        return null;
+    }
+
+    private static void launchInstaller(Activity activity, Intent install) {
+        try {
+            activity.startActivity(install);
+        } catch (Throwable t) {
+            say("Downloaded update, but couldn't open the installer.", true);
+        }
     }
 
     private static void say(String message, boolean error) {

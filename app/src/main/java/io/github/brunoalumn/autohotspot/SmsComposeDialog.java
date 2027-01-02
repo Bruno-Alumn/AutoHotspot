@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -57,6 +58,7 @@ final class SmsComposeDialog {
                 result -> onPicked(result.getResultCode(), result.getData()));
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     void show(String peerMac, String peerName) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         AlertDialog previous = dialog;
@@ -74,6 +76,7 @@ final class SmsComposeDialog {
         to = activity.textField("To", "", NUMBER_HELPER);
         EditText number = to.getEditText();
         number.setInputType(InputType.TYPE_CLASS_PHONE);
+        number.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);
         number.addTextChangedListener(new AfterChange(() -> {
             // A changed number is no longer the contact's.
             if (!pickedNumber.isEmpty() && !pickedNumber.equals(KitActivity.fieldText(to))) {
@@ -95,6 +98,19 @@ final class SmsComposeDialog {
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         body.setMinLines(3);
         body.setMaxLines(6);
+        body.setVerticalScrollBarEnabled(true);
+        body.setOnTouchListener((v, event) -> {
+            if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
+                android.view.ViewParent parent = v.getParent();
+                if (parent != null) {
+                    int action = event.getActionMasked();
+                    parent.requestDisallowInterceptTouchEvent(
+                            action != android.view.MotionEvent.ACTION_UP
+                                    && action != android.view.MotionEvent.ACTION_CANCEL);
+                }
+            }
+            return false;
+        });
         body.addTextChangedListener(new AfterChange(() -> {
             String parts = SmsCompose.partsLabel(KitActivity.fieldText(message));
             message.setHelperText(parts.isEmpty() ? null : parts);
@@ -110,7 +126,7 @@ final class SmsComposeDialog {
                 .setTitle("Send text via " + host)
                 .setView(activity.scrolling(form))
                 .setNegativeButton("Close", null)
-                .setPositiveButton("Send via " + host, null)
+                .setPositiveButton("Send", null)
                 .create();
         AlertDialog opened = dialog;
         // What was typed goes with the dialog.

@@ -107,6 +107,14 @@ final class CellularSignalReader {
         return info.netType.isEmpty() ? level + " bars" : info.netType + " · " + level;
     }
 
+    /** {@link #formatBadge} in words for TalkBack, which reads "3/4" as three quarters. */
+    static String spokenBadge(SignalInfo info) {
+        if (info == null) return "";
+        if (info.bars < 0) return info.netType;
+        String level = info.bars + " of " + MAX_BARS + " bars";
+        return info.netType.isEmpty() ? level : info.netType + ", " + level;
+    }
+
     static String signalQualityLabel(int bars) {
         if (bars < 0) return "";
         if (bars >= 3) return "Strong";

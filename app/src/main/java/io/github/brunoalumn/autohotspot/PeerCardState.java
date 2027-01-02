@@ -23,6 +23,8 @@ final class PeerCardState {
     final boolean heavyUse;
     /** "Timer", or "Off in 45m" once one is set; empty when the pill is hidden. */
     final String timerLabel;
+    /** What TalkBack says for the pill. */
+    final String timerDescription;
     final boolean timerActive;
     final boolean showOpenWifi;
     final boolean showMeteredNudge;
@@ -31,7 +33,8 @@ final class PeerCardState {
     final boolean showTurnOff;
 
     private PeerCardState(Phase phase, Line line, String lineText, String lineDescription,
-                          boolean heavyUse, String timerLabel, boolean timerActive,
+                          boolean heavyUse, String timerLabel,
+                          String timerDescription, boolean timerActive,
                           boolean showOpenWifi, boolean showMeteredNudge,
                           boolean meteredDismissible) {
         this.phase = phase;
@@ -40,6 +43,7 @@ final class PeerCardState {
         this.lineDescription = lineDescription;
         this.heavyUse = heavyUse;
         this.timerLabel = timerLabel;
+        this.timerDescription = timerDescription;
         this.timerActive = timerActive;
         this.showOpenWifi = showOpenWifi;
         this.showMeteredNudge = showMeteredNudge;
@@ -63,7 +67,7 @@ final class PeerCardState {
         boolean joined = join == WifiJoinMonitor.State.JOINED_WIFI;
         Phase phase = phase(m, session != null, onWifi, joined);
         if (phase == Phase.BUSY) {
-            return new PeerCardState(phase, Line.NONE, "", "", false, "", false, false, false, false);
+            return new PeerCardState(phase, Line.NONE, "", "", false, "", "", false, false, false, false);
         }
 
         boolean active = phase == Phase.ACTIVE;
@@ -80,7 +84,9 @@ final class PeerCardState {
             String used = SessionUsageTracker.formatBytes(session.bytesUsed);
             String duration = SessionUsageTracker.formatDuration(session.durationMs);
             text = used + " · " + duration;
-            description = used + " used by this phone since waking, " + duration;
+            description = SessionUsageTracker.spokenBytes(session.bytesUsed)
+                    + " used by this phone since waking, "
+                    + SessionUsageTracker.spokenDuration(session.durationMs);
         } else if (phase == Phase.WAKING) {
             line = Line.INFO;
             boolean settled = joined && onWifi;
@@ -96,6 +102,9 @@ final class PeerCardState {
         return new PeerCardState(phase, line, text, description,
                 line == Line.SESSION && session.highBurnRate,
                 !pill ? "" : timerActive ? HotspotSleepTimer.formatRemaining(timerRemainingMs) : "Timer",
+                !pill ? "" : timerActive
+                        ? "Turn-off timer. " + HotspotSleepTimer.spokenRemaining(timerRemainingMs)
+                        : "Set a turn-off timer",
                 timerActive, openWifi,
                 active && showMeteredNudge(session.activeWifiUnmetered, session.highBurnRate,
                         meteredDismissed),

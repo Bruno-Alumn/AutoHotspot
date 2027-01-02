@@ -187,6 +187,13 @@ func protocolTests() {
             .dailyHeadroomGb(nowMs: now))
         expectNil(status("\"bat\":50")?.dailyHeadroomGb(nowMs: now))
     }
+
+    test("hotspotOnAgeMs parses optional onAge and ignores negative or missing values") {
+        expectNil(status("\"bat\":80")?.hotspotOnAgeMs)
+        expectNil(status("\"bat\":80,\"onAge\":-1")?.hotspotOnAgeMs)
+        expectEqual(status("\"bat\":80,\"onAge\":0")?.hotspotOnAgeMs, 0)
+        expectEqual(status("\"bat\":80,\"onAge\":45000")?.hotspotOnAgeMs, 45_000)
+    }
 }
 
 func wordingTests() {
@@ -243,6 +250,12 @@ func wordingTests() {
                     ["0.0", "0.0", "48.2", "99.9", "100", "150"])
         expectEqual(PhoneText.summary(s, fresh: true, nowMs: now),
                     "42.4 GB left · 3.5 GB/day · 12 of 30 days left · 81% battery, charging · 5G · 3/4")
+        expectEqual(PhoneText.spokenSignal(s), "5G, 3 of 4 bars")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status("\"sig\":2"))), "2 of 4 bars")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status("\"net\":\"LTE\""))), "LTE")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status(""))), "")
+        expectEqual(PhoneText.spokenSummary(s, fresh: true, nowMs: now),
+                    "42.4 GB left · 3.5 GB/day · 12 of 30 days left, 81% battery, charging, 5G, 3 of 4 bars")
     }
 
     test("ages and names are shortened the same way as on Android") {
@@ -271,6 +284,13 @@ func wordingTests() {
                     ["30m", "30m", "29m", "1h", "1h 5m", "<1m", "", ""])
         expectEqual(OffTimer.remainingMs(fireAtMs: now + 5, nowMs: now), 5)
         expectEqual(OffTimer.remainingMs(fireAtMs: now - 5, nowMs: now), 0)
+        expectEqual(OffTimer.activeShort(remainingMs: 0), "<1m")
+        expectEqual(OffTimer.activeShort(remainingMs: 30_000), "<1m")
+        expectEqual(OffTimer.activeShort(remainingMs: 90_000), "2m")
+        expectEqual([0, 59_999, 60_000, 24 * 60_000, 60 * 60_000, 61 * 60_000, 125 * 60_000]
+                        .map { OffTimer.spoken(remainingMs: $0) },
+                    ["less than a minute", "less than a minute", "1 minute", "24 minutes",
+                     "1 hour", "1 hour 1 minute", "2 hours 5 minutes"])
     }
 
     test("a timer missed by five minutes or more is dropped after a relaunch") {
@@ -278,6 +298,9 @@ func wordingTests() {
         expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 60_000, nowMs: now), 0)
         expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 299_999, nowMs: now), 0)
         expectNil(OffTimer.restoreDelayMs(fireAtMs: now - 300_000, nowMs: now))
+        // A timer accepted at 4m58s overdue and delayed 5s to let radios settle is not dropped at 5m03s.
+        expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 303_000, nowMs: now, graceMs: 10_000), 0)
+        expectNil(OffTimer.restoreDelayMs(fireAtMs: now - 310_000, nowMs: now, graceMs: 10_000))
     }
 
     // The cases of the Android app's WifiLinkTestTest.java.

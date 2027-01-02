@@ -29,7 +29,7 @@ struct SemVer: Comparable, CustomStringConvertible {
         var prerelease: [String] = []
         if let hyphen = rest.firstIndex(of: "-") {
             let tail = rest[rest.index(after: hyphen)...]
-            guard Self.areIdentifiers(tail) else { return nil }
+            guard Self.arePrereleaseIdentifiers(tail) else { return nil }
             prerelease = tail.split(separator: ".").map(String.init)
             rest = rest[..<hyphen]
         }
@@ -81,6 +81,15 @@ struct SemVer: Comparable, CustomStringConvertible {
             }
         }
     }
+
+    /// SemVer 2.0.0 §9: numeric pre-release identifiers must not include leading zeroes.
+    private static func arePrereleaseIdentifiers(_ text: Substring) -> Bool {
+        guard areIdentifiers(text) else { return false }
+        return text.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
+            let allDigits = part.allSatisfy { $0.isASCII && $0.isNumber }
+            return !allDigits || part.count == 1 || part.first != "0"
+        }
+    }
 }
 
 /// The parts of GitHub's answer to "releases/latest" that the app reads.
@@ -124,7 +133,7 @@ struct AppUpdate: Equatable {
     let isDirectDownload: Bool
 
     /// The line in the menu.
-    var menuTitle: String { "Update available (v\(version)) — Download" }
+    var menuTitle: String { "Download Update (v\(version))…" }
 }
 
 enum UpdateOutcome: Equatable {
@@ -167,6 +176,19 @@ enum UpdateCheck {
     static let assetSuffix = ".zip"
     /// How often the app looks by itself, when it has been told to.
     static let passiveInterval: TimeInterval = 24 * 60 * 60
+    /// Caps JSON metadata responses (matching Android AppUpdater.MAX_JSON_BYTES).
+    static let maxResponseBytes = 1024 * 1024
+    static let maxRedirectHops = 5
+
+    /// True only for HTTPS GitHub API/web hosts (no userinfo, default port 443).
+    static func isTrustedAPIURL(_ url: URL?) -> Bool {
+        guard let url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              parts.scheme?.lowercased() == "https",
+              parts.user == nil, parts.password == nil,
+              parts.port == nil || parts.port == 443,
+              let host = parts.host?.lowercased() else { return false }
+        return host == "api.github.com" || host == "github.com" || host.hasSuffix(".github.com")
+    }
 
     /// The version in a Mac asset's name, or nil for any other file of the release.
     static func assetVersion(_ name: String) -> SemVer? {
@@ -234,7 +256,8 @@ enum UpdateCheck {
                         current: SemVer) -> Result<UpdateOutcome, UpdateError> {
         switch status {
         case 200:
-            guard let release = GitHubRelease(json: body) else { return .failure(.badReply) }
+            guard body.count <= maxResponseBytes,
+                  let release = GitHubRelease(json: body) else { return .failure(.badReply) }
             do {
                 return .success(try evaluate(release, current: current))
             } catch {
@@ -252,6 +275,100 @@ enum UpdateCheck {
         guard let lastCheck else { return true }
         let since = now.timeIntervalSince(lastCheck)
         return since >= passiveInterval || since < 0
+    }
+}
+
+/// Enforces HTTPS GitHub-only redirects and response size limits on update API tasks.
+private final class UpdateSessionDelegate: NSObject, URLSessionDataDelegate {
+    private struct TaskState {
+        let current: SemVer
+        let completion: (Result<UpdateOutcome, UpdateError>) -> Void
+        var hops = 0
+        var status: Int?
+        var body = Data()
+        var exceeded = false
+        var rejectedRedirect = false
+    }
+
+    private var states: [Int: TaskState] = [:]
+
+    func register(taskId: Int, current: SemVer,
+                  completion: @escaping (Result<UpdateOutcome, UpdateError>) -> Void) {
+        states[taskId] = TaskState(current: current, completion: completion)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        let id = task.taskIdentifier
+        guard var state = states[id] else {
+            completionHandler(nil)
+            return
+        }
+        state.hops += 1
+        guard state.hops <= UpdateCheck.maxRedirectHops,
+              UpdateCheck.isTrustedAPIURL(request.url) else {
+            state.rejectedRedirect = true
+            states[id] = state
+            completionHandler(nil)
+            return
+        }
+        states[id] = state
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let id = dataTask.taskIdentifier
+        guard var state = states[id] else {
+            completionHandler(.cancel)
+            return
+        }
+        if let http = response as? HTTPURLResponse {
+            state.status = http.statusCode
+        }
+        if response.expectedContentLength > Int64(UpdateCheck.maxResponseBytes) {
+            state.exceeded = true
+            states[id] = state
+            completionHandler(.cancel)
+            return
+        }
+        states[id] = state
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let id = dataTask.taskIdentifier
+        guard var state = states[id] else { return }
+        if state.body.count + data.count > UpdateCheck.maxResponseBytes {
+            state.exceeded = true
+            state.body.removeAll()
+            states[id] = state
+            dataTask.cancel()
+            return
+        }
+        state.body.append(data)
+        states[id] = state
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let state = states.removeValue(forKey: task.taskIdentifier) else { return }
+        let result: Result<UpdateOutcome, UpdateError>
+        if state.exceeded || state.rejectedRedirect {
+            result = .failure(.badReply)
+        } else if let error {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
+            result = .failure(.offline(error.localizedDescription))
+        } else if let status = state.status {
+            result = UpdateCheck.outcome(status: status, body: state.body, current: state.current)
+        } else {
+            result = .failure(.badReply)
+        }
+        DispatchQueue.main.async { state.completion(result) }
     }
 }
 
@@ -275,7 +392,11 @@ final class UpdateChecker {
     private(set) var available: AppUpdate?
     private(set) var isChecking = false
     private let defaults: UserDefaults
+    private let delegate = UpdateSessionDelegate()
+    private let delegateQueue: OperationQueue
     private let session: URLSession
+    private var activeTask: URLSessionDataTask?
+    private var pendingCompletions: [(Result<UpdateOutcome, UpdateError>) -> Void] = []
     private var timer: Timer?
 
     init(current: SemVer? = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
@@ -283,18 +404,33 @@ final class UpdateChecker {
          defaults: UserDefaults = .standard) {
         self.current = current
         self.defaults = defaults
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        self.delegateQueue = queue
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
-        session = URLSession(configuration: configuration)
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
         available = savedUpdate()
     }
 
     deinit {
         timer?.invalidate()
+        activeTask?.cancel()
         session.invalidateAndCancel()
+    }
+
+    /// Cancels an in-flight update check without running pending callbacks (e.g. before sleep).
+    func cancel() {
+        activeTask?.cancel()
+        activeTask = nil
+        pendingCompletions.removeAll()
+        if isChecking {
+            isChecking = false
+            onChange?()
+        }
     }
 
     /// Off until the user turns it on: by default the app contacts nothing but their phones.
@@ -324,12 +460,14 @@ final class UpdateChecker {
         check { _ in }
     }
 
-    /// Asks GitHub now. `completion` is called on the main queue.
+    /// Asks GitHub now. `completion` is always called asynchronously on the main queue; concurrent
+    /// callers coalesce onto the active request instead of being dropped.
     func check(completion: @escaping (Result<UpdateOutcome, UpdateError>) -> Void) {
         guard let current else {
-            completion(.failure(.badReply))
+            DispatchQueue.main.async { completion(.failure(.badReply)) }
             return
         }
+        pendingCompletions.append(completion)
         guard !isChecking else { return }
         isChecking = true
         onChange?()
@@ -339,19 +477,20 @@ final class UpdateChecker {
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
         // GitHub turns away requests that don't say what is asking.
         request.setValue("AutoHotspotBar/\(current)", forHTTPHeaderField: "User-Agent")
-        session.dataTask(with: request) { [weak self] data, response, error in
-            let result: Result<UpdateOutcome, UpdateError>
-            if let http = response as? HTTPURLResponse, let data {
-                result = UpdateCheck.outcome(status: http.statusCode, body: data, current: current)
-            } else {
-                result = .failure(.offline(error?.localizedDescription
-                    ?? "GitHub couldn't be reached."))
+        let task = session.dataTask(with: request)
+        activeTask = task
+        delegateQueue.addOperation { [weak self, weak task] in
+            guard let self, let task else { return }
+            self.delegate.register(taskId: task.taskIdentifier, current: current) { [weak self] result in
+                guard let self, self.activeTask === task else { return }
+                self.activeTask = nil
+                let callbacks = self.pendingCompletions
+                self.pendingCompletions.removeAll()
+                self.finished(result)
+                callbacks.forEach { $0(result) }
             }
-            DispatchQueue.main.async {
-                self?.finished(result)
-                completion(result)
-            }
-        }.resume()
+            task.resume()
+        }
     }
 
     private func finished(_ result: Result<UpdateOutcome, UpdateError>) {

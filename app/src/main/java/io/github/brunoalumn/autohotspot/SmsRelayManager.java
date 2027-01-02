@@ -14,6 +14,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.service.notification.StatusBarNotification;
 import android.telephony.SmsManager;
+import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
@@ -22,8 +23,11 @@ import androidx.core.app.RemoteInput;
 import androidx.core.content.ContextCompat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,7 +58,7 @@ final class SmsRelayManager {
     private static final String CHANNEL_SMS = "relayed_sms";
     private static final String ACTION_SENT = "io.github.brunoalumn.autohotspot.action.SMS_SENT";
     /** How long to wait for the network's verdict before trusting Android to keep trying. */
-    private static final long SENT_WAIT_MS = 6_000L;
+    static final long SENT_WAIT_MS = 6_000L;
     private static final Pattern TEXTABLE = Pattern.compile("\\+?[0-9]{3,15}");
 
     /** One received text, as it travels in SMS_IN. */
@@ -123,16 +127,62 @@ final class SmsRelayManager {
      * for mobile data. Pure, so it is unit-tested.
      */
     static int pickSim(Integer known, int defaultSms, int defaultVoice, int defaultData) {
-        if (known != null && known >= 0) return known;
+        return pickSim(known, null, defaultSms, defaultVoice, defaultData);
+    }
+
+    /**
+     * Same as {@link #pickSim(Integer, int, int, int)}, ignoring {@code known} when
+     * {@code activeSubIds} is provided and no longer contains it (e.g. disabled/removed eSIM).
+     */
+    static int pickSim(Integer known, Set<Integer> activeSubIds, int defaultSms,
+                       int defaultVoice, int defaultData) {
+        if (known != null && known >= 0
+                && (activeSubIds == null || activeSubIds.contains(known))) {
+            return known;
+        }
         if (defaultSms >= 0) return NO_SIM;
         if (defaultVoice >= 0) return defaultVoice;
         return defaultData >= 0 ? defaultData : NO_SIM;
     }
 
-    private static int simFor(String number) {
-        Integer known = SIM_OF.get(dialable(number));
+    @SuppressLint("MissingPermission")
+    private static Set<Integer> activeSubIds(Context app) {
+        if (app == null || app.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
+        if (sm == null) return null;
         try {
-            return pickSim(known, SmsManager.getDefaultSmsSubscriptionId(),
+            List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+            if (list == null) return null;
+            Set<Integer> ids = new HashSet<>();
+            for (SubscriptionInfo info : list) {
+                if (info != null) ids.add(info.getSubscriptionId());
+            }
+            return ids;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether a failed text is a reason to try another SIM next time. Not while this one is known
+     * to be in the phone: a moment without signal would send the retry from the user's other
+     * number.
+     */
+    static boolean mayForgetSim(int known, Set<Integer> activeSubIds) {
+        return activeSubIds == null || !activeSubIds.contains(known);
+    }
+
+    private static int simFor(String key, Set<Integer> active) {
+        Integer known = SIM_OF.get(key);
+        if (known != null && active != null && !active.contains(known)) {
+            SIM_OF.remove(key, known);
+            known = null;
+        }
+        try {
+            return pickSim(known, active, SmsManager.getDefaultSmsSubscriptionId(),
                     SubscriptionManager.getDefaultVoiceSubscriptionId(),
                     SubscriptionManager.getDefaultDataSubscriptionId());
         } catch (RuntimeException e) {
@@ -167,10 +217,12 @@ final class SmsRelayManager {
 
     static IncomingSms parseIncoming(String line) {
         JSONObject o = RelayWire.body(CMD_IN_PREFIX, line);
-        if (o == null || o.optString("id", "").isEmpty()) return null;
-        IncomingSms sms = new IncomingSms(o.optString("id"), o.optString("num", ""),
-                o.optString("name", ""), o.optString("body", ""), o.optString("host", ""),
-                o.optString("hostMac", ""), o.optLong("ts", 0L), o.optString("code", ""));
+        String id = RelayWire.optString(o, "id");
+        if (o == null || id.isEmpty() || id.length() > RelayWire.MAX_ID) return null;
+        IncomingSms sms = new IncomingSms(id, RelayWire.optString(o, "num"),
+                RelayWire.optString(o, "name"), RelayWire.optString(o, "body"),
+                RelayWire.optString(o, "host"), RelayWire.optString(o, "hostMac"),
+                o.optLong("ts", 0L), RelayWire.optString(o, "code"));
         return sms.num.isEmpty() && sms.body.isEmpty() ? null : sms;
     }
 
@@ -203,14 +255,18 @@ final class SmsRelayManager {
         return parseOutgoing(CallRelayManager.CMD_DECLINE_SMS_PREFIX, line);
     }
 
-    /** Null without a number that can get a text and something to say. */
+    /**
+     * Null without a number that can get a text and something to say. Also null when the id is too
+     * long to remember, since the text would then be sent again with every repeat.
+     */
     private static OutgoingSms parseOutgoing(String prefix, String line) {
         JSONObject o = RelayWire.body(prefix, line);
         if (o == null) return null;
-        OutgoingSms sms = new OutgoingSms(o.optString("id", ""), o.optString("to", ""),
-                o.optString("body", ""), o.optString("call", ""));
-        return isTextable(sms.to) && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY
-                ? sms : null;
+        OutgoingSms sms = new OutgoingSms(RelayWire.optString(o, "id"),
+                RelayWire.optString(o, "to"), RelayWire.optString(o, "body"),
+                RelayWire.optString(o, "call"));
+        return sms.id.length() <= RelayWire.MAX_ID && isTextable(sms.to)
+                && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY ? sms : null;
     }
 
     /** Senders like "BBVA" and hidden callers can't be answered. */
@@ -219,7 +275,7 @@ final class SmsRelayManager {
     }
 
     static String dialable(String number) {
-        return number == null ? "" : number.replaceAll("[\\s\\u00A0\\u2007\\u202F().-]+", "");
+        return SmsCompose.normalizeNumber(number);
     }
 
     static int notificationId(String hostMac, String number) {
@@ -297,12 +353,18 @@ final class SmsRelayManager {
                 != PackageManager.PERMISSION_GRANTED) return ERR_NO_SMS_PERM;
         SmsManager manager = app.getSystemService(SmsManager.class);
         if (manager == null) return ERR_SMS_FAILED;
+        String key = dialable(sms.to);
+        Integer knownSim = SIM_OF.get(key);
+        Set<Integer> active = activeSubIds(app);
+        int sim = simFor(key, active);
+        boolean forgetSim = knownSim != null && sim == knownSim
+                && mayForgetSim(knownSim, active);
         ArrayList<String> parts;
         try {
-            int sim = simFor(sms.to);
             if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
             parts = manager.divideMessage(sms.body);
         } catch (RuntimeException e) {
+            if (forgetSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         }
@@ -327,11 +389,12 @@ final class SmsRelayManager {
                         new Intent(action).setPackage(app.getPackageName()),
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
             }
-            manager.sendMultipartTextMessage(dialable(sms.to), null, parts, results, null);
+            manager.sendMultipartTextMessage(key, null, parts, results, null);
             pending.await(SENT_WAIT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (RuntimeException e) {
+            if (forgetSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         } finally {
@@ -339,7 +402,11 @@ final class SmsRelayManager {
                 app.unregisterReceiver(onSent);
             } catch (IllegalArgumentException ignored) {}
         }
-        return failed.get() ? ERR_SMS_FAILED : null;
+        if (failed.get()) {
+            if (forgetSim) SIM_OF.remove(key, knownSim);
+            return ERR_SMS_FAILED;
+        }
+        return null;
     }
 
     // ── The phone that shows it ──
@@ -376,15 +443,22 @@ final class SmsRelayManager {
         String tag = hostMac + "|" + num;
         int id = notificationId(hostMac, num);
 
-        NotificationCompat.MessagingStyle style = null;
+        NotificationCompat.MessagingStyle existing = null;
         for (StatusBarNotification shown : nm.getActiveNotifications()) {
             if (shown.getId() == id && tag.equals(shown.getTag())) {
-                style = NotificationCompat.MessagingStyle
+                existing = NotificationCompat.MessagingStyle
                         .extractMessagingStyleFromNotification(shown.getNotification());
             }
         }
-        if (style == null) {
-            style = new NotificationCompat.MessagingStyle(new Person.Builder().setName("You").build());
+        NotificationCompat.MessagingStyle style =
+                new NotificationCompat.MessagingStyle(new Person.Builder().setName("You").build());
+        if (existing != null) {
+            java.util.List<NotificationCompat.MessagingStyle.Message> prev = existing.getMessages();
+            int maxKeep = message != null ? 14 : 15;
+            int start = Math.max(0, prev.size() - maxKeep);
+            for (int i = start; i < prev.size(); i++) {
+                style.addMessage(prev.get(i));
+            }
         }
         if (message != null) style.addMessage(message);
         if (style.getMessages().isEmpty()) return;
@@ -399,7 +473,8 @@ final class SmsRelayManager {
                 .setAutoCancel(true);
         if (!code.isEmpty()) {
             b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_copy, "Copy " + code,
-                    OtpCopyReceiver.copyIntent(context, code)).setAuthenticationRequired(true).build());
+                    OtpCopyReceiver.copyIntent(context, code, false))
+                    .setAuthenticationRequired(true).build());
         }
         if (isTextable(num)) {
             b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_edit, "Reply",
@@ -408,6 +483,7 @@ final class SmsRelayManager {
                     .addRemoteInput(new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
                             .setLabel("Reply via " + host).build())
                     .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                    .setAuthenticationRequired(true)
                     .build());
         }
         nm.notify(tag, id, b.build());

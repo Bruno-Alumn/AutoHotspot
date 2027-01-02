@@ -38,6 +38,22 @@ public final class SessionUsageTrackerTest {
     }
 
     @Test
+    public void speaksBytesAndDurationInWords() {
+        assertEquals("0 MB", SessionUsageTracker.spokenBytes(0L));
+        assertEquals("less than 1 MB", SessionUsageTracker.spokenBytes(MB - 1L));
+        assertEquals("14 MB", SessionUsageTracker.spokenBytes(14L * MB));
+        assertEquals("1.00 GB", SessionUsageTracker.spokenBytes(GB));
+
+        assertEquals("less than a minute", SessionUsageTracker.spokenDuration(-MIN));
+        assertEquals("less than a minute", SessionUsageTracker.spokenDuration(MIN - 1L));
+        assertEquals("1 minute", SessionUsageTracker.spokenDuration(MIN));
+        assertEquals("18 minutes", SessionUsageTracker.spokenDuration(18L * MIN));
+        assertEquals("1 hour", SessionUsageTracker.spokenDuration(60L * MIN));
+        assertEquals("1 hour 1 minute", SessionUsageTracker.spokenDuration(61L * MIN));
+        assertEquals("2 hours 12 minutes", SessionUsageTracker.spokenDuration(132L * MIN));
+    }
+
+    @Test
     public void formatsSummary() {
         assertEquals("This session · 184 MB · 18m", SessionUsageTracker.formatSummary(
                 new SessionUsageTracker.SessionStats(184L * MB, 18L * MIN, true, false)));
@@ -68,5 +84,24 @@ public final class SessionUsageTrackerTest {
         assertFalse(SessionUsageTracker.isHighBurnRate(250L * MB, 30L * MIN));
         assertFalse(SessionUsageTracker.isHighBurnRate(500L * MB - 1L, 60L * MIN));
         assertTrue(SessionUsageTracker.isHighBurnRate(500L * MB, 600L * MIN));
+    }
+
+    @Test
+    public void endSessionByPeerIsCaseInsensitiveAndPreservesOtherPeers() {
+        FakeContext ctx = new FakeContext();
+        ctx.getSharedPreferences("autohotspot_session", 0).edit()
+                .putString("peerAddress", "AA:BB:CC:DD:EE:01")
+                .putLong("startTimeMs", 1_700_000_000_000L)
+                .apply();
+        // Null/mismatched peer preserves active session.
+        SessionUsageTracker.endSession(ctx, null);
+        SessionUsageTracker.endSession(ctx, "AA:BB:CC:DD:EE:02");
+        assertEquals("AA:BB:CC:DD:EE:01",
+                ctx.getSharedPreferences("autohotspot_session", 0).getString("peerAddress", ""));
+
+        // Case-insensitive match clears the session.
+        SessionUsageTracker.endSession(ctx, "aa:bb:cc:dd:ee:01");
+        assertEquals("",
+                ctx.getSharedPreferences("autohotspot_session", 0).getString("peerAddress", ""));
     }
 }

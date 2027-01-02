@@ -9,20 +9,30 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -35,8 +45,16 @@ final class WifiPeerTransport {
     /** Longer than any relayed text once encrypted, short enough that strangers can't fill memory. */
     static final int MAX_LINE_BYTES = 128 * 1024;
 
-    private static final int READ_TIMEOUT_MS = 5_000;
+    static final int READ_TIMEOUT_MS = 5_000;
+    /**
+     * The phone hangs up on a connection that says nothing for {@link #READ_TIMEOUT_MS}, which is
+     * less than one address may take to answer. So one that waited this long is opened anew.
+     */
+    private static final long MAX_IDLE_MS = READ_TIMEOUT_MS - 1_000L;
+    /** Covers read + handler + write so a stalled TCP peer cannot pin a server thread. */
+    private static final long SERVE_WATCHDOG_MS = 25_000L;
     private static final int MAX_CLIENTS = 8;
+    private static final int MAX_CLOCK_SKEW_IDS = 256;
     private static final long REBIND_MS = 5_000L;
     private static final String REPLY_ID_PREFIX = "re:";
     /** Marks a test of the link. Phones from before the test existed read it as any other id. */
@@ -50,6 +68,13 @@ final class WifiPeerTransport {
         t.setDaemon(true);
         return t;
     });
+
+    private static final ScheduledExecutorService SERVE_WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "AutoHotspot-tcp-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
 
     /** The other phone, its shared key, and the address it knows this phone by. */
     static final class PeerKey {
@@ -67,8 +92,12 @@ final class WifiPeerTransport {
     }
 
     interface Handler {
-        /** Returns the reply. Runs on a connection thread and may block. */
-        String handle(PeerKey peer, String fromName, String payload, String remoteIp);
+        /**
+         * Returns the reply. Runs on a connection thread and may block. {@code requestId} is the
+         * same when the sender asks again at another address, and empty from older versions.
+         */
+        String handle(PeerKey peer, String fromName, String payload, String remoteIp,
+                      String requestId);
     }
 
     static final class Reply {
@@ -131,6 +160,14 @@ final class WifiPeerTransport {
         private final WifiCrypto.ReplayGuard guard;
         private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, MAX_CLIENTS,
                 30L, TimeUnit.SECONDS, new SynchronousQueue<>());
+        /** Each stale test frame gets at most one ERR:CLOCK_SKEW so replays can't probe presence. */
+        private final Map<String, Boolean> clockSkewSeen = Collections.synchronizedMap(
+                new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                        return size() > MAX_CLOCK_SKEW_IDS;
+                    }
+                });
         private volatile boolean running = true;
         private volatile ServerSocket socket;
         private Thread thread;
@@ -185,15 +222,18 @@ final class WifiPeerTransport {
         }
 
         private void serve(Socket client) {
+            ScheduledFuture<?> watchdog = SERVE_WATCHDOG.schedule(
+                    () -> closeQuietly(client), SERVE_WATCHDOG_MS, TimeUnit.MILLISECONDS);
             try (Socket s = client) {
-                s.setSoTimeout(READ_TIMEOUT_MS);
-                String reply = answer(readLine(s.getInputStream(), MAX_LINE_BYTES,
-                        READ_TIMEOUT_MS), s.getInetAddress());
+                String reply = answer(readLine(s, MAX_LINE_BYTES, READ_TIMEOUT_MS),
+                        s.getInetAddress());
                 if (reply == null) return;
                 s.getOutputStream().write((reply + "\n").getBytes(StandardCharsets.UTF_8));
                 s.getOutputStream().flush();
             } catch (IOException | GeneralSecurityException | RuntimeException e) {
                 // Gone, too slow, or not one of ours.
+            } finally {
+                watchdog.cancel(false);
             }
         }
 
@@ -204,18 +244,22 @@ final class WifiPeerTransport {
                 if (in == null) continue;
                 // Both phones hold the same key, so without this check a frame could be bounced
                 // back at the phone that sent it, or a reply passed off as a request.
-                if (in.id.isEmpty() || !peer.mac.equalsIgnoreCase(in.fromMac)
+                if (in.id.isEmpty() || in.id.length() > RelayWire.MAX_ID
+                        || !peer.mac.equalsIgnoreCase(in.fromMac)
                         || in.id.startsWith(REPLY_ID_PREFIX)) {
                     return null;
                 }
                 long now = System.currentTimeMillis();
                 String reply;
-                if (guard.accept(peer.mac + "|" + in.id, in.ts, now)) {
-                    reply = handler.handle(peer, in.fromName, in.payload, ip(remote));
-                } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)) {
+                String frameKey = peer.mac + "|" + in.id;
+                if (guard.accept(frameKey, in.ts, now)) {
+                    reply = handler.handle(peer, in.fromName, in.payload, ip(remote),
+                            in.requestId);
+                } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)
+                        && clockSkewSeen.putIfAbsent(frameKey, Boolean.TRUE) == null) {
                     // A phone whose clock is off gets no answer to anything, and no hint why. A
-                    // test of the link is told: nothing is done for it, and only the other holder
-                    // of the key can read the answer.
+                    // test of the link is told once per frame id: nothing is done for it, and only
+                    // the other holder of the key can read the answer.
                     reply = ERR_CLOCK_SKEW;
                 } else {
                     return null;
@@ -252,7 +296,16 @@ final class WifiPeerTransport {
     static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
                           String payload, int connectTimeoutMs, int readTimeoutMs,
                           AtomicBoolean cancelled, AtomicReference<Closeable> active) {
-        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) return null;
+        return exchange(hosts, port, peer, localName, payload, connectTimeoutMs, readTimeoutMs,
+                cancelled, active, PER_HOST_READ_CAP_MS);
+    }
+
+    static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
+                          String payload, int connectTimeoutMs, int readTimeoutMs,
+                          AtomicBoolean cancelled, AtomicReference<Closeable> active,
+                          long perHostReadCapMs) {
+        if (hosts == null || hosts.isEmpty() || port <= 0 || port > 65535
+                || peer == null || peer.key == null) return null;
         if (cancelled != null && cancelled.get()) return null;
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         AtomicReference<Socket> currentSocket = new AtomicReference<>();
@@ -267,15 +320,27 @@ final class WifiPeerTransport {
                 return null;
             }
         }
+        boolean deadlineSet = false;
+        long readDeadline = 0L;
+        // Lets the phone tell a question asked again at its next address from a new one.
+        String requestId = WifiCrypto.newId();
         try {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
                     currentSocket.set(open);
                     if (cancelled != null && cancelled.get()) return null;
+                    if (!deadlineSet) {
+                        deadlineSet = true;
+                        readDeadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
+                    }
+                    long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
+                    if (leftMs <= 0L) return null;
                     String id = WifiCrypto.newId();
                     WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
-                            payload, System.currentTimeMillis()), readTimeoutMs);
+                            payload, System.currentTimeMillis(), requestId), perHostReadCapMs,
+                            leftMs, dial::hasMore);
                     if (cancelled != null && cancelled.get()) return null;
                     if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
@@ -291,6 +356,9 @@ final class WifiPeerTransport {
         }
     }
 
+    /** Above SmsRelayManager.SENT_WAIT_MS (6 s) while leaving room for 2-host failover in 18 s. */
+    static final long PER_HOST_READ_CAP_MS = 7_500L;
+
     /**
      * Tests the link with one encrypted PING, over these addresses and nothing else, and says how
      * long the answer took or how far it got. Blocks for up to the two timeouts together.
@@ -304,22 +372,34 @@ final class WifiPeerTransport {
     /** {@code clock} is this phone's, which only a test sets wrong. */
     static Probe probe(List<String> hosts, int port, PeerKey peer, String localName,
                        int connectTimeoutMs, int readTimeoutMs, LongSupplier clock) {
-        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) {
+        if (hosts == null || hosts.isEmpty() || port <= 0 || port > 65535
+                || peer == null || peer.key == null) {
             return Probe.silent(null);
         }
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         String connected = null;
+        boolean deadlineSet = false;
+        long readDeadline = 0L;
+        long probeCapMs = Math.min(PER_HOST_READ_CAP_MS, Math.max(1_000L, readTimeoutMs / 2L));
         try {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
                     String ip = ip(open.getInetAddress());
                     if (connected == null) connected = ip;
+                    if (!deadlineSet) {
+                        deadlineSet = true;
+                        readDeadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
+                    }
+                    long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
+                    if (leftMs <= 0L) break;
                     String id = TEST_ID_PREFIX + WifiCrypto.newId();
                     byte[] request = request(peer, id, localName, HotspotProtocol.CMD_PING,
-                            clock.getAsLong());
+                            clock.getAsLong(), "");
                     long sent = System.nanoTime();
-                    WifiCrypto.Envelope out = ask(open, peer, id, request, readTimeoutMs);
+                    WifiCrypto.Envelope out = ask(open, peer, id, request, probeCapMs, leftMs,
+                            dial::hasMore);
                     if (out == null) continue;
                     long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent);
                     return new Probe(ERR_CLOCK_SKEW.equals(out.payload) ? Probe.Outcome.CLOCK_SKEW
@@ -336,35 +416,49 @@ final class WifiPeerTransport {
     }
 
     private static byte[] request(PeerKey peer, String id, String localName, String payload,
-                                  long nowMs) throws GeneralSecurityException {
+                                  long nowMs, String requestId)
+            throws GeneralSecurityException {
         return (WifiCrypto.seal(peer.key, new WifiCrypto.Envelope(id, nowMs, peer.selfMac,
-                localName, payload)) + "\n").getBytes(StandardCharsets.UTF_8);
+                localName, payload, requestId)) + "\n").getBytes(StandardCharsets.UTF_8);
     }
 
     /** Null unless what comes back answers this very request and is from that phone. */
     private static WifiCrypto.Envelope ask(Socket s, PeerKey peer, String id, byte[] request,
-                                           int readTimeoutMs) throws IOException {
-        s.setSoTimeout(readTimeoutMs);
+                                           long capMs, long maxMs, BooleanSupplier hasMore)
+            throws IOException {
         s.getOutputStream().write(request);
         s.getOutputStream().flush();
         WifiCrypto.Envelope out = WifiCrypto.open(peer.key,
-                readLine(s.getInputStream(), MAX_LINE_BYTES, readTimeoutMs));
+                readLine(s, MAX_LINE_BYTES, capMs, maxMs, hasMore));
         return out != null && out.id.equals(REPLY_ID_PREFIX + id)
                 && peer.mac.equalsIgnoreCase(out.fromMac) ? out : null;
     }
 
-    private static final class Dial implements Closeable {
+    static final class Dial implements Closeable {
         private final BlockingQueue<Socket> opened = new LinkedBlockingQueue<>();
+        /** When each connection in {@link #opened} opened. */
+        private final Map<Socket, Long> openedAt = new IdentityHashMap<>();
         private final List<Socket> connecting = new ArrayList<>();
         private final Socket failed = new Socket();
         private final long deadline;
+        private final int timeoutMs;
         private int left;
+        /** Hosts that have neither connected nor failed yet. */
+        private int unresolved;
         private boolean closed;
 
         Dial(List<String> hosts, int port, int timeoutMs) {
+            this(hosts, port, timeoutMs, InetSocketAddress::new);
+        }
+
+        /** {@code lookup} finds the address of a host, which can take long for a name. */
+        Dial(List<String> hosts, int port, int timeoutMs,
+             BiFunction<String, Integer, InetSocketAddress> lookup) {
             // Looking up a host name isn't covered by the connect timeout.
             deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs + 250L);
             left = hosts.size();
+            unresolved = hosts.size();
+            this.timeoutMs = timeoutMs;
             for (String host : hosts) {
                 DIALERS.execute(() -> {
                     Socket raw = new Socket();
@@ -375,7 +469,7 @@ final class WifiPeerTransport {
                     Socket s = raw;
                     try {
                         s.setTcpNoDelay(true);
-                        s.connect(new InetSocketAddress(host, port), timeoutMs);
+                        s.connect(lookup.apply(host, port), timeoutMs);
                     } catch (IOException | RuntimeException e) {
                         closeQuietly(s);
                         s = failed;
@@ -393,8 +487,20 @@ final class WifiPeerTransport {
 
         private synchronized void deliver(Socket raw, Socket s) {
             connecting.remove(raw);
-            if (closed) closeQuietly(s);
-            else opened.add(s);
+            unresolved--;
+            if (closed) {
+                closeQuietly(s);
+                return;
+            }
+            if (s != failed) openedAt.put(s, System.nanoTime());
+            opened.add(s);
+        }
+
+        /** Whether {@link #next} may still have a connection to give. */
+        synchronized boolean hasMore() {
+            // A name can take longer to look up than next() waits for it.
+            return !closed && (!openedAt.isEmpty()
+                    || unresolved > 0 && System.nanoTime() < deadline);
         }
 
         /** Null once every host failed, the dial was closed, or the time is up. */
@@ -412,8 +518,39 @@ final class WifiPeerTransport {
                 }
                 if (s == null) return null;
                 left--;
-                if (s != failed) return s;
+                if (s == failed) continue;
+                Long at;
+                synchronized (this) {
+                    at = openedAt.remove(s);
+                }
+                if (at == null || TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - at)
+                        < MAX_IDLE_MS) {
+                    return s;
+                }
+                s = reopened(s);
+                if (s != null) return s;
             }
+            return null;
+        }
+
+        /** A new connection to the same address, or null when it can't be reached any more. */
+        private Socket reopened(Socket idle) {
+            SocketAddress address = idle.getRemoteSocketAddress();
+            closeQuietly(idle);
+            Socket s = new Socket();
+            if (!registerConnecting(s)) return null;
+            try {
+                s.setTcpNoDelay(true);
+                s.connect(address, timeoutMs);
+            } catch (IOException | RuntimeException e) {
+                closeQuietly(s);
+                s = null;
+            }
+            synchronized (this) {
+                if (s != null) connecting.remove(s);
+                if (!closed) return s;
+            }
+            closeQuietly(s);
             return null;
         }
 
@@ -425,12 +562,60 @@ final class WifiPeerTransport {
             connecting.clear();
             for (Socket s : opened) closeQuietly(s);
             opened.clear();
+            openedAt.clear();
             // Wake next() immediately if it is waiting on opened.poll().
             opened.add(failed);
         }
     }
 
     // ── Shared ──
+
+    /** Socket-aware readLine that tightens SO_TIMEOUT to the remaining budget on every read. */
+    static String readLine(Socket socket, int maxBytes, long maxMs) throws IOException {
+        return readLine(socket, maxBytes, maxMs, maxMs, () -> false);
+    }
+
+    /**
+     * Gives up after {@code capMs} if {@code hasMore} says there is another address to turn to, and
+     * after {@code maxMs} otherwise. Asked when the cap is reached, not before: the other addresses
+     * may have failed in the meantime.
+     */
+    static String readLine(Socket socket, int maxBytes, long capMs, long maxMs,
+                           BooleanSupplier hasMore) throws IOException {
+        long start = System.nanoTime();
+        long end = start + TimeUnit.MILLISECONDS.toNanos(maxMs);
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(Math.min(capMs, maxMs));
+        InputStream in = socket.getInputStream();
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        while (true) {
+            long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (leftMs <= 0L) {
+                if (deadline == end || hasMore.getAsBoolean()) return null;
+                deadline = end;
+                continue;
+            }
+            socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, leftMs));
+            int n;
+            try {
+                n = in.read(chunk);
+            } catch (SocketTimeoutException e) {
+                continue; // The top of the loop knows whether there is time left.
+            }
+            if (n < 0) {
+                return line.size() == 0 ? null
+                        : new String(line.toByteArray(), StandardCharsets.UTF_8);
+            }
+            for (int i = 0; i < n; i++) {
+                if (chunk[i] != '\n') continue;
+                line.write(chunk, 0, i);
+                return line.size() > maxBytes ? null
+                        : new String(line.toByteArray(), StandardCharsets.UTF_8);
+            }
+            line.write(chunk, 0, n);
+            if (line.size() > maxBytes) return null;
+        }
+    }
 
     /** Null when the stream ends without any text, or when the line is longer or slower than allowed. */
     static String readLine(InputStream in, int maxBytes, long maxMs) throws IOException {

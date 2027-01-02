@@ -28,7 +28,6 @@ public final class SmsReplyReceiver extends BroadcastReceiver {
         Intent i = new Intent(context, SmsReplyReceiver.class)
                 .setAction(ACTION_REPLY)
                 .setIdentifier(kind + "|" + hostMac + "|" + num)
-                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(EXTRA_KIND, kind)
                 .putExtra(EXTRA_NUM, num)
                 .putExtra(EXTRA_NAME, name)
@@ -48,6 +47,7 @@ public final class SmsReplyReceiver extends BroadcastReceiver {
                 .addRemoteInput(new RemoteInput.Builder(KEY_REPLY)
                         .setLabel("Reply via " + host).build())
                 .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                .setAuthenticationRequired(true)
                 .build();
     }
 
@@ -64,7 +64,7 @@ public final class SmsReplyReceiver extends BroadcastReceiver {
         String text = reply == null ? "" : reply.toString().trim();
         Context app = context.getApplicationContext();
 
-        PeerRelayClient.runWithin(PeerRelayClient.PUSH_BUDGET_MS, () -> {
+        PeerRelayClient.runWithin(CallActionReceiver.ACTION_BROADCAST_BUDGET_MS, () -> {
             String error;
             if (text.isEmpty()) {
                 error = "Nothing to send";

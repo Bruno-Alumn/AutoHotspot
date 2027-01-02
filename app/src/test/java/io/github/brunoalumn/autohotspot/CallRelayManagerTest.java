@@ -49,9 +49,18 @@ public final class CallRelayManagerTest {
     @Test
     public void rejectsMalformedCalls() {
         for (String line : new String[] {null, "", "CALL_RING", "CALL_RING:", "CALL_RING:{",
-                "CALL_RING:{}", "CALL_RING:{\"num\":\"1\"}", "CALL_ANSWER"}) {
+                "CALL_RING:{}", "CALL_RING:{\"id\":null}", "CALL_RING:{\"num\":\"1\"}",
+                "CALL_ANSWER"}) {
             assertNull(line, CallRelayManager.parseRing(line));
         }
+        CallEvent nulls = CallRelayManager.parseRing(
+                "CALL_RING:{\"id\":\"c1\",\"num\":null,\"name\":null,\"host\":null}");
+        assertNotNull(nulls);
+        assertEquals("", nulls.num);
+        assertEquals("", nulls.name);
+        assertEquals("Hidden number", nulls.caller());
+        assertEquals("", CallRelayManager.callIdOf("CALL_ANSWER:{\"call\":null}"));
+        assertEquals("", RelayWire.eventKey("CALL_RING:{\"id\":null}"));
     }
 
     @Test
@@ -294,5 +303,104 @@ public final class CallRelayManagerTest {
         assertFalse(CallRelayManager.sharesFromThisPhone(context));
         HotspotPeerStore.setDeviceRole(context, HotspotPeerStore.ROLE_HOST);
         assertTrue(CallRelayManager.sharesFromThisPhone(context));
+    }
+
+    @Test
+    public void callLogBackfillRespectsCallerIdPresentationAndSentinels() {
+        assertEquals("+34600111222", CallRelayManager.allowedCallLogNumber(
+                " +34600111222 ", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "+34600111222", android.provider.CallLog.Calls.PRESENTATION_RESTRICTED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "+34600111222", android.provider.CallLog.Calls.PRESENTATION_UNKNOWN));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "-2", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "-1", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                null, android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+    }
+
+    @Test
+    public void callLogMatchingRejectsSentinelsRestrictedAndShortSuffixCollisions() {
+        int allowed = android.provider.CallLog.Calls.PRESENTATION_ALLOWED;
+        int restricted = android.provider.CallLog.Calls.PRESENTATION_RESTRICTED;
+        // Sentinels "-1", "-2", "-3" must never match numbers ending in 1, 2, or 3.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111221", "-1", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111222", "-2", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111223", "-3", allowed));
+        // Restricted presentation must never match even when digits are present.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111222", "+34600111222", restricted));
+        // Short service codes must not suffix-match full subscriber numbers.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111112", "112", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("112", "+34600111112", allowed));
+        // Exact short-code match and >=7-digit local/international suffix matches still work.
+        assertTrue(CallRelayManager.callLogNumbersMatch("112", "112", allowed));
+        assertTrue(CallRelayManager.callLogNumbersMatch("+34600111222", "600 111 222", allowed));
+        assertTrue(CallRelayManager.callLogNumbersMatch("600111222", "+34 600-111-222", allowed));
+    }
+
+    @Test
+    public void awaitBaselineHandlesCompletedLateTimedOutAndFailedFutures() {
+        assertEquals(-1L, CallRelayManager.awaitBaseline(null, 50L));
+        assertEquals(42L, CallRelayManager.awaitBaseline(
+                java.util.concurrent.CompletableFuture.completedFuture(42L), 50L));
+
+        java.util.concurrent.CompletableFuture<Long> late = new java.util.concurrent.CompletableFuture<>();
+        new Thread(() -> {
+            try {
+                Thread.sleep(40L);
+            } catch (InterruptedException ignored) {}
+            late.complete(99L);
+        }).start();
+        assertEquals(99L, CallRelayManager.awaitBaseline(late, 500L));
+
+        java.util.concurrent.CompletableFuture<Long> stalled = new java.util.concurrent.CompletableFuture<>();
+        assertEquals(-1L, CallRelayManager.awaitBaseline(stalled, 30L));
+
+        java.util.concurrent.CompletableFuture<Long> failed = new java.util.concurrent.CompletableFuture<>();
+        failed.completeExceptionally(new RuntimeException("boom"));
+        assertEquals(-1L, CallRelayManager.awaitBaseline(failed, 50L));
+    }
+
+    @Test
+    public void declineWithSmsChecksSmsPermissionBeforeHangingUpAndActionReceiverGuardsLength() {
+        FakeContext ctx = new FakeContext();
+        String line = SmsRelayManager.formatDeclineSms(new SmsRelayManager.OutgoingSms(
+                "m1", "+34600111222", "Calling back", "c1"));
+        assertEquals(SmsRelayManager.ERR_NO_SMS_PERM, CallRelayManager.declineWithSms(ctx, line));
+
+        assertEquals("", CallActionReceiver.validateDeclineText(""));
+        assertEquals("Too long for a text", CallActionReceiver.validateDeclineText(
+                "x".repeat(SmsRelayManager.MAX_REPLY + 1)));
+        assertNull(CallActionReceiver.validateDeclineText("On my way"));
+
+        assertTrue(CallActionReceiver.isStillRingingReply(null));
+        assertTrue(CallActionReceiver.isStillRingingReply(CallRelayManager.ERR_BAD_REQUEST));
+        assertTrue(CallActionReceiver.isStillRingingReply(SmsRelayManager.ERR_NO_SMS_PERM));
+        assertFalse(CallActionReceiver.isStillRingingReply(CallRelayManager.ERR_NOT_RINGING));
+        assertTrue(CallActionReceiver.ACTION_BROADCAST_BUDGET_MS > PeerRelayClient.ACTION_BUDGET_MS);
+    }
+
+    @Test
+    public void declineWithTextNeverKeepsAFinishedCallRinging() {
+        String over = CallRelayManager.declineSmsProblem(false, CallRelayManager.ERR_NOT_RINGING);
+        assertEquals(CallRelayManager.ERR_NOT_RINGING, over);
+        assertFalse(CallActionReceiver.isStillRingingReply(over));
+        assertEquals(SmsRelayManager.ERR_NO_SMS_PERM,
+                CallRelayManager.declineSmsProblem(false, null));
+        assertEquals(CallRelayManager.ERR_NO_CALL_PERM,
+                CallRelayManager.declineSmsProblem(true, CallRelayManager.ERR_NO_CALL_PERM));
+        assertNull(CallRelayManager.declineSmsProblem(true, null));
+    }
+
+    @Test
+    public void refusesACallWithAnOverlongId() {
+        String longest = "i".repeat(64);
+        assertEquals(longest, CallRelayManager.parseRing(
+                "CALL_RING:{\"id\":\"" + longest + "\"}").id);
+        assertNull(CallRelayManager.parseRing("CALL_RING:{\"id\":\"" + longest + "i\"}"));
+        // The ids of calls that are over are kept.
+        assertNull(CallRelayManager.parseEnd("CALL_END:{\"id\":\"" + longest + "i\"}"));
     }
 }

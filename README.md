@@ -38,37 +38,35 @@ between different brands with no root, no cloud relay and no carrier add-on.
 
 **Targeted hotspot control**
 
-- Connects to one specific paired phone over Bluetooth RFCOMM, so waking one phone never wakes another.
-- **Connect best phone** polls all paired phones in parallel and wakes the one with the strongest combination of battery, remaining data and signal.
-- Turns the remote hotspot off by itself when you arrive at home, work or another saved Wi-Fi network, or after a turn-off timer runs out.
-- Reaches every phone from a Quick Settings tile, a 4x1 home screen widget, or a native macOS menu bar companion.
+- Wakes one specific paired phone over Bluetooth RFCOMM so waking one phone never wakes another.
+- **Connect best phone** polls all paired phones in parallel and wakes the strongest mix of data, battery and signal.
+- Turns the hotspot off on a timer or when you join a saved Wi-Fi network, from the app, tile, widget or Mac menu bar.
 
 **Live battery, signal and data balance**
 
-- Tracks prepaid and monthly data locally on the hotspot phone using Android Usage Access, including tethered traffic, with a 7-day burn chart.
-- Shows each phone's remaining GB, renewal countdown, cellular network type (5G or LTE), signal bars and battery over Bluetooth with no internet needed.
-- Protects your hotspot phone with configurable battery and data limits, and sends a one-tap switch notification when the active phone runs low.
-- Tracks live session traffic and warns when Android treats the hotspot as unmetered Wi-Fi.
+- Tracks prepaid and monthly cellular and tethered usage locally via Usage Access, with a 7-day burn chart.
+- Reports remaining GB, renewal countdown, 5G or LTE signal bars, battery and live **Home Wi-Fi** or **Tailscale** route chips.
+- Enforces configurable battery and data guardrails on the host and alerts you with a one-tap switch when active data runs low.
 
-**Extras over the same offline link**
+**Extras over the same direct link**
 
-- Ring a paired phone at full alarm volume over Bluetooth when it is buried in a bag or couch, even on silent.
-- Optional SMS sync for Vodafone ES prepaid renewal and balance alerts, and optional forwarding for SMS login codes.
-- Optional alerts when a paired phone finishes charging to your target percentage or drops below your low-battery limit.
+- Rings a paired phone at full alarm volume over Bluetooth, even when muted, to find it in a bag or couch.
+- Supports optional Vodafone ES renewal SMS sync, login-code forwarding and battery charge or low-level alerts.
+- Tracks live session traffic and warns when Android treats a phone hotspot as unmetered Wi-Fi.
 
 **Calls and texts from your other phone**
 
-- Optional, off by default: see who is calling a paired phone and answer, answer on speaker, decline, or decline with a text from the phone in your hand. Audio stays on the phone that is ringing.
-- Read that phone's texts and reply from the notification; replies go out as real SMS from its number.
-- Works over Bluetooth nearby, and over an encrypted link on your home Wi-Fi or Tailscale when the phone is out of range.
+- Optional and off by default: answer, answer on speaker, decline, or decline with customizable **Quick replies** on incoming calls.
+- Read incoming texts, reply inline, or compose brand-new messages via **Send text** from the host phone's SIM.
+- Falls back from Bluetooth to AES-256-GCM over Wi-Fi or Tailscale, with **Test link**, **Send test alert** and memory-only **Recent activity**.
 
 ## Install
 
-1. Download `AutoHotspot-<version>.apk` from the
+1. Download `AutoHotspot-v<version>.apk` from the
    [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest)
    on each Android phone.
 2. Open the APK and allow your browser or file manager to install apps when Android asks.
-3. Open **AutoHotspot**, pick whether this phone shares or uses a hotspot, and grant **Nearby devices** when prompted.
+3. Open **AutoHotspot**, pick **Sender**, **Receiver** or **Both**, and grant **Nearby devices** when prompted.
 
 AutoHotspot runs on Android 12 or later, requires no root, and checks GitHub Releases for updates inside the app.
 
@@ -77,25 +75,26 @@ AutoHotspot runs on Android 12 or later, requires no root, and checks GitHub Rel
 ## Using AutoHotspot
 
 1. **Pair the phones in Android Bluetooth settings.** Both phones need AutoHotspot installed, and each phone only talks to devices you pair and add.
-2. **Set up the hotspot phone (Sender).** Open **AutoHotspot**, choose **Share my hotspot**, turn on **Remote wake**, and follow **Settings › Sharing › Samsung Routine** so the phone toggles its hotspot when it receives a trigger notification. On Samsung phones this takes one Mode & Routine; other brands can trigger on the same notification through MacroDroid or Tasker.
-3. **Add the phone on your Receiver.** Open **AutoHotspot**, choose **Use another phone's hotspot**, tap **Add phone**, pick the paired host, and tap **Connect**.
+2. **Set up the hotspot phone.** Open **AutoHotspot**, choose **Sender** (or **Both**), turn on **Remote wake**, and follow **Settings › Sharing › Samsung Routine** so the phone toggles its hotspot when it receives a trigger notification. On Samsung phones this takes one Mode & Routine; other brands can trigger on the same notification through MacroDroid or Tasker.
+3. **Add the phone on your Receiver.** Open **AutoHotspot**, choose **Receiver** (or **Both**), tap **Add phone**, pick the paired host, and tap **Connect**.
 
 | Action | What it does |
 |:--|:--|
 | Tap **Connect** on a phone card | Wakes that phone's hotspot over Bluetooth and watches for Wi-Fi to join |
 | Tap **Connect best phone** | Polls all paired phones and wakes the highest-scoring one |
 | Tap the **Auto Hotspot** Quick Settings tile | Opens the phone picker, or wakes the best phone directly if set in **Settings › Connecting** |
-| Tap **⋮** on a phone card | Turn off the hotspot, set a turn-off timer, ring the phone, edit details or remove it |
-| Turn on **Settings › Calls & texts › Share calls & texts** on both phones | Shows the Sender's calls and texts on the Receiver, with answer and reply buttons |
-| Tap **Settings** in the top bar | Open **Settings** for role switching, limits, alerts, Vodafone SMS sync, calls and texts, permissions and updates |
+| Tap **⋮** on a phone card | Turn off the hotspot, set a turn-off timer, ring the phone, **Send text**, edit details or remove it |
+| Turn on **Settings › Calls & texts › Share calls & texts** on both phones | Shows the Sender's calls and texts on the Receiver, with answer, **Quick replies**, inline reply and **Send text** |
+| Open **Settings › Calls & texts** diagnostics | Run **Test link** per phone, send a 1-tap **Send test alert**, or inspect memory-only **Recent activity** |
+| Tap **Settings** in the top bar | Switch roles, tune limits and alerts, manage Vodafone SMS sync, permissions and updates |
 
 Everything beyond daily connecting lives in **Settings** so the home screen stays focused on your phones.
 
 ### Mac menu bar companion
 
-A native Swift menu bar app in [`mac-companion/`](mac-companion/README.md) lets
-a Mac (macOS 12 or later) check paired phones' battery and remaining GB and
-wake or turn off their hotspot over Bluetooth.
+A native Swift menu bar app ([`mac-companion/`](mac-companion/README.md)) runs on macOS 12 or later (Apple Silicon and Intel). It checks battery, 5G/LTE signal and remaining GB, runs **Connect Best Phone**, rings phones, schedules turn-off timers, tests encrypted Wi-Fi/Tailscale links, offers an optional live menu-bar readout, supports **Launch at Login** and checks GitHub Releases for updates.
+
+Download `AutoHotspotBar-macos-v<version>.zip` from the [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest), or build from source:
 
 ```sh
 cd mac-companion && ./build.sh && open build/AutoHotspotBar.app
@@ -130,7 +129,7 @@ Make sure both phones are paired in Android Bluetooth settings, Bluetooth is tur
 <details>
 <summary><strong>Calls or texts only arrive when the phones are close</strong></summary>
 
-Open **Settings › Calls & texts › Wi-Fi / Tailscale link** while the phones are close and tap **Sync now over Bluetooth**. Away from home, both phones need Tailscale connected. Both clocks must be within two minutes of each other, so keep automatic date and time on.
+Open **Settings › Calls & texts › Wi-Fi / Tailscale link** while the phones are close, tap **Sync now over Bluetooth**, then tap **Test link** to check latency, key status and clock alignment. Away from home, both phones need Tailscale connected and clocks within two minutes of each other. Use **Settings › Calls & texts › Send test alert** to verify delivery end to end.
 </details>
 
 <details>
@@ -158,6 +157,11 @@ With **Share calls & texts** or login codes on, a Sender shares only with phones
 you added on it or said yes to: when another phone syncs, **Settings** asks
 first. Change your mind for one phone in **Wi-Fi / Tailscale link**. Forgetting a
 phone there or unpairing it in Android's Bluetooth settings deletes its key.
+**Recent activity** keeps at most 10 events (route and outcome only, never
+message bodies or phone numbers) in memory and clears when the app restarts.
+Android cloud backup and device-to-device transfer are disabled
+(`allowBackup="false"` and `data_extraction_rules.xml`) so keys never leave the
+device.
 
 The only internet service AutoHotspot contacts is `api.github.com` and
 `github.com`, when you check for or download an app update from this repository.
@@ -167,11 +171,12 @@ The only internet service AutoHotspot contacts is `api.github.com` and
 | Permission | Why it's needed |
 |:--|:--|
 | **Nearby devices** (`BLUETOOTH_CONNECT`, `BLUETOOTH_SCAN`) | Finds paired phones and opens the direct Bluetooth link to send hotspot, status, ring and login-code commands. Marked `neverForLocation`. |
+| **Background listener** (`FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE`) | Keeps the host Bluetooth and encrypted TCP listener running reliably in the background when **Remote wake**, login codes or **Share calls & texts** is on. |
 | **Notifications** (`POST_NOTIFICATIONS`) | Keeps the host listener alive on the hotspot phone, triggers the hotspot Routine, and shows low-battery, switch, ring and login-code alerts. |
 | **Wi-Fi & network state** (`ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE`) | Checks whether your phone joined Wi-Fi after waking a hotspot, detects unmetered Wi-Fi, and turns off the hotspot when you join another network. |
 | **Usage Access** (`PACKAGE_USAGE_STATS`, optional) | Reads cellular and tethered mobile data counters on the hotspot phone to calculate remaining GB and the 7-day burn chart. |
 | **Basic phone state** (`READ_BASIC_PHONE_STATE`, optional) | Reads the cellular network type (5G or LTE) and signal bar count on the hotspot phone. |
-| **SMS** (`RECEIVE_SMS`, `SEND_SMS`, optional) | Off by default. Reads incoming SMS on the hotspot phone only when you enable Vodafone balance sync, login codes or **Share calls & texts**, and sends the replies you type on another phone. Message bodies are never stored or logged. |
+| **SMS** (`RECEIVE_SMS`, `SEND_SMS`, optional) | Off by default. Reads incoming SMS on the hotspot phone only when you enable Vodafone balance sync, login codes or **Share calls & texts**, and sends inline replies, **Quick replies** and **Send text** messages from another phone. Message bodies are never stored or logged. |
 | **Phone, call log & contacts** (`READ_PHONE_STATE`, `READ_CALL_LOG`, `ANSWER_PHONE_CALLS`, `READ_CONTACTS`, optional) | Asked only on a Sender with **Share calls & texts** on. Notices a ringing call and its number, answers or declines it on request, and shows the contact's name. After a call it checks whether Android logged it as missed or rejected; nothing else in your call history is read. |
 | **Audio settings** (`MODIFY_AUDIO_SETTINGS`) | Switches the speaker on when you answer remotely with **Speaker**. |
 | **Local discovery** (`CHANGE_WIFI_MULTICAST_STATE`) | Lets your phones find each other on the same Wi-Fi. |
@@ -218,9 +223,10 @@ cd mac-companion && ./build.sh
    Receiver phone / Mac                     Sender phone (SIM)
    ┌────────────────────────┐               ┌──────────────────────────────┐
    │ AutoHotspot (Client)   │  BT RFCOMM    │ HotspotHostService           │
-   │  Home / QS Tile        │◄─────────────►│  HOTSPOT_ON / OFF            │
+   │  Home / QS Tile        │◄─────────────►│  HOTSPOT_ON / OFF / WIFI_SYNC│
    │  Widget / Smart Pick   │  or AES-GCM   │  STATUS (GB, 5G/LTE, bat)    │
    │  Calls / Texts / Codes │  TCP :47831   │  RING / OTP / CALL_* / SMS_* │
+   │  Send text / Test alert│               │  RELAY_TEST                  │
    └────────────────────────┘               └──────────────┬───────────────┘
                                                            │ notification
                                                            ▼
@@ -239,7 +245,9 @@ Both links feed one command handler. Over TCP each line is
 `AHW1:<base64(iv | ciphertext | tag)>`, holding a JSON envelope with an id, a
 timestamp and the sender. Frames more than two minutes off or seen before are
 dropped, and events carry their own id so a text sent over both links is
-handled once.
+handled once. Asking again at a phone's other address gets a new envelope id but
+keeps an optional request id, so a lost reply doesn't ring or wake it twice;
+versions without it ignore it.
 
 </details>
 

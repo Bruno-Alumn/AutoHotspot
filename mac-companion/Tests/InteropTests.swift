@@ -131,6 +131,7 @@ func interopTests() {
         expectEqual(status.netType, "5G")
         expectEqual(status.signalBars, 4, "Android clamps 7 bars to 4 before sending")
         expect(!status.needsKey)
+        expectNil(status.hotspotOnAgeMs)
         expectEqual(status.updatedAtMs, 1_000)
         expectEqual(PhoneText.data(status, fresh: true, nowMs: 1_000),
                     "42.4 GB left · 3.5 GB/day · 12 of 30 days left")
@@ -144,6 +145,53 @@ func interopTests() {
             expect(command.isSuccess(reply.payload))
         }
         expectEqual(ask([target], peer, "SELF_DESTRUCT")?.payload, "ERR:UNKNOWN_COMMAND")
+        let afterWake = try unwrap(HostStatus(response: try unwrap(ask([target], peer, "STATUS")).payload,
+                                              nowMs: 2_000))
+        expect(afterWake.hotspotOnAgeMs != nil && afterWake.hotspotOnAgeMs! >= 0
+               && afterWake.hotspotOnAgeMs! < 10_000,
+               "Android STATUS reports onAge after HOTSPOT_ON: \(String(describing: afterWake.hotspotOnAgeMs))")
+    }
+
+    test("Android does a command once when its first answer was lost, and again on a second click") {
+        let before = phone.command("handled") ?? ""
+        let lock = NSLock()
+        var questions = 0
+        let path: (String) -> String? = { line in
+            let answer = LineServer.send(line, toPort: phone.port)
+            lock.lock()
+            defer { lock.unlock() }
+            questions += 1
+            return questions % 2 == 1 ? nil : answer
+        }
+        let addresses = [LineServer(path), LineServer(path)]
+        defer { addresses.forEach { $0.stop() } }
+        let targets = addresses.map { WifiTransport.Target.host("127.0.0.1", port: $0.port) }
+        expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING")
+        expectEqual(questions, 2)
+        expectEqual(phone.command("handled"), before + "\tMac Tests|RING")
+        expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING")
+        expectEqual(phone.command("handled"), before + "\tMac Tests|RING\tMac Tests|RING")
+    }
+
+    test("a retried HOTSPOT_OFF with the same request id is deduplicated by Android") {
+        let before = phone.command("handled") ?? ""
+        let reqId = WifiCrypto.newId()
+        func sendOff() -> WifiTransport.Reply? {
+            let done = DispatchSemaphore(value: 0)
+            var got: WifiTransport.Reply?
+            WifiExchange.start(targets: [target], peer: peer, localName: "Mac Tests",
+                               payload: "HOTSPOT_OFF", connectTimeout: 2, readTimeout: 4,
+                               requestId: reqId, callbackQueue: .global()) {
+                got = $0
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 5)
+            return got
+        }
+        expectEqual(sendOff()?.payload, "OK:HOTSPOT_OFF")
+        expectEqual(sendOff()?.payload, "OK:HOTSPOT_OFF")
+        expectEqual(phone.command("handled"), before + "\tMac Tests|HOTSPOT_OFF",
+                    "same requestId across retries must execute HOTSPOT_OFF once")
     }
 
     test("long texts survive both ways") {
@@ -192,6 +240,8 @@ func interopTests() {
             expectEqual(told.payload, WifiTransport.clockSkewReply)
             expectEqual(told.id, "re:test:skew-1")
             expectEqual(told.fromMac.uppercased(), testPhoneMac)
+            // Replaying the exact stale test frame is dropped after the single skew notice.
+            expectNil(try send(id: "test:skew-1", ts: late, payload: "PING"))
             expectNil(try send(id: "skew-2", ts: late, payload: "PING"))
         }
     } else {
@@ -226,5 +276,38 @@ func interopTests() {
         let other = try WifiCrypto.seal(key: WifiCrypto.newKey(), envelope: .init(
             id: "id-1", ts: ts, fromMac: testMacMac, fromName: "Mac", payload: "STATUS"))
         expectEqual(phone.command("open", other), "null")
+    }
+
+    test("WIFI_SYNC round-trips between Swift and Android's WifiPeerStore with agreeOnKey parity") {
+        var link = WifiLink()
+        let beginLine = WifiSync.begin(&link, phoneAddress: "11-22-33-44-55-66",
+                                       localName: "Bruno's Mac")
+        let resp = try unwrap(phone.command("sync", beginLine, ""))
+        let parts = resp.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        expectEqual(parts.count, 3)
+        expectEqual(parts[0], "true", "Android must see clientOnly=true from Mac WIFI_SYNC")
+        expectEqual(parts[1], link.key)
+        expect(WifiSync.finish(&link, reply: parts[2], nowMs: Clock.nowMs()))
+        expect(link.isSynced && link.isUsable)
+        expectEqual(link.selfMac, testMacMac)
+        expectEqual(link.hosts, ["192.168.1.30", "100.101.1.2"])
+
+        // Tie-break parity on Java UTF-16 order (+ < / < 0 < A < a).
+        let baseKey = WifiCrypto.encodeKey(WifiCrypto.newKey())
+        let plusKey = "+" + baseKey.dropFirst()
+        let slashKey = "/" + baseKey.dropFirst()
+        let zKey = "z" + baseKey.dropFirst()
+        for (macKey, phoneKey) in [(zKey, plusKey), (plusKey, slashKey), (slashKey, zKey)] {
+            var tieLink = WifiLink()
+            tieLink.key = macKey
+            let line = WifiSync.begin(&tieLink, phoneAddress: "11-22-33-44-55-66", localName: "Mac")
+            let tieResp = try unwrap(phone.command("sync", line, phoneKey))
+            let tieParts = tieResp.split(separator: "\t", omittingEmptySubsequences: false)
+                .map(String.init)
+            let expected = WifiSync.agreeOnKey(mine: macKey, theirs: phoneKey)
+            expectEqual(tieParts[1], expected, "Swift and Java agreeOnKey must pick identical key")
+            expect(WifiSync.finish(&tieLink, reply: tieParts[2], nowMs: Clock.nowMs()))
+            expectEqual(tieLink.key, expected)
+        }
     }
 }

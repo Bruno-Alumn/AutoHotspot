@@ -31,7 +31,6 @@ final class RelayTest {
     static final long ECHO_WAIT_MS = 12_000L;
 
     private static final long BOUNCE_DELAY_MS = 400L;
-    private static final int MAX_ID = 64;
 
     /** One test, as it travels. */
     static final class Ping {
@@ -104,9 +103,10 @@ final class RelayTest {
     static Ping parse(String line) {
         JSONObject o = RelayWire.body(CMD_PREFIX, line);
         if (o == null) return null;
-        Ping ping = new Ping(o.optString("id", ""), o.optString("kind", ""),
-                o.optBoolean("echo", false), o.optString("re", ""), o.optLong("ts", 0L));
-        if (ping.id.isEmpty() || ping.id.length() > MAX_ID || ping.re.length() > MAX_ID) return null;
+        Ping ping = new Ping(RelayWire.optString(o, "id"), RelayWire.optString(o, "kind"),
+                o.optBoolean("echo", false), RelayWire.optString(o, "re"), o.optLong("ts", 0L));
+        if (ping.id.isEmpty() || ping.id.length() > RelayWire.MAX_ID
+                || ping.re.length() > RelayWire.MAX_ID) return null;
         return ping;
     }
 
@@ -208,6 +208,9 @@ final class RelayTest {
      */
     static Outcome run(Context context, String mac, String peer, String kind, boolean echo) {
         Context app = context.getApplicationContext();
+        if (echo && !canAlert(app)) {
+            return new Outcome(false, "Turn on notifications for AutoHotspot on this phone first");
+        }
         String id = WifiCrypto.newId();
         CompletableFuture<PeerRelayClient.Route> arrival = echo ? expect(id) : null;
         try {
@@ -253,11 +256,19 @@ final class RelayTest {
         }
         if (plan.show != null) {
             // Saying "shown" for an alert Android swallows would hide the very thing to find.
-            if (!canAlert(app)) return ERR_NO_NOTIFICATIONS;
+            if (!canAlert(app)) {
+                failWaiting(plan.show.re);
+                return ERR_NO_NOTIFICATIONS;
+            }
             show(app, plan.show.kind, peer, mac, route);
             arrived(plan.show.re, route);
         }
         return plan.reply;
+    }
+
+    static void failWaiting(String id) {
+        CompletableFuture<PeerRelayClient.Route> wait = WAITING.remove(id);
+        if (wait != null) wait.completeExceptionally(new IllegalStateException(ERR_NO_NOTIFICATIONS));
     }
 
     private static boolean canAlert(Context app) {

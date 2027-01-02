@@ -7,8 +7,12 @@ import android.net.wifi.WifiNetworkSuggestion;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -20,8 +24,20 @@ import java.util.concurrent.Executors;
 final class HotspotClient {
     private static final String TAG = "AutoHotspotClient";
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
-    private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(3);
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(6, r -> {
+        Thread t = new Thread(r, "AutoHotspot-status");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService PICK_POOL = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "AutoHotspot-pick");
+        t.setDaemon(true);
+        return t;
+    });
+    /** Created on first use, so the pure helpers here still run in plain JVM tests. */
+    private static final class Main {
+        static final Handler HANDLER = new Handler(Looper.getMainLooper());
+    }
 
     interface Callback {
         void onComplete(boolean ok, String message);
@@ -29,6 +45,10 @@ final class HotspotClient {
 
     interface StatusCallback {
         void onStatus(HotspotProtocol.HostStatus status, boolean live);
+    }
+
+    interface RouteStatusCallback {
+        void onStatus(HotspotProtocol.HostStatus status, boolean live, PeerRelayClient.Route route);
     }
 
     private HotspotClient() {}
@@ -41,30 +61,49 @@ final class HotspotClient {
     }
 
     static void queryStatus(Context context, HotspotPeerStore.Peer peer, StatusCallback callback) {
+        queryStatus(context, peer, PeerRelayClient.COMMAND_BUDGET_MS, STATUS_POOL,
+                callback == null ? null : (status, live, route) -> callback.onStatus(status, live));
+    }
+
+    /** Bounded, dedicated-pool poll for latency-sensitive Smart Pick so background polls can't starve it. */
+    static void queryStatusForPick(Context context, HotspotPeerStore.Peer peer, long budgetMs,
+                                   RouteStatusCallback callback) {
+        queryStatus(context, peer, budgetMs, PICK_POOL, callback);
+    }
+
+    private static void queryStatus(Context context, HotspotPeerStore.Peer peer, long budgetMs,
+                                    ExecutorService pool, RouteStatusCallback callback) {
         Context app = context.getApplicationContext();
-        STATUS_POOL.execute(() -> {
-            PeerRelayClient.Result r = exchange(app, peer, HotspotProtocol.CMD_STATUS);
+        pool.execute(() -> {
+            PeerRelayClient.Result r = exchange(app, peer, HotspotProtocol.CMD_STATUS, budgetMs);
             HotspotProtocol.HostStatus parsed =
                     HotspotProtocol.parseStatusResponse(r.reply, System.currentTimeMillis());
             if (parsed != null) {
                 HotspotPeerStore.savePeerStatus(app, peer.btAddress, parsed);
-                deliverStatus(callback, parsed, true);
+                deliverStatus(callback, parsed, true, r.route);
             } else {
-                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress),
+                        false, r.route);
             }
         });
     }
 
     private static PeerRelayClient.Result exchange(Context app, HotspotPeerStore.Peer peer,
                                                    String command) {
+        return exchange(app, peer, command, PeerRelayClient.COMMAND_BUDGET_MS);
+    }
+
+    private static PeerRelayClient.Result exchange(Context app, HotspotPeerStore.Peer peer,
+                                                   String command, long budgetMs) {
         PeerRelayClient.Result r = PeerRelayClient.exchange(app, peer.btAddress, command, false,
-                PeerRelayClient.COMMAND_BUDGET_MS);
+                budgetMs);
         ROUTES.put(WifiPeerStore.normalizeMac(peer.btAddress), r.route);
         return r;
     }
 
-    private static void deliverStatus(StatusCallback cb, HotspotProtocol.HostStatus status, boolean live) {
-        if (cb != null) MAIN.post(() -> cb.onStatus(status, live));
+    private static void deliverStatus(RouteStatusCallback cb, HotspotProtocol.HostStatus status,
+                                      boolean live, PeerRelayClient.Route route) {
+        if (cb != null) Main.HANDLER.post(() -> cb.onStatus(status, live, route));
     }
 
     static void sendCommand(Context context, HotspotPeerStore.Peer peer, String command, Callback callback) {
@@ -76,9 +115,7 @@ final class HotspotClient {
                 return;
             }
             if (!HotspotProtocol.isSuccessResponse(command, r.reply)) {
-                String blocked = HostGuardrailManager.describeBlockedReply(peer.name, r.reply);
-                deliver(callback, false, blocked != null ? blocked
-                        : peer.name + " didn't respond as expected.");
+                deliver(callback, false, describeReplyError(peer.name, r.reply));
                 return;
             }
 
@@ -103,7 +140,20 @@ final class HotspotClient {
         });
     }
 
-    private static String describe(HotspotPeerStore.Peer peer, PeerRelayClient.Problem problem) {
+    static String describeReplyError(String peerName, String reply) {
+        String name = peerName == null || peerName.trim().isEmpty() ? "That phone" : peerName.trim();
+        String blocked = HostGuardrailManager.describeBlockedReply(name, reply);
+        if (blocked != null) return blocked;
+        if ((HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED").equals(reply)) {
+            return "Remote wake is off on " + name + ". Turn it on there.";
+        }
+        if ((HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND").equals(reply)) {
+            return "Update AutoHotspot on " + name + " to use this.";
+        }
+        return name + " didn't respond as expected.";
+    }
+
+    static String describe(HotspotPeerStore.Peer peer, PeerRelayClient.Problem problem) {
         switch (problem) {
             case PERMISSION:
                 return "Bluetooth permission required";
@@ -125,19 +175,32 @@ final class HotspotClient {
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm == null) return;
             if (!peer.ssid.isEmpty()) {
-                WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder()
-                        .setSsid(peer.ssid)
-                        .setIsAppInteractionRequired(false);
-                if (!peer.password.isEmpty()) {
-                    b.setWpa2Passphrase(peer.password);
+                WifiNetworkSuggestion suggestion = buildSuggestion(peer);
+                int status = wm.addNetworkSuggestions(Collections.singletonList(suggestion));
+                if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE) {
+                    // Credentials may have changed; refresh all saved peer suggestions cleanly.
+                    wm.removeNetworkSuggestions(Collections.emptyList());
+                    List<WifiNetworkSuggestion> refreshed = new ArrayList<>();
+                    Set<String> seenSsids = new HashSet<>();
+                    refreshed.add(suggestion);
+                    seenSsids.add(peer.ssid);
+                    for (HotspotPeerStore.Peer other : HotspotPeerStore.loadPeers(app)) {
+                        if (!other.ssid.isEmpty() && seenSsids.add(other.ssid)) {
+                            try {
+                                refreshed.add(buildSuggestion(other));
+                            } catch (RuntimeException ignored) {}
+                        }
+                    }
+                    wm.addNetworkSuggestions(refreshed);
+                } else if (status != WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+                    Log.w(TAG, "Wi-Fi suggestion status: " + status);
                 }
-                wm.addNetworkSuggestions(Collections.singletonList(b.build()));
             }
             // Trigger immediate scans after 2s and 5s so Android auto-joins the newly raised AP.
-            MAIN.postDelayed(() -> {
+            Main.HANDLER.postDelayed(() -> {
                 try { wm.startScan(); } catch (Throwable ignored) {}
             }, 2200L);
-            MAIN.postDelayed(() -> {
+            Main.HANDLER.postDelayed(() -> {
                 try { wm.startScan(); } catch (Throwable ignored) {}
             }, 5200L);
         } catch (Throwable t) {
@@ -145,7 +208,18 @@ final class HotspotClient {
         }
     }
 
+    private static WifiNetworkSuggestion buildSuggestion(HotspotPeerStore.Peer peer) {
+        WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder()
+                .setSsid(peer.ssid)
+                .setIsMetered(true)
+                .setIsAppInteractionRequired(false);
+        if (!peer.password.isEmpty()) {
+            b.setWpa2Passphrase(peer.password);
+        }
+        return b.build();
+    }
+
     private static void deliver(Callback cb, boolean ok, String msg) {
-        if (cb != null) MAIN.post(() -> cb.onComplete(ok, msg));
+        if (cb != null) Main.HANDLER.post(() -> cb.onComplete(ok, msg));
     }
 }

@@ -50,9 +50,11 @@ func updateTests() {
     test("turns down what isn't a version") {
         for text in ["", "v", "latest", "2.", ".1", "2..1", "2.1.0.4", "2.x.0", "-1.0.0", "2.1.0-",
                      "2.1.0-beta..1", "2.1.0+", "2.1.0 beta", "٢.١.٠", "1.99999999999999999999.0",
-                     "vv2.1.0", "2,1,0"] {
+                     "vv2.1.0", "2,1,0", "1.0.0-01", "1.0.0-beta.01"] {
             expectNil(SemVer(text), "\"\(text)\"")
         }
+        expectEqual(SemVer("1.0.0-0"), SemVer(1, 0, 0, prerelease: ["0"]))
+        expectEqual(SemVer("1.0.0-0a"), SemVer(1, 0, 0, prerelease: ["0a"]))
     }
 
     test("writes itself the way it was read") {
@@ -168,7 +170,7 @@ func updateTests() {
         expectEqual(update.downloadURL.absoluteString,
                     "\(base)/download/v2.0.0/AutoHotspotBar-macos-v2.0.0.zip")
         expectEqual(update.pageURL.absoluteString, "\(base)/tag/v2.0.0")
-        expectEqual(update.menuTitle, "Update available (v2.0.0) — Download")
+        expectEqual(update.menuTitle, "Download Update (v2.0.0)…")
     }
 
     test("says up to date for the same or an older release") {
@@ -241,5 +243,46 @@ func updateTests() {
         expect(UpdateCheck.isDue(lastCheck: now.addingTimeInterval(-30 * 24 * 3600), now: now))
         // The clock was set back since the last look.
         expect(UpdateCheck.isDue(lastCheck: now.addingTimeInterval(3600), now: now))
+    }
+
+    test("restores a saved update across launches and clears it once caught up") {
+        withFreshDefaults { defaults in
+            defaults.set("2.3.0", forKey: "updateFoundVersion")
+            defaults.set("\(base)/download/v2.3.0/AutoHotspotBar-macos-v2.3.0.zip",
+                         forKey: "updateFoundDownload")
+            defaults.set("\(base)/tag/v2.3.0", forKey: "updateFoundPage")
+
+            let older = UpdateChecker(current: SemVer(2, 1, 1), defaults: defaults)
+            expectEqual(older.available?.version, SemVer(2, 3, 0))
+            expect(older.available?.isDirectDownload == true)
+            expect(!older.checksAutomatically)
+
+            let caughtUp = UpdateChecker(current: SemVer(2, 3, 0), defaults: defaults)
+            expectNil(caughtUp.available)
+
+            // Untrusted persisted download URL is ignored and falls back to the trusted page URL.
+            defaults.set("https://evil.example/AutoHotspotBar-macos-v2.3.0.zip",
+                         forKey: "updateFoundDownload")
+            let guarded = UpdateChecker(current: SemVer(2, 1, 1), defaults: defaults)
+            expect(guarded.available?.isDirectDownload == false)
+            expectEqual(guarded.available?.downloadURL.absoluteString, "\(base)/tag/v2.3.0")
+        }
+    }
+
+    test("isTrustedAPIURL and outcome enforce HTTPS GitHub hosts and 1 MB response cap") {
+        for ok in ["https://api.github.com/repos/Bruno-Alumn/AutoHotspot/releases/latest",
+                   "https://github.com/Bruno-Alumn/AutoHotspot/releases/latest",
+                   "https://api.github.com:443/repos/Bruno-Alumn/AutoHotspot/releases/latest"] {
+            expect(UpdateCheck.isTrustedAPIURL(URL(string: ok)), ok)
+        }
+        for bad in ["http://api.github.com/repos/x", "https://evil.example/repos/x",
+                    "https://api.github.com.evil.example/repos/x",
+                    "https://user:pass@api.github.com/repos/x",
+                    "https://api.github.com:8443/repos/x"] {
+            expect(!UpdateCheck.isTrustedAPIURL(URL(string: bad)), bad)
+        }
+        let oversized = Data(repeating: UInt8(ascii: " "), count: UpdateCheck.maxResponseBytes + 1)
+        expectEqual(UpdateCheck.outcome(status: 200, body: oversized, current: SemVer(2, 0, 0)),
+                    .failure(.badReply))
     }
 }

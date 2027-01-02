@@ -118,9 +118,9 @@ enum NetAddress {
         return parts.count == 4 && parts.allSatisfy { $0 <= 255 } ? parts : nil
     }
 
-    /// True when the whole string matches.
+    /// True when the whole string matches (including rejecting trailing newlines).
     private static func matches(_ text: String, _ pattern: String) -> Bool {
-        text.range(of: "^(?:\(pattern))$", options: .regularExpression) != nil
+        text.range(of: "\\A(?:\(pattern))\\z", options: .regularExpression) != nil
     }
 }
 
@@ -141,9 +141,12 @@ enum WifiSync {
         let tailscaleIp: String
         let lanIp: String
         let port: Int
+        /// True for client-only companions (like this Mac) that neither listen on TCP nor handle
+        /// relayed calls, SMS, or OTPs.
+        let clientOnly: Bool
 
         init(key: String, mac: String, peerMac: String, name: String, tailscaleIp: String = "",
-             lanIp: String = "", port: Int = WifiLink.defaultPort) {
+             lanIp: String = "", port: Int = WifiLink.defaultPort, clientOnly: Bool = false) {
             self.key = key
             self.mac = NetAddress.normalizeMac(mac)
             self.peerMac = NetAddress.normalizeMac(peerMac)
@@ -151,14 +154,16 @@ enum WifiSync {
             self.tailscaleIp = NetAddress.isTailscaleIp(tailscaleIp) ? tailscaleIp : ""
             self.lanIp = NetAddress.isPrivateLanIp(lanIp) ? lanIp : ""
             self.port = (1...65535).contains(port) ? port : WifiLink.defaultPort
+            self.clientOnly = clientOnly
         }
     }
 
     static func format(_ message: Message) -> String {
-        let object: [String: Any] = ["key": message.key, "mac": message.mac,
+        var object: [String: Any] = ["key": message.key, "mac": message.mac,
                                      "peerMac": message.peerMac, "name": message.name,
                                      "tailscaleIp": message.tailscaleIp, "lanIp": message.lanIp,
                                      "port": message.port]
+        if message.clientOnly { object["clientOnly"] = true }
         guard let json = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys),
               let text = String(data: json, encoding: .utf8) else { return "" }
         return prefix + text
@@ -175,7 +180,8 @@ enum WifiSync {
                        name: json.string("name") ?? "",
                        tailscaleIp: json.string("tailscaleIp") ?? "",
                        lanIp: json.string("lanIp") ?? "",
-                       port: json.int("port") ?? WifiLink.defaultPort)
+                       port: json.int("port") ?? WifiLink.defaultPort,
+                       clientOnly: json.bool("clientOnly") ?? false)
     }
 
     /// Both sides may start at the same moment, each with a key of its own. Picking the smaller
@@ -186,13 +192,13 @@ enum WifiSync {
     }
 
     /// What the Mac sends, making a key first if the two never shared one. The Mac listens on no
-    /// port, so it offers no addresses of its own.
+    /// port and handles no call/SMS/OTP relays, so it marks itself client-only.
     static func begin(_ link: inout WifiLink, phoneAddress: String, localName: String) -> String {
         if WifiCrypto.decodeKey(link.key) == nil {
             link.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
         }
         return format(Message(key: link.key, mac: link.selfMac, peerMac: phoneAddress,
-                              name: localName))
+                              name: localName, clientOnly: true))
     }
 
     /// False when the answer isn't valid, such as from a version that can't sync.

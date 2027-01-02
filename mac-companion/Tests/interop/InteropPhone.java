@@ -26,6 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class InteropPhone {
     private static final String NAME = "Java Phone";
+    private static volatile long lastOnNanos = -1L;
 
     private InteropPhone() {}
 
@@ -38,17 +39,15 @@ public final class InteropPhone {
         }
         byte[] key = WifiCrypto.decodeKey(args[0]);
         List<String> handled = new CopyOnWriteArrayList<>();
+        EventDedupe events = new EventDedupe();
         Server server = new Server(0, () -> List.of(new PeerKey(args[1], "Mac", args[2], key)),
-                () -> NAME, new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip) -> {
-                    handled.add(fromName + "|" + payload);
-                    if (payload.startsWith("ECHO:")) return payload;
-                    // What HotspotHostService answers, without the parts that need a phone.
-                    if (HotspotProtocol.CMD_STATUS.equals(HotspotProtocol.normalizeCommand(payload))) {
-                        return HotspotProtocol.formatStatusResponse(new HotspotProtocol.HostStatus(
-                                NAME, true, true, 42.349, 150.0, 12, 81, true,
-                                System.currentTimeMillis(), 30, " 5G ", 7));
-                    }
-                    return HotspotProtocol.responseFor(payload, NAME);
+                () -> NAME, new WifiCrypto.ReplayGuard(),
+                (peer, fromName, payload, ip, requestId) -> {
+                    // As HotspotHostService.dispatch does it.
+                    String event = RelayWire.eventKey(payload, requestId);
+                    return event.isEmpty() ? handle(handled, fromName, payload)
+                            : events.run(event, System.currentTimeMillis(),
+                                    () -> handle(handled, fromName, payload));
                 });
         server.start();
         for (int i = 0; i < 250 && server.boundPort() < 0; i++) Thread.sleep(20L);
@@ -71,6 +70,21 @@ public final class InteropPhone {
                 case "handled":
                     out.println(String.join("\t", handled));
                     break;
+                case "sync": {
+                    // Runs Android's real WifiPeerStore.parseSync / agreeOnKey / formatSync.
+                    WifiPeerStore.SyncMessage incoming = WifiPeerStore.parseSync(p[1]);
+                    if (incoming == null) {
+                        out.println("null");
+                    } else {
+                        String existingKey = p.length > 2 ? p[2] : "";
+                        String agreed = WifiPeerStore.agreeOnKey(existingKey, incoming.key);
+                        String reply = WifiPeerStore.formatSync(new WifiPeerStore.SyncMessage(
+                                agreed, args[2], args[1], NAME, "100.101.1.2", "192.168.1.30",
+                                WifiPeerTransport.PORT));
+                        out.println(incoming.clientOnly + "\t" + agreed + "\t" + reply);
+                    }
+                    break;
+                }
                 case "has":
                     // Lets a test skip what this version of the Android sources doesn't have yet.
                     try {
@@ -86,6 +100,25 @@ public final class InteropPhone {
         }
         server.close();
         System.exit(0);
+    }
+
+    /** What HotspotHostService answers, without the parts that need a phone. */
+    private static String handle(List<String> handled, String fromName, String payload) {
+        handled.add(fromName + "|" + payload);
+        if (payload.startsWith("ECHO:")) return payload;
+        String cmd = HotspotProtocol.normalizeCommand(payload);
+        if (HotspotProtocol.CMD_ON.equals(cmd)) {
+            lastOnNanos = System.nanoTime();
+        }
+        if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
+            long onAt = lastOnNanos;
+            long onAgeMs = onAt < 0L ? HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN
+                    : Math.max(0L, (System.nanoTime() - onAt) / 1_000_000L);
+            return HotspotProtocol.formatStatusResponse(new HotspotProtocol.HostStatus(
+                    NAME, true, true, 42.349, 150.0, 12, 81, true,
+                    System.currentTimeMillis(), 30, " 5G ", 7, onAgeMs));
+        }
+        return HotspotProtocol.responseFor(payload, NAME);
     }
 
     /** A frame with a chosen IV, which WifiCrypto never allows, for a known-answer test. */

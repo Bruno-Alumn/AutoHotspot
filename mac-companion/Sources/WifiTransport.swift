@@ -82,23 +82,49 @@ final class WifiExchange {
     private let payload: String
     private let connectTimeout: TimeInterval
     private let readTimeout: TimeInterval
+    private let perHostReadCap: TimeInterval
     private let isTest: Bool
     private let callbackQueue: DispatchQueue
     private var completion: ((WifiTransport.Probe) -> Void)?
 
+    /// Above Android's SmsRelayManager.SENT_WAIT_MS (6 s) while leaving room for 2-host failover.
+    static let defaultPerHostReadCap: TimeInterval = 7.5
+
+    /// The phone hangs up on a connection that says nothing for 5 s, which is less than one address
+    /// may take to answer. So one that waited this long is opened anew.
+    private static let maxIdle: TimeInterval = 4
+
+    private struct Opened {
+        let connection: NWConnection
+        let target: WifiTransport.Target
+        let at: DispatchTime
+    }
+
     private var dialing: [NWConnection] = []
-    private var opened: [NWConnection] = []
+    private var opened: [Opened] = []
     private var asking: NWConnection?
     private var dialTimer: DispatchWorkItem?
     private var readTimer: DispatchWorkItem?
+    private var readDeadline: DispatchTime?
     /// Keeps the exchange alive until `finish` even when callers discard the return value.
     private var activeSelf: WifiExchange?
-    private var requestId = ""
+    /// The id of the frame that is waiting for its answer.
+    private var frameId = ""
+    /// Lets the phone tell a question asked again at its next address from a new one.
+    private let requestId: String
     private var sentAt = DispatchTime.now()
     private var received = Data()
     /// The first address that took a connection, whatever it answered.
     private var connectedIp: String?
     private var finished = false
+    private let cancelLock = NSLock()
+    private var cancelled = false
+
+    private var isCancelled: Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return cancelled
+    }
 
     /// `completion` gets nil when no target answered with this phone's key, or when the phone
     /// only said that its clock is too far off. It runs exactly once on `callbackQueue`, unless
@@ -106,12 +132,14 @@ final class WifiExchange {
     @discardableResult
     static func start(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
                       payload: String, connectTimeout: TimeInterval, readTimeout: TimeInterval,
+                      perHostReadCap: TimeInterval = defaultPerHostReadCap,
+                      requestId: String? = nil,
                       callbackQueue: DispatchQueue = .main,
                       completion: @escaping (WifiTransport.Reply?) -> Void) -> WifiExchange {
         let exchange = WifiExchange(
             targets: targets, peer: peer, localName: localName, payload: payload, isTest: false,
             connectTimeout: connectTimeout, readTimeout: readTimeout,
-            callbackQueue: callbackQueue
+            perHostReadCap: perHostReadCap, requestId: requestId, callbackQueue: callbackQueue
         ) { probe in
             completion(probe.outcome == .answered
                 ? WifiTransport.Reply(payload: probe.payload, remoteIp: probe.remoteIp) : nil)
@@ -125,19 +153,23 @@ final class WifiExchange {
     @discardableResult
     static func probe(targets: [WifiTransport.Target], peer: WifiTransport.Peer,
                       localName: String, connectTimeout: TimeInterval, readTimeout: TimeInterval,
+                      perHostReadCap: TimeInterval? = nil,
                       callbackQueue: DispatchQueue = .main,
                       completion: @escaping (WifiTransport.Probe) -> Void) -> WifiExchange {
+        let cap = perHostReadCap ?? min(defaultPerHostReadCap, max(1.0, readTimeout / 2))
         let exchange = WifiExchange(
             targets: targets, peer: peer, localName: localName,
             payload: HotspotCommand.ping.rawValue, isTest: true, connectTimeout: connectTimeout,
-            readTimeout: readTimeout, callbackQueue: callbackQueue, completion: completion)
+            readTimeout: readTimeout, perHostReadCap: cap, requestId: nil,
+            callbackQueue: callbackQueue, completion: completion)
         exchange.queue.async { exchange.dial() }
         return exchange
     }
 
     private init(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
                  payload: String, isTest: Bool, connectTimeout: TimeInterval,
-                 readTimeout: TimeInterval, callbackQueue: DispatchQueue,
+                 readTimeout: TimeInterval, perHostReadCap: TimeInterval,
+                 requestId: String?, callbackQueue: DispatchQueue,
                  completion: @escaping (WifiTransport.Probe) -> Void) {
         self.targets = targets
         self.peer = peer
@@ -146,12 +178,17 @@ final class WifiExchange {
         self.isTest = isTest
         self.connectTimeout = connectTimeout
         self.readTimeout = readTimeout
+        self.perHostReadCap = max(0.05, perHostReadCap)
+        self.requestId = (requestId?.isEmpty == false ? requestId : nil) ?? WifiCrypto.newId()
         self.callbackQueue = callbackQueue
         self.completion = completion
     }
 
     /// Drops the exchange without reporting a result.
     func cancel() {
+        cancelLock.lock()
+        cancelled = true
+        cancelLock.unlock()
         queue.async {
             self.completion = nil
             self.finish(nil)
@@ -163,14 +200,7 @@ final class WifiExchange {
     private func dial() {
         activeSelf = self
         for target in targets {
-            guard let connection = Self.connection(to: target, timeout: connectTimeout) else {
-                continue
-            }
-            dialing.append(connection)
-            connection.stateUpdateHandler = { [weak self] state in
-                self?.stateChanged(connection, state)
-            }
-            connection.start(queue: queue)
+            dial(target)
         }
         if dialing.isEmpty {
             finish(nil)
@@ -187,28 +217,67 @@ final class WifiExchange {
         queue.asyncAfter(deadline: .now() + connectTimeout + 0.25, execute: timer)
     }
 
-    private func stateChanged(_ connection: NWConnection, _ state: NWConnection.State) {
+    @discardableResult
+    private func dial(_ target: WifiTransport.Target) -> NWConnection? {
+        guard let connection = Self.connection(to: target, timeout: connectTimeout) else {
+            return nil
+        }
+        dialing.append(connection)
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let connection else { return }
+            self?.stateChanged(connection, target, state)
+        }
+        connection.start(queue: queue)
+        return connection
+    }
+
+    /// Opens a new connection in place of one the phone has hung up on by now.
+    private func redial(_ idle: Opened, before deadline: DispatchTime) {
+        Self.drop(idle.connection)
+        guard let connection = dial(idle.target) else {
+            askNext()
+            return
+        }
+        queue.asyncAfter(deadline: min(.now() + connectTimeout, deadline)) {
+            [weak self, weak connection] in
+            guard let self, let connection, !self.finished,
+                  let index = self.dialing.firstIndex(where: { $0 === connection }) else { return }
+            self.dialing.remove(at: index)
+            Self.drop(connection)
+            self.askNext()
+        }
+    }
+
+    private func stateChanged(_ connection: NWConnection, _ target: WifiTransport.Target,
+                              _ state: NWConnection.State) {
         guard !finished else { return }
         if let index = dialing.firstIndex(where: { $0 === connection }) {
             switch state {
             case .ready:
                 dialing.remove(at: index)
-                opened.append(connection)
+                opened.append(Opened(connection: connection, target: target, at: .now()))
                 askNext()
             case .waiting, .failed, .cancelled:
                 // "Waiting" means refused or no route. This is one attempt, not a standing link.
                 dialing.remove(at: index)
                 Self.drop(connection)
+                askNext()
+            default:
+                break
+            }
+        } else if let index = opened.firstIndex(where: { $0.connection === connection }) {
+            switch state {
+            case .waiting, .failed, .cancelled:
+                opened.remove(at: index)
+                Self.drop(connection)
                 finishIfNothingIsLeft()
             default:
                 break
             }
-        } else if let index = opened.firstIndex(where: { $0 === connection }) {
+        } else if asking === connection {
             switch state {
-            case .failed, .cancelled:
-                opened.remove(at: index)
-                Self.drop(connection)
-                finishIfNothingIsLeft()
+            case .waiting, .failed, .cancelled:
+                gaveNoAnswer(connection)
             default:
                 break
             }
@@ -227,19 +296,34 @@ final class WifiExchange {
             finishIfNothingIsLeft()
             return
         }
-        let connection = opened.removeFirst()
+        let next = opened.removeFirst()
+        let connection = next.connection
         if connectedIp == nil { connectedIp = Self.remoteIp(of: connection) }
+        let now = DispatchTime.now()
+        let deadline = readDeadline ?? (now + readTimeout)
+        if readDeadline == nil { readDeadline = deadline }
+        guard now < deadline else {
+            Self.drop(connection)
+            finish(nil)
+            return
+        }
+        guard now < next.at + Self.maxIdle else {
+            redial(next, before: deadline)
+            return
+        }
+        let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
         let id = (isTest ? WifiTransport.testIdPrefix : "") + WifiCrypto.newId()
         let envelope = WifiCrypto.Envelope(id: id, ts: Clock.nowMs(), fromMac: peer.selfMac,
-                                           fromName: localName, payload: payload)
+                                           fromName: localName, payload: payload,
+                                           requestId: isTest ? "" : requestId)
         guard let frame = try? WifiCrypto.seal(key: peer.key, envelope: envelope) else {
             Self.drop(connection)
             finish(nil)
             return
         }
         asking = connection
-        requestId = id
-        sentAt = .now()
+        frameId = id
+        sentAt = now
         received = Data()
         connection.send(content: Data((frame + "\n").utf8),
                         completion: .contentProcessed { [weak self] error in
@@ -249,10 +333,26 @@ final class WifiExchange {
         readTimer?.cancel()
         let timer = DispatchWorkItem { [weak self, weak connection] in
             guard let self, let connection else { return }
+            self.readCapReached(connection, deadline)
+        }
+        readTimer = timer
+        queue.asyncAfter(deadline: .now() + min(remaining, perHostReadCap), execute: timer)
+    }
+
+    /// Moves on if there is another address to turn to. Decided here and not when the question
+    /// went out, since the other addresses may have failed in the meantime.
+    private func readCapReached(_ connection: NWConnection, _ deadline: DispatchTime) {
+        guard !finished, asking === connection else { return }
+        guard opened.isEmpty, dialing.isEmpty, DispatchTime.now() < deadline else {
+            gaveNoAnswer(connection)
+            return
+        }
+        let timer = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection else { return }
             self.gaveNoAnswer(connection)
         }
         readTimer = timer
-        queue.asyncAfter(deadline: .now() + readTimeout, execute: timer)
+        queue.asyncAfter(deadline: deadline, execute: timer)
     }
 
     private func receive(on connection: NWConnection) {
@@ -278,7 +378,7 @@ final class WifiExchange {
 
     private func answered(_ connection: NWConnection, line: Data) {
         let frame = String(decoding: line, as: UTF8.self)
-        guard let reply = WifiTransport.answer(in: frame, toRequest: requestId, from: peer) else {
+        guard let reply = WifiTransport.answer(in: frame, toRequest: frameId, from: peer) else {
             // Something else answers at that address.
             gaveNoAnswer(connection)
             return
@@ -308,7 +408,7 @@ final class WifiExchange {
         dialTimer = nil
         readTimer?.cancel()
         readTimer = nil
-        (dialing + opened + [asking].compactMap { $0 }).forEach(Self.drop)
+        (dialing + opened.map(\.connection) + [asking].compactMap { $0 }).forEach(Self.drop)
         dialing.removeAll()
         opened.removeAll()
         asking = nil
@@ -317,7 +417,10 @@ final class WifiExchange {
         self.completion = nil
         let probe = answer ?? WifiTransport.Probe(
             outcome: connectedIp == nil ? .unreachable : .noAnswer, remoteIp: connectedIp ?? "")
-        callbackQueue.async { completion(probe) }
+        callbackQueue.async {
+            guard !self.isCancelled else { return }
+            completion(probe)
+        }
     }
 
     // MARK: Connections
@@ -379,6 +482,10 @@ final class LanBrowser {
     private(set) var services: [NWEndpoint] = []
     private var browser: NWBrowser?
 
+    deinit {
+        stop()
+    }
+
     /// Safe to call again: restarts a search that failed, and is a no-op while one is running.
     func start() {
         guard browser == nil else { return }
@@ -390,15 +497,25 @@ final class LanBrowser {
             self.onChange?()
         }
         browser.stateUpdateHandler = { [weak self, weak browser] state in
-            guard case .failed = state, let self, self.browser === browser else { return }
-            browser?.browseResultsChangedHandler = nil
-            browser?.stateUpdateHandler = nil
-            browser?.cancel()
-            self.browser = nil
-            self.services = []
+            switch state {
+            case .failed, .cancelled:
+                guard let self, self.browser === browser else { return }
+                browser?.browseResultsChangedHandler = nil
+                browser?.stateUpdateHandler = nil
+                browser?.cancel()
+                self.browser = nil
+                self.services = []
+            default:
+                break
+            }
         }
         browser.start(queue: .main)
         self.browser = browser
+    }
+
+    func restart() {
+        stop()
+        start()
     }
 
     func stop() {
@@ -407,5 +524,74 @@ final class LanBrowser {
         browser?.cancel()
         browser = nil
         services = []
+    }
+}
+
+/// Pure change filter for network interface transitions so identical path updates are ignored.
+struct PathChangeFilter {
+    private var lastSatisfied: Bool?
+    private var lastInterfaces: [String] = []
+
+    /// True only when transitioning onto a new satisfied set of interfaces after the initial reading.
+    mutating func accept(satisfied: Bool, interfaces: [String]) -> Bool {
+        let sorted = Array(Set(interfaces)).sorted()
+        guard let prevSatisfied = lastSatisfied else {
+            lastSatisfied = satisfied
+            lastInterfaces = sorted
+            return false
+        }
+        let changed = prevSatisfied != satisfied || lastInterfaces != sorted
+        lastSatisfied = satisfied
+        lastInterfaces = sorted
+        return changed && satisfied
+    }
+
+    mutating func reset() {
+        lastSatisfied = nil
+        lastInterfaces = []
+    }
+}
+
+/// Watches awake Wi-Fi/Tailscale interface changes via NWPathMonitor and emits a debounced callback.
+final class NetworkWatch {
+    var onChange: (() -> Void)?
+    private var monitor: NWPathMonitor?
+    private var filter = PathChangeFilter()
+    private var pending: DispatchWorkItem?
+    private static let debounce: TimeInterval = 1.5
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        guard monitor == nil else { return }
+        filter.reset()
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let names = path.availableInterfaces.map(\.name)
+            guard self.filter.accept(satisfied: path.status == .satisfied,
+                                     interfaces: names) else { return }
+            self.pending?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.pending = nil
+                self.onChange?()
+            }
+            self.pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.debounce, execute: work)
+        }
+        m.start(queue: .main)
+        monitor = m
+    }
+
+    func stop() {
+        pending?.cancel()
+        pending = nil
+        monitor?.pathUpdateHandler = nil
+        monitor?.cancel()
+        monitor = nil
+        filter.reset()
     }
 }

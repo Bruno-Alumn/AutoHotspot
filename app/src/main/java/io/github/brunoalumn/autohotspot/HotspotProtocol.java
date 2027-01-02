@@ -33,6 +33,8 @@ final class HotspotProtocol {
     static final int DEFAULT_CYCLE_DAYS = 28;
 
     static final class HostStatus {
+        static final long HOTSPOT_ON_AGE_UNKNOWN = -1L;
+
         final String hostName;
         final boolean planEnabled;
         final boolean usageAccessGranted;
@@ -45,6 +47,8 @@ final class HotspotProtocol {
         final int cycleDays;
         final String netType;
         final int signalBars;
+        /** Milliseconds since this phone's hotspot was last enabled, or -1 when unknown. */
+        final long hotspotOnAgeMs;
 
         HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
                    double remainingGb, double totalGb, int daysLeft,
@@ -64,6 +68,15 @@ final class HotspotProtocol {
                    double remainingGb, double totalGb, int daysLeft,
                    int batteryPct, boolean charging, long updatedAtMs, int cycleDays,
                    String netType, int signalBars) {
+            this(hostName, planEnabled, usageAccessGranted, remainingGb, totalGb, daysLeft,
+                    batteryPct, charging, updatedAtMs, cycleDays, netType, signalBars,
+                    HOTSPOT_ON_AGE_UNKNOWN);
+        }
+
+        HostStatus(String hostName, boolean planEnabled, boolean usageAccessGranted,
+                   double remainingGb, double totalGb, int daysLeft,
+                   int batteryPct, boolean charging, long updatedAtMs, int cycleDays,
+                   String netType, int signalBars, long hotspotOnAgeMs) {
             this.hostName = hostName == null ? "" : hostName;
             this.planEnabled = planEnabled;
             this.usageAccessGranted = usageAccessGranted;
@@ -76,6 +89,13 @@ final class HotspotProtocol {
             this.cycleDays = cycleDays > 0 ? cycleDays : DEFAULT_CYCLE_DAYS;
             this.netType = netType == null ? "" : netType.trim();
             this.signalBars = CellularSignalReader.clampBars(signalBars);
+            this.hotspotOnAgeMs = hotspotOnAgeMs < 0L ? HOTSPOT_ON_AGE_UNKNOWN : hotspotOnAgeMs;
+        }
+
+        HostStatus withHotspotOnAgeMs(long ageMs) {
+            return new HostStatus(hostName, planEnabled, usageAccessGranted, remainingGb, totalGb,
+                    daysLeft, batteryPct, charging, updatedAtMs, cycleDays, netType, signalBars,
+                    ageMs);
         }
 
         boolean hasLivePlanData() {
@@ -106,6 +126,11 @@ final class HotspotProtocol {
             return cleaned;
         }
         return "";
+    }
+
+    /** Whether a normalized command makes the phone do something, so that a repeat is noticed. */
+    static boolean isAction(String cmd) {
+        return CMD_ON.equals(cmd) || CMD_OFF.equals(cmd) || PhoneRinger.CMD_RING.equals(cmd);
     }
 
     static String responseFor(String rawCommand, String hostName) {
@@ -139,6 +164,7 @@ final class HotspotProtocol {
             o.put("cyc", status.cycleDays);
             if (!status.netType.isEmpty()) o.put("net", status.netType);
             if (status.signalBars >= 0) o.put("sig", status.signalBars);
+            if (status.hotspotOnAgeMs >= 0L) o.put("onAge", status.hotspotOnAgeMs);
             return RESP_STATUS_PREFIX + o.toString();
         } catch (Throwable ignored) {
             return RESP_ERR_PREFIX + "STATUS_ENCODE";
@@ -152,7 +178,7 @@ final class HotspotProtocol {
         try {
             JSONObject o = new JSONObject(t.substring(RESP_STATUS_PREFIX.length()).trim());
             return new HostStatus(
-                    o.optString("host", ""),
+                    RelayWire.optString(o, "host"),
                     o.optBoolean("plan", false),
                     o.optBoolean("usage", false),
                     o.optDouble("remGb", 0.0),
@@ -162,8 +188,9 @@ final class HotspotProtocol {
                     o.optBoolean("chg", false),
                     nowMs,
                     o.optInt("cyc", DEFAULT_CYCLE_DAYS),
-                    o.optString("net", ""),
-                    o.optInt("sig", -1));
+                    RelayWire.optString(o, "net"),
+                    o.optInt("sig", -1),
+                    o.optLong("onAge", HostStatus.HOTSPOT_ON_AGE_UNKNOWN));
         } catch (Throwable ignored) {
             return null;
         }

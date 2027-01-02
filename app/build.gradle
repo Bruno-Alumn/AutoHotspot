@@ -29,6 +29,14 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    lint {
+        warningsAsErrors true
+        abortOnError true
+        checkReleaseBuilds true
+        // Keep builds deterministic offline and don't force targetSdk bumps in lint.
+        disable 'OldTargetApi', 'NewerVersionAvailable', 'GradleDependency', 'AndroidGradlePluginVersion'
+    }
+
     signingConfigs {
         if (hasReleaseKeystore) {
             release {

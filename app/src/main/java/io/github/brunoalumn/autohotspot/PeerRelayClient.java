@@ -208,12 +208,17 @@ final class PeerRelayClient {
         AtomicBoolean cancelled = new AtomicBoolean();
         boolean bluetoothStarted = false;
         boolean wifiStarted = false;
+        // Only proximity-sensitive STATUS queries wait for Bluetooth after Wi-Fi answers; state-
+        // changing commands (HOTSPOT_ON, HOTSPOT_OFF, RING) settle immediately so Bluetooth never
+        // executes them a second time.
+        boolean holdForProximity = !sticky
+                && HotspotProtocol.CMD_STATUS.equals(HotspotProtocol.normalizeCommand(line));
         Result overWifi = null;
         try {
             while (bluetoothOpen || wifiOpen || overWifi != null) {
                 long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 if (elapsed >= budgetMs) break;
-                if (overWifi != null && (sticky || !bluetoothOpen || elapsed >= NEAR_GRACE_MS)) break;
+                if (overWifi != null && (!holdForProximity || !bluetoothOpen || elapsed >= NEAR_GRACE_MS)) break;
                 if (bluetoothOpen && !bluetoothStarted
                         && (!wifiFirst || !wifiOpen || elapsed >= HEAD_START_MS)) {
                     bluetoothStarted = true;
@@ -567,17 +572,23 @@ final class PeerRelayClient {
     /** After any Bluetooth contact, so the Wi-Fi link sets itself up and follows new addresses. */
     private static void syncIfNeeded(Context app, String mac, boolean keyLost) {
         long monoNow = monotonicMs();
-        Long tried = LAST_SYNC_TRY.get(mac);
-        if (tried != null && monoNow - tried < (keyLost ? KEY_LOST_RETRY_MS : SYNC_RETRY_MS)) return;
+        long cooldownMs = keyLost ? KEY_LOST_RETRY_MS : SYNC_RETRY_MS;
         WifiPeerStore.Link link = WifiPeerStore.find(app, mac);
         if (!keyLost && link != null && link.isSynced()
                 && Math.abs(System.currentTimeMillis() - link.syncedAtMs) < RESYNC_MS
                 && link.sentAddresses.equals(WifiPeerStore.localAddresses().signature())) return;
-        LAST_SYNC_TRY.put(mac, monoNow);
+        AtomicBoolean claimed = new AtomicBoolean();
+        LAST_SYNC_TRY.compute(mac, (k, tried) -> {
+            if (tried != null && monoNow - tried < cooldownMs) return tried;
+            claimed.set(true);
+            return monoNow;
+        });
+        if (!claimed.get()) return;
         POOL.execute(() -> {
             try {
                 sync(app, mac);
             } catch (RuntimeException e) {
+                LAST_SYNC_TRY.remove(mac);
                 Log.d(TAG, "Not synced: " + e.getClass().getSimpleName());
             }
         });
@@ -587,9 +598,12 @@ final class PeerRelayClient {
     static SyncResult sync(Context context, String mac) {
         Context app = context.getApplicationContext();
         String key = WifiPeerStore.normalizeMac(mac);
-        LAST_SYNC_TRY.put(key, monotonicMs());
         BluetoothAdapter adapter = adapter(app);
-        if (bluetoothProblem(app, adapter, key) != Problem.NONE) return SyncResult.UNREACHABLE;
+        if (bluetoothProblem(app, adapter, key) != Problem.NONE) {
+            LAST_SYNC_TRY.remove(key);
+            return SyncResult.UNREACHABLE;
+        }
+        LAST_SYNC_TRY.put(key, monotonicMs());
         WifiPeerStore.Addresses local = WifiPeerStore.localAddresses();
         String line = WifiPeerStore.beginSync(app, key, localName(app), local);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(COMMAND_BUDGET_MS);

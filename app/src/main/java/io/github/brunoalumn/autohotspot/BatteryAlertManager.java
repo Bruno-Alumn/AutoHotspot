@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 /**
  * Tells the user when a paired phone charging in a bag has reached its target, or when one that is
@@ -108,7 +109,8 @@ final class BatteryAlertManager {
                     name + " reached " + nowPct + "%",
                     "Ready to unplug from your power bank.");
         }
-        if (!nowCharging && nowPct > 0 && nowPct <= lowPct && prevPct > lowPct) {
+        if (!nowCharging && nowPct > 0 && nowPct <= lowPct
+                && (prevPct > lowPct || prevCharging)) {
             return new AlertEvent(AlertType.LOW_BATTERY,
                     name + " is at " + nowPct + "%",
                     "Consider plugging it in or switching phones.");
@@ -125,6 +127,15 @@ final class BatteryAlertManager {
     /** Call only with a status the phone just sent, never with a cached one. */
     static synchronized void onLiveStatus(Context context, String peerAddress, String peerName,
                                           HotspotProtocol.HostStatus status) {
+        onLiveStatus(context, peerAddress, peerName, status, System.currentTimeMillis(),
+                event -> postNotification(context,
+                        peerAddress == null ? "" : peerAddress.trim().toUpperCase(Locale.US),
+                        event));
+    }
+
+    static synchronized void onLiveStatus(Context context, String peerAddress, String peerName,
+                                          HotspotProtocol.HostStatus status, long now,
+                                          Predicate<AlertEvent> notifier) {
         if (context == null || peerAddress == null || peerAddress.trim().isEmpty()
                 || status == null || !isKnown(status.batteryPct)) {
             return;
@@ -151,10 +162,9 @@ final class BatteryAlertManager {
             // Per target, so raising the target mid-charge can still alert within the cooldown.
             String cooldownKey = KEY_LAST_ALERT_PREFIX
                     + (isCharge ? "charge" + target : "low") + "_" + address;
-            long now = System.currentTimeMillis();
             long since = now - prefs.getLong(cooldownKey, 0L);
             boolean coolingDown = since >= 0L && since < ALERT_COOLDOWN_MS;
-            if (!announced && !coolingDown && postNotification(context, address, event)) {
+            if (!announced && !coolingDown && notifier != null && notifier.test(event)) {
                 edit.putLong(cooldownKey, now);
                 if (isCharge) edit.putInt(sessionKey, target);
             }

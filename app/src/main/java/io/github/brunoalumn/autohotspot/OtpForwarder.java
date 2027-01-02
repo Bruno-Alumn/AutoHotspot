@@ -50,6 +50,12 @@ final class OtpForwarder {
         return prefs(context).getBoolean(KEY_ENABLED, false);
     }
 
+    /** Receiver-only devices display incoming codes from other phones without forwarding their own. */
+    static boolean sharesFromThisPhone(Context context) {
+        return isOtpForwardEnabled(context)
+                && !HotspotPeerStore.ROLE_CLIENT.equals(HotspotPeerStore.getDeviceRole(context));
+    }
+
     static void setOtpForwardEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
     }
@@ -218,10 +224,10 @@ final class OtpForwarder {
         if (!t.startsWith(CMD_OTP_PREFIX)) return null;
         try {
             JSONObject o = new JSONObject(t.substring(CMD_OTP_PREFIX.length()).trim());
-            String code = o.optString("code", "");
+            String code = RelayWire.optString(o, "code");
             if (!CODE.matcher(code).matches()) return null;
             long ts = o.optLong("ts", 0L);
-            return new OtpPayload(code, o.optString("from", ""),
+            return new OtpPayload(code, RelayWire.optString(o, "from"),
                     ts > 0L && ts <= nowMs ? ts : nowMs);
         } catch (Throwable ignored) {
             return null;
@@ -278,7 +284,7 @@ final class OtpForwarder {
     static void forwardToSavedPeers(Context context, OtpPayload otp, Runnable onDone) {
         Context app = context.getApplicationContext();
         String line = formatOtpCommand(otp, WifiCrypto.newId());
-        if (line.isEmpty() || !isOtpForwardEnabled(app)) {
+        if (line.isEmpty() || !sharesFromThisPhone(app)) {
             if (onDone != null) onDone.run();
             return;
         }

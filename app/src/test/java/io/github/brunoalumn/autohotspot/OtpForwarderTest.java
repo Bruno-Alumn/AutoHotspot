@@ -156,15 +156,36 @@ public final class OtpForwarderTest {
     @Test
     public void parseRejectsInvalidCommands() {
         for (String line : new String[] {null, "", "PING", "OTP:", "OTP:{", "OTP:{}",
-                "OTP:{\"code\":\"12\"}", "OTP:{\"code\":\"123456789\"}",
+                "OTP:{\"code\":null}", "OTP:{\"code\":\"12\"}", "OTP:{\"code\":\"123456789\"}",
                 "OTP:{\"code\":\"http://x\"}"}) {
             assertNull(line, OtpForwarder.parseOtpCommand(line, NOW));
         }
+        OtpPayload nullFrom = OtpForwarder.parseOtpCommand(
+                "OTP:{\"code\":\"7741\",\"from\":null}", NOW);
+        assertNotNull(nullFrom);
+        assertEquals("", nullFrom.sender);
     }
 
     @Test
     public void formatRefusesInvalidPayloads() {
         assertEquals("", OtpForwarder.formatOtpCommand(null));
         assertEquals("", OtpForwarder.formatOtpCommand(new OtpPayload("", "Bank", NOW)));
+    }
+
+    @Test
+    public void receiverOnlyDevicesNeverForwardOwnOtps() {
+        FakeContext ctx = new FakeContext();
+        OtpForwarder.setOtpForwardEnabled(ctx, true);
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_CLIENT);
+        assertFalse(OtpForwarder.sharesFromThisPhone(ctx));
+
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_HOST);
+        assertTrue(OtpForwarder.sharesFromThisPhone(ctx));
+
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_BOTH);
+        assertTrue(OtpForwarder.sharesFromThisPhone(ctx));
+
+        OtpForwarder.setOtpForwardEnabled(ctx, false);
+        assertFalse(OtpForwarder.sharesFromThisPhone(ctx));
     }
 }

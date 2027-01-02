@@ -45,14 +45,15 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     private static final long CLOCK_TIME_MAX_AGE_MS = 12L * 60L * 60L * 1000L;
 
     /** Smallest heights, in dp, that fit the slots with telemetry, and those plus the header. */
-    private static final float TELEMETRY_HEIGHT_DP = 104f;
-    private static final float HEADER_HEIGHT_DP = 140f;
+    private static final float TELEMETRY_HEIGHT_DP = 110f;
+    private static final float HEADER_HEIGHT_DP = 158f;
     private static final float MIN_WIDTH_DP = 180f;
 
     private static final int REQUEST_OPEN = 200;
     private static final int REQUEST_REFRESH = 201;
     private static final int REQUEST_CONNECT_1 = 202;
     private static final int REQUEST_CONNECT_2 = 203;
+    private static final int REQUEST_ADD_PHONE = 204;
 
     /** Created on first use, so the pure helpers here still run in plain JVM tests. */
     private static final class Main {
@@ -183,7 +184,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(app);
         clearMessage();
         String blocker = peers.isEmpty() ? null : bluetoothBlocker(app);
-        if (blocker != null) {
+        if (blocker != null && !hasSyncedWifiPeer(app, peers)) {
             showMessage(app, blocker, null);
             return;
         }
@@ -249,24 +250,26 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
 
         views.setViewVisibility(R.id.widget_slots, peers.isEmpty() ? View.GONE : View.VISIBLE);
         views.setViewVisibility(R.id.widget_empty, peers.isEmpty() ? View.VISIBLE : View.GONE);
+        views.setOnClickPendingIntent(R.id.widget_empty, openAddPhone(context));
         if (!telemetry) {
             int px = Math.round(4f * context.getResources().getDisplayMetrics().density);
             views.setViewPadding(android.R.id.background, px, px, px, px);
             views.setViewPadding(R.id.widget_slot1, px, px, px, px);
             views.setViewPadding(R.id.widget_slot2, px, px, px, px);
         }
-        bindSlot(context, views, peers.size() > 0 ? peers.get(0) : null, telemetry, now,
+        bindSlot(context, views, peers.size() > 0 ? peers.get(0) : null, telemetry, header, true, now,
                 R.id.widget_slot1, R.id.widget_slot1_name, R.id.widget_slot1_telemetry,
                 R.id.widget_slot1_connect, REQUEST_CONNECT_1);
-        bindSlot(context, views, peers.size() > 1 ? peers.get(1) : null, telemetry, now,
+        bindSlot(context, views, peers.size() > 1 ? peers.get(1) : null, telemetry, header, false, now,
                 R.id.widget_slot2, R.id.widget_slot2_name, R.id.widget_slot2_telemetry,
                 R.id.widget_slot2_connect, REQUEST_CONNECT_2);
         return views;
     }
 
     private static void bindSlot(Context context, RemoteViews views, HotspotPeerStore.Peer peer,
-                                 boolean telemetry, long nowMs, int slotId, int nameId,
-                                 int telemetryId, int connectId, int requestCode) {
+                                 boolean telemetry, boolean header, boolean firstSlot, long nowMs,
+                                 int slotId, int nameId, int telemetryId, int connectId,
+                                 int requestCode) {
         views.setViewVisibility(slotId, peer == null ? View.GONE : View.VISIBLE);
         if (peer == null) return;
         String name = PeerUiModel.compactName(peer.name);
@@ -278,25 +281,37 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 && PeerUiModel.dataTone(status.remainingGb, status.totalGb)
                         == PeerUiModel.Tone.CRITICAL;
 
+        boolean failed = peer.btAddress.equals(failedAddress) && isMessageCurrent(nowMs);
+        // When the header is hidden at 4x2 launcher heights, surface transient errors inline.
+        boolean showInlineError = !header && isMessageCurrent(nowMs)
+                && (failed || (failedAddress == null && firstSlot));
         views.setTextViewText(nameId, name);
         views.setViewVisibility(telemetryId, telemetry ? View.VISIBLE : View.GONE);
-        views.setTextViewText(telemetryId,
-                renewed ? "Plan renewed" : formatWidgetTelemetry(status));
+        views.setTextViewText(telemetryId, showInlineError ? message
+                : renewed ? "Plan renewed" : formatWidgetTelemetry(status));
         // By resource, not value, so the launcher re-resolves it when dark mode changes.
         views.setColor(telemetryId, "setTextColor",
-                critical ? R.color.error : R.color.on_surface_variant);
+                (showInlineError || critical) ? R.color.error : R.color.on_surface_variant);
 
-        boolean failed = peer.btAddress.equals(failedAddress) && isMessageCurrent(nowMs);
         String label = peer.btAddress.equals(busyAddress)
                 ? PeerUiModel.busyLabel(HotspotProtocol.CMD_ON) : failed ? "Retry" : "Connect";
-        views.setTextViewText(connectId, label);
-        views.setContentDescription(connectId, label + ", " + name);
-        views.setOnClickPendingIntent(connectId,
-                broadcast(context, requestCode, ACTION_WIDGET_CONNECT, peer.btAddress));
+        PendingIntent connectIntent =
+                broadcast(context, requestCode, ACTION_WIDGET_CONNECT, peer.btAddress);
+        // At compact 4x1 heights, hide the nested Connect button so the full slot is a single
+        // non-clipping tap target without duplicate TalkBack announcements.
+        views.setViewVisibility(connectId, telemetry ? View.VISIBLE : View.GONE);
+        if (telemetry) {
+            views.setTextViewText(connectId, label);
+            views.setContentDescription(connectId, label + ", " + name);
+            views.setOnClickPendingIntent(connectId, connectIntent);
+        } else {
+            views.setOnClickPendingIntent(slotId, connectIntent);
+            views.setContentDescription(slotId, label + ", " + name);
+        }
     }
 
     /** Clock times rather than ages: nothing redraws the widget as minutes pass. */
-    private static String statusText(Context context, List<HotspotPeerStore.Peer> peers, long now) {
+    static String statusText(Context context, List<HotspotPeerStore.Peer> peers, long now) {
         if (peers.isEmpty()) return "";
         if (busyAddress != null) {
             HotspotPeerStore.Peer busy = findPeer(context, busyAddress);
@@ -352,7 +367,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     }
 
     /** Keeps the problem and drops the advice after the dash, which can't fit in the header. */
-    private static String shortMessage(String text) {
+    static String shortMessage(String text) {
         if (text == null) return "Couldn't connect";
         int dash = text.indexOf(" — ");
         return dash > 0 ? text.substring(0, dash) : text;
@@ -384,10 +399,26 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
+    static boolean hasSyncedWifiPeer(Context context, List<HotspotPeerStore.Peer> peers) {
+        for (HotspotPeerStore.Peer peer : peers) {
+            WifiPeerStore.Link link = WifiPeerStore.find(context, peer.btAddress);
+            if (link != null && link.isSynced() && !link.hosts().isEmpty()) return true;
+        }
+        return false;
+    }
+
     private static PendingIntent openApp(Context context) {
         Intent intent = new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return PendingIntent.getActivity(context, REQUEST_OPEN, intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private static PendingIntent openAddPhone(Context context) {
+        Intent intent = new Intent(context, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_ADD_PHONE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(context, REQUEST_ADD_PHONE, intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 }

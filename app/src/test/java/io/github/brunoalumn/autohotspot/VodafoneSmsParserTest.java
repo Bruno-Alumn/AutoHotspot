@@ -121,4 +121,19 @@ public final class VodafoneSmsParserTest {
         assertIgnored("Dispones de 10 GB extra gratis este fin de semana.");
         assertIgnored("Te quedan 5 días para usar tus 20 GB");
     }
+
+    @Test
+    public void ignoresPastTenseDaysAndTracksWhetherCycleDaysWereExplicit() {
+        ParsedSms withPast = parse(
+                "Hace 2 días recargaste saldo. Se ha renovado tu tarifa con 150 GB durante 28 días.");
+        assertEquals(EventType.RENEWED, withPast.type);
+        assertEquals(150.0, withPast.gbValue, 0.0001);
+        assertEquals(28, withPast.cycleDays);
+        assertTrue(withPast.hasCycleDays);
+
+        ParsedSms implicit = parse("Hoy se renueva tu cuota. ¡Gracias!");
+        assertEquals(EventType.RENEWED, implicit.type);
+        assertEquals(28, implicit.cycleDays);
+        assertFalse(implicit.hasCycleDays);
+    }
 }

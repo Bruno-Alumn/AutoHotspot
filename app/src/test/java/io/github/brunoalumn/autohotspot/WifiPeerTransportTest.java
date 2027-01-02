@@ -40,7 +40,7 @@ public final class WifiPeerTransportTest {
     @Before
     public void listenOnTheSamsung() throws Exception {
         server = new Server(0, () -> List.of(stranger, oppo), () -> "S24",
-                new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip) -> {
+                new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip, requestId) -> {
                     handled.add(peer.mac + " " + fromName + " " + ip + " " + payload);
                     return "PONG:S24";
                 });
@@ -288,10 +288,12 @@ public final class WifiPeerTransportTest {
     public void aTestCannotBeUsedToGetAnythingElseDone() throws Exception {
         long now = System.currentTimeMillis();
         long old = now - WifiCrypto.MAX_SKEW_MS - 5_000L;
-        // Old and marked as a test: told about the clock, and the command is not run.
-        Envelope out = WifiCrypto.open(KEY, raw(WifiCrypto.seal(KEY, new Envelope(
-                WifiPeerTransport.TEST_ID_PREFIX + "1", old, OPPO, "", "HOTSPOT_ON"))));
+        // Old and marked as a test: told about the clock once, and the command is not run.
+        String staleTest = WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "1", old, OPPO, "", "HOTSPOT_ON"));
+        Envelope out = WifiCrypto.open(KEY, raw(staleTest));
         assertEquals(WifiPeerTransport.ERR_CLOCK_SKEW, out.payload);
+        assertNull("replaying a stale test frame must not act as an online oracle", raw(staleTest));
         assertTrue(handled.isEmpty());
         // A stranger's key, or the wrong sender, gets nothing even when marked as a test.
         assertNull(raw(WifiCrypto.seal(WifiCrypto.newKey(), new Envelope(
@@ -331,6 +333,20 @@ public final class WifiPeerTransportTest {
         assertNull(raw(WifiCrypto.seal(KEY, new Envelope("", now, OPPO, "Find N5", "PING"))));
         assertNull(raw(WifiCrypto.seal(KEY, new Envelope("a\nb", now, OPPO, "Find N5", "PING"))));
         assertTrue(handled.isEmpty());
+    }
+
+    @Test
+    public void ignoresFramesWithOverlongIds() throws Exception {
+        long now = System.currentTimeMillis();
+        long old = now - WifiCrypto.MAX_SKEW_MS - 5_000L;
+        // Up to 4096 ids are remembered, on disk too, and a frame has room for one this long.
+        String huge = "x".repeat(90_000);
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope(huge, now, OPPO, "Find N5", "PING"))));
+        assertNull(raw(WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + huge, old, OPPO, "Find N5", "PING"))));
+        assertTrue(handled.isEmpty());
+        assertNotNull(raw(WifiCrypto.seal(KEY, new Envelope(
+                "x".repeat(64), now, OPPO, "Find N5", "PING"))));
     }
 
     @Test
@@ -377,10 +393,202 @@ public final class WifiPeerTransportTest {
     public void nullHostsOrPeerAreHandledSafely() {
         assertNull(WifiPeerTransport.exchange(null, port, samsung, "Find N5", "PING", 100, 100));
         assertNull(WifiPeerTransport.exchange(LOOPBACK, port, null, "Find N5", "PING", 100, 100));
+        assertNull(WifiPeerTransport.exchange(LOOPBACK, 0, samsung, "Find N5", "PING", 100, 100));
+        assertNull(WifiPeerTransport.exchange(LOOPBACK, 70_000, samsung, "Find N5", "PING", 100, 100));
         assertEquals(Probe.Outcome.UNREACHABLE,
                 WifiPeerTransport.probe(null, port, samsung, "Find N5", 100, 100).outcome);
         assertEquals(Probe.Outcome.UNREACHABLE,
                 WifiPeerTransport.probe(LOOPBACK, port, null, "Find N5", 100, 100).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(LOOPBACK, -1, samsung, "Find N5", 100, 100).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(LOOPBACK, 65_536, samsung, "Find N5", 100, 100).outcome);
+    }
+
+    @Test
+    public void blackholedHostDoesNotStarveFallbackHost() throws Exception {
+        java.net.InetAddress v4 = java.net.InetAddress.getByName("127.0.0.1");
+        java.net.InetAddress v6 = java.net.InetAddress.getByName("::1");
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try (ServerSocket blackhole = new ServerSocket(0, 5, v4);
+             ServerSocket healthy = new ServerSocket(blackhole.getLocalPort(), 5, v6)) {
+            Thread t1 = new Thread(() -> {
+                try (Socket s = blackhole.accept()) {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            });
+            Thread t2 = new Thread(() -> {
+                try (Socket s = healthy.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 3_000L));
+                    if (in != null) {
+                        s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope(
+                                "re:" + in.id, System.currentTimeMillis(), SAMSUNG, "S24",
+                                "PONG:S24")) + "\n").getBytes(StandardCharsets.UTF_8));
+                        s.getOutputStream().flush();
+                    }
+                } catch (Exception ignored) {}
+            });
+            t1.start();
+            t2.start();
+            long start = System.nanoTime();
+            Reply reply = WifiPeerTransport.exchange(
+                    java.util.Arrays.asList("127.0.0.1", "::1"), blackhole.getLocalPort(), samsung,
+                    "Find N5", "PING", 1_000, 5_000, null, null, 250L);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - start);
+            release.countDown();
+            t1.join(2_000L);
+            t2.join(2_000L);
+            assertNotNull("fallback host must answer even when first host blackholes", reply);
+            assertEquals("PONG:S24", reply.payload);
+            assertTrue("should finish well before full 5s readTimeout, took " + elapsedMs + "ms",
+                    elapsedMs < 2_500L);
+        }
+    }
+
+    @Test
+    public void perHostCapExceedsSmsWaitAndDeadSiblingDoesNotCapLiveHost() throws Exception {
+        assertTrue("per-host cap must exceed SmsRelayManager.SENT_WAIT_MS",
+                WifiPeerTransport.PER_HOST_READ_CAP_MS > SmsRelayManager.SENT_WAIT_MS);
+        java.net.InetAddress v4 = java.net.InetAddress.getByName("127.0.0.1");
+        try (ServerSocket slow = new ServerSocket(0, 5, v4)) {
+            Thread responder = new Thread(() -> {
+                try (Socket s = slow.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 3_000L));
+                    Thread.sleep(350L);
+                    if (in != null) {
+                        s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope(
+                                "re:" + in.id, System.currentTimeMillis(), SAMSUNG, "S24",
+                                "OK:SMS_SEND")) + "\n").getBytes(StandardCharsets.UTF_8));
+                        s.getOutputStream().flush();
+                    }
+                } catch (Exception ignored) {}
+            });
+            responder.start();
+            // ::1 is not listening on slow.getLocalPort() and fails immediately; once it fails,
+            // Dial.hasMore() becomes false so 127.0.0.1 gets the full readTimeoutMs (2000ms)
+            // rather than the 150ms perHostReadCapMs.
+            Reply reply = WifiPeerTransport.exchange(
+                    java.util.Arrays.asList("127.0.0.1", "::1"), slow.getLocalPort(), samsung,
+                    "Find N5", "SMS_SEND:{}", 1_000, 2_000, null, null, 150L);
+            responder.join(2_000L);
+            assertNotNull("sole surviving host must not be cut short by perHostReadCapMs", reply);
+            assertEquals("OK:SMS_SEND", reply.payload);
+        }
+    }
+
+    @Test
+    public void theCapCountsOnlyWhileAnotherAddressIsLeft() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress())) {
+            // Another address was left at first, and failed before the cap was reached.
+            java.util.concurrent.atomic.AtomicBoolean more =
+                    new java.util.concurrent.atomic.AtomicBoolean(true);
+            try (Socket client = new Socket(server.getInetAddress(), server.getLocalPort());
+                 Socket phone = server.accept()) {
+                Thread late = new Thread(() -> {
+                    try {
+                        Thread.sleep(100L);
+                        more.set(false);
+                        Thread.sleep(500L);
+                        phone.getOutputStream().write("late\n".getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored) {}
+                });
+                late.start();
+                assertEquals("late",
+                        WifiPeerTransport.readLine(client, 100, 300L, 5_000L, more::get));
+                late.join(2_000L);
+            }
+            try (Socket client = new Socket(server.getInetAddress(), server.getLocalPort());
+                 Socket silent = server.accept()) {
+                long start = System.nanoTime();
+                assertNull(WifiPeerTransport.readLine(client, 100, 100L, 5_000L, () -> true));
+                assertNull(WifiPeerTransport.readLine(client, 100, 100L, 200L, () -> false));
+                long tookMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                        System.nanoTime() - start);
+                assertTrue("took " + tookMs + "ms", tookMs < 3_000L);
+                assertTrue(silent.isConnected());
+            }
+        }
+    }
+
+    /**
+     * Two addresses of one phone, where the path the question took first goes dead. The phone hangs
+     * up on a connection that stays silent, which the other one has been all along.
+     */
+    @Test
+    public void theNextAddressStillWorksAfterThePhoneHungUpOnItsIdleConnection() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger questions =
+                new java.util.concurrent.atomic.AtomicInteger();
+        try (ServerSocket lan = new ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"));
+             ServerSocket tailscale = new ServerSocket(lan.getLocalPort(), 5,
+                     java.net.InetAddress.getByName("::1"))) {
+            for (ServerSocket address : List.of(lan, tailscale)) {
+                Thread accepting = new Thread(() -> {
+                    while (true) {
+                        Socket s;
+                        try {
+                            s = address.accept();
+                        } catch (java.io.IOException closed) {
+                            return;
+                        }
+                        Thread t = new Thread(() -> serveAllButTheFirst(s, questions));
+                        t.setDaemon(true);
+                        t.start();
+                    }
+                });
+                accepting.setDaemon(true);
+                accepting.start();
+            }
+            Reply reply = WifiPeerTransport.exchange(List.of("127.0.0.1", "::1"),
+                    lan.getLocalPort(), samsung, "Find N5", "PING", 1_000, 12_000, null, null,
+                    WifiPeerTransport.READ_TIMEOUT_MS + 700L);
+            assertNotNull("the second address is there and must be asked", reply);
+            assertEquals("PONG:S24", reply.payload);
+            assertEquals(2, questions.get());
+        }
+    }
+
+    /** As {@link Server} does it, except that the very first question gets no answer. */
+    private static void serveAllButTheFirst(Socket socket,
+                                            java.util.concurrent.atomic.AtomicInteger questions) {
+        try (Socket s = socket) {
+            Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                    s, 100_000, WifiPeerTransport.READ_TIMEOUT_MS));
+            if (in == null) return;
+            if (questions.incrementAndGet() == 1) {
+                Thread.sleep(12_000L);
+                return;
+            }
+            s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope("re:" + in.id,
+                    System.currentTimeMillis(), SAMSUNG, "S24", "PONG:S24")) + "\n")
+                    .getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    @Test
+    public void aNameStillBeingLookedUpAfterTheDialIsNoAddressToTurnTo() throws Exception {
+        java.util.concurrent.CountDownLatch found = new java.util.concurrent.CountDownLatch(1);
+        try (WifiPeerTransport.Dial dial = new WifiPeerTransport.Dial(
+                List.of("127.0.0.1", "my-phone.example"), port, 200, (host, p) -> {
+                    if (!host.equals("127.0.0.1")) {
+                        try {
+                            found.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {}
+                    }
+                    return new java.net.InetSocketAddress("127.0.0.1", p);
+                })) {
+            try (Socket connected = dial.next()) {
+                assertNotNull(connected);
+                assertTrue("there is still time for the other one", dial.hasMore());
+                Thread.sleep(600L);
+                // next() has nothing to give any more, so the connected one must not be given up.
+                assertFalse(dial.hasMore());
+            }
+            assertNull(dial.next());
+            found.countDown();
+        }
     }
 
     private static ByteArrayInputStream stream(String s) {

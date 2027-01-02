@@ -35,6 +35,11 @@ final class DataGaugeView extends View {
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
+    void setTrackColor(int color) {
+        track.setColor(color);
+        invalidate();
+    }
+
     void setData(double fraction, int fillColor, String description) {
         fill.setColor(fillColor);
         setContentDescription(description);
@@ -77,7 +82,11 @@ final class DataGaugeView extends View {
         int w = getWidth();
         int h = getHeight();
         if (w <= 0 || h <= 0) return;
-        if (getLayoutDirection() == LAYOUT_DIRECTION_RTL) canvas.scale(-1f, 1f, w / 2f, 0f);
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        if (rtl) {
+            canvas.save();
+            canvas.scale(-1f, 1f, w / 2f, 0f);
+        }
 
         int count = w < 260f * density ? 12 : 20;
         float gap = 3f * density;
@@ -101,6 +110,7 @@ final class DataGaugeView extends View {
             float x = Math.max(0f, Math.min(w - tick, pace * w - tick / 2f));
             canvas.drawRect(x, 0, x + tick, h, marker);
         }
+        if (rtl) canvas.restore();
     }
 
     @Override

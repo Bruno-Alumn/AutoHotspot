@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.Manifest;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.bluetooth.BluetoothAdapter;
+import android.bluetooth.BluetoothManager;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -27,6 +31,7 @@ import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -66,10 +71,13 @@ public final class HotspotPickerActivity extends Activity
     private LinearLayout sheet;
     private LinearLayout peersContainer;
     private TextView statusLine;
+    private MaterialButton blockerButton;
     private MaterialButton smartPickButton;
     private MaterialButton wifiButton;
     private View emptyState;
     private boolean pickingBest;
+    private boolean bestSpinnerShown;
+    private String activePickReason = "";
     private boolean dismissing;
 
     @Override
@@ -156,6 +164,12 @@ public final class HotspotPickerActivity extends Activity
         lp.flags |= WindowManager.LayoutParams.FLAG_DIM_BEHIND;
         lp.dimAmount = dimAmount();
         window.setAttributes(lp);
+        WindowInsetsController bars = window.getInsetsController();
+        if (bars != null) {
+            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            bars.setSystemBarsAppearance(!isNight() && canBlur() ? light : 0, light);
+        }
     }
 
     // ── Sheet ──
@@ -169,12 +183,14 @@ public final class HotspotPickerActivity extends Activity
         kit = new UiKit(this, compact);
         cards.clear();
         emptyState = null;
+        bestSpinnerShown = false;
 
         FrameLayout backdrop = new FrameLayout(this);
         // A sibling behind the sheet, not its parent: TalkBack would otherwise merge the sheet's
         // text into one "Close" item.
         View scrim = new View(this);
         scrim.setContentDescription("Close");
+        UiKit.setRole(scrim, Button.class);
         scrim.setOnClickListener(v -> dismissSheet());
         backdrop.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -191,6 +207,12 @@ public final class HotspotPickerActivity extends Activity
         LinearLayout header = buildHeader(compact);
         header.setPaddingRelative(padH, 0, kit.dp(compact ? 4 : 8), 0);
         sheet.addView(header, kit.fullWidth(0));
+
+        blockerButton = kit.button("", UiKit.Style.WARNING, v -> onBlockerAction());
+        blockerButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams blkLp = kit.fullWidth(6);
+        blkLp.setMargins(padH, kit.dp(6), padH, 0);
+        sheet.addView(blockerButton, blkLp);
 
         // Wrap-content plus weight: the list only shrinks and scrolls when the sheet runs out of
         // room, so the header and the Wi-Fi / Open app row always stay on screen.
@@ -237,11 +259,7 @@ public final class HotspotPickerActivity extends Activity
 
         setContentView(backdrop);
         backdrop.requestApplyInsets();
-        WindowInsetsController bars = getWindow().getInsetsController();
-        if (bars != null) {
-            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
-            bars.setSystemBarsAppearance(!isNight() && canBlur() ? light : 0, light);
-        }
+        applyBackdrop();
         render();
     }
 
@@ -262,12 +280,15 @@ public final class HotspotPickerActivity extends Activity
                 kit.fullWidth(0));
         statusLine = kit.text("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
         statusLine.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        statusLine.setMaxLines(3);
+        statusLine.setMaxLines(4);
+        statusLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
         copy.addView(statusLine, kit.fullWidth(1));
         row.addView(copy, kit.weighted(1f, 0));
         row.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
             if (ValueAnimator.areAnimatorsEnabled()) {
-                v.animate().rotationBy(360f).setDuration(500).start();
+                v.animate().cancel();
+                v.setRotation(0f);
+                v.animate().rotation(360f).setDuration(500).start();
             }
             PeerSession.poll(this);
         }), kit.square(48, 4));
@@ -299,7 +320,7 @@ public final class HotspotPickerActivity extends Activity
                 R.color.on_surface_variant);
         sub.setGravity(Gravity.CENTER);
         empty.addView(sub, kit.fullWidth(2));
-        empty.addView(kit.button("Add a phone", UiKit.Style.FILLED, v -> openApp()),
+        empty.addView(kit.button("Add a phone", UiKit.Style.FILLED, v -> openAppToAddPhone()),
                 kit.fullWidth(12));
         return empty;
     }
@@ -316,13 +337,18 @@ public final class HotspotPickerActivity extends Activity
             layoutPeers(wanted);
         }
 
+        boolean permMissing = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED;
+        boolean btOff = !permMissing && !isBluetoothOn();
+        boolean blocked = permMissing || btOff;
+
         String message = "";
         boolean error = false;
         boolean wakeActive = false;
         boolean woken = false;
         for (PeerUiModel m : models) woken |= m.wakeActive;
         // After a wake the next step is joining its Wi-Fi, not waking another phone.
-        boolean bestShown = smartPickButton != null && models.size() >= 2 && !woken;
+        boolean bestShown = smartPickButton != null && models.size() >= 2 && !woken && !blocked;
         for (PeerUiModel m : models) {
             PeerCardView card = cards.get(m.address);
             card.setBestActionShown(bestShown);
@@ -332,6 +358,24 @@ public final class HotspotPickerActivity extends Activity
                 message = m.message;
                 error = m.messageIsError;
             }
+        }
+        if (blocked && !models.isEmpty()) {
+            message = permMissing ? "Nearby devices permission is needed to wake phones."
+                    : "Bluetooth is off. Turn it on to wake your phones.";
+            error = true;
+            blockerButton.setText(permMissing ? "Allow permission" : "Turn on Bluetooth");
+            blockerButton.setVisibility(View.VISIBLE);
+        } else {
+            blockerButton.setVisibility(View.GONE);
+        }
+        if (!PeerSession.isBusy() && !pickingBest) activePickReason = "";
+        if (!blocked && !activePickReason.isEmpty() && PeerSession.isBusy()) {
+            message = "Best phone · " + activePickReason;
+            error = false;
+        }
+        if (!blocked && pickingBest && smartPickButton == null) {
+            message = "Finding best phone…";
+            error = false;
         }
         if (message.isEmpty() && !kit.compact && !models.isEmpty()) {
             message = wakeActive ? "Wake sent. Open Wi-Fi if it doesn't join by itself."
@@ -344,7 +388,37 @@ public final class HotspotPickerActivity extends Activity
             smartPickButton.setVisibility(bestShown ? View.VISIBLE : View.GONE);
             smartPickButton.setEnabled(!pickingBest && !PeerSession.isBusy());
             smartPickButton.setText(pickingBest ? "Finding best phone…" : "Connect best phone");
+            if (pickingBest && !bestSpinnerShown) {
+                bestSpinnerShown = true;
+                kit.showSpinner(smartPickButton);
+            } else if (!pickingBest && bestSpinnerShown) {
+                bestSpinnerShown = false;
+                kit.restyle(smartPickButton, UiKit.Style.FILLED);
+                smartPickButton.setIconResource(R.drawable.ic_bolt);
+            }
         }
+    }
+
+    private boolean isBluetoothOn() {
+        BluetoothManager bm = getSystemService(BluetoothManager.class);
+        BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
+        return adapter != null && adapter.isEnabled();
+    }
+
+    private void onBlockerAction() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED) {
+            startActivity(new Intent(this, MainActivity.class)
+                    .putExtra(MainActivity.EXTRA_REQUEST_PERMISSIONS, true));
+            finish();
+            return;
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
+        } catch (RuntimeException ignored) {
+            openApp();
+        }
+        finish();
     }
 
     private void smartPick() {
@@ -354,15 +428,17 @@ public final class HotspotPickerActivity extends Activity
         boolean started = SmartHostPicker.pick(app, peers, best -> {
             pickingBest = false;
             if (isFinishing() || isDestroyed()) return;
-            render();
-            if (best == null) return;
-            if (PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
-                UiKit.setTextOrGone(statusLine, "Best phone · " + best.reason);
+            if (best != null && PeerSession.send(app, best.peer, HotspotProtocol.CMD_ON)) {
+                activePickReason = best.reason;
             }
+            render();
         });
         if (started) {
             pickingBest = true;
             render();
+        } else if (statusLine != null) {
+            UiKit.setTextOrGone(statusLine, "Already finding the best phone…");
+            statusLine.setTextColor(kit.c(R.color.on_surface_variant));
         }
     }
 
@@ -423,11 +499,18 @@ public final class HotspotPickerActivity extends Activity
 
     @Override
     public void onCommandFinished(boolean ok) {
+        activePickReason = "";
         if (sheet != null) UiKit.result(sheet, ok);
     }
 
     private void openApp() {
         startActivity(new Intent(this, MainActivity.class));
+        finish();
+    }
+
+    private void openAppToAddPhone() {
+        startActivity(new Intent(this, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_ADD_PHONE, true));
         finish();
     }
 
@@ -523,8 +606,12 @@ public final class HotspotPickerActivity extends Activity
                     if (dismiss) {
                         dismissSheet();
                     } else if (moved > 0f) {
-                        sheet.animate().translationY(0f).setDuration(260)
-                                .setInterpolator(new OvershootInterpolator(0.8f)).start();
+                        if (ValueAnimator.areAnimatorsEnabled()) {
+                            sheet.animate().translationY(0f).setDuration(260)
+                                    .setInterpolator(new OvershootInterpolator(0.8f)).start();
+                        } else {
+                            sheet.setTranslationY(0f);
+                        }
                     }
                     return true;
                 default:

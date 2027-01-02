@@ -21,6 +21,8 @@ public final class CallActionReceiver extends BroadcastReceiver {
     static final String ACTION_TEST = PREFIX + "CALL_TEST";
     static final String EXTRA_CALL = "call";
     static final String EXTRA_BUTTON = "button";
+    /** Matches ACTION_BUDGET_MS + margin; notification actions run without FLAG_RECEIVER_FOREGROUND. */
+    static final long ACTION_BROADCAST_BUDGET_MS = PeerRelayClient.ACTION_BUDGET_MS + 1_000L;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -51,9 +53,12 @@ public final class CallActionReceiver extends BroadcastReceiver {
                 CharSequence reply = typed == null ? null
                         : typed.getCharSequence(SmsReplyReceiver.KEY_REPLY);
                 text = reply == null ? "" : reply.toString().trim();
-                if (text.isEmpty()) {
+                String textError = validateDeclineText(text);
+                if (textError != null) {
                     // Only posting again takes the sending spinner away.
-                    CallRelayManager.onActionFailed(context, call, null, true);
+                    CallRelayManager.onActionFailed(context, call,
+                            textError.isEmpty() ? null : textError, true);
+                    if (!textError.isEmpty()) toast(context.getApplicationContext(), textError);
                     return;
                 }
                 line = SmsRelayManager.formatDeclineSms(new SmsRelayManager.OutgoingSms(
@@ -64,8 +69,24 @@ public final class CallActionReceiver extends BroadcastReceiver {
         }
         Context app = context.getApplicationContext();
         String sent = text;
-        PeerRelayClient.runWithin(PeerRelayClient.PUSH_BUDGET_MS,
+        PeerRelayClient.runWithin(ACTION_BROADCAST_BUDGET_MS,
                 () -> send(app, call, line, sent), goAsync()::finish);
+    }
+
+    /** Null when valid, empty when blank (dismiss spinner silently), else user-facing error. */
+    static String validateDeclineText(String trimmedText) {
+        if (trimmedText == null || trimmedText.isEmpty()) return "";
+        if (trimmedText.length() > SmsRelayManager.MAX_REPLY) return "Too long for a text";
+        return null;
+    }
+
+    static boolean isStillRingingReply(String reply) {
+        if (reply == null) return true;
+        String trimmed = reply.trim();
+        return CallRelayManager.ERR_NO_CALL_PERM.equals(trimmed)
+                || CallRelayManager.ERR_CALL_FAILED.equals(trimmed)
+                || CallRelayManager.ERR_BAD_REQUEST.equals(trimmed)
+                || SmsRelayManager.ERR_NO_SMS_PERM.equals(trimmed);
     }
 
     private static void send(Context app, CallRelayManager.CallEvent call, String line, String text) {
@@ -78,10 +99,7 @@ public final class CallActionReceiver extends BroadcastReceiver {
         }
         String reply = r.reply == null ? null : r.reply.trim();
         String error = SmsRelayManager.describeError(call.host, reply);
-        boolean stillRinging = reply == null
-                || CallRelayManager.ERR_NO_CALL_PERM.equals(reply)
-                || CallRelayManager.ERR_CALL_FAILED.equals(reply);
-        if (stillRinging) {
+        if (isStillRingingReply(reply)) {
             CallRelayManager.onActionFailed(app, call, error, !text.isEmpty());
         } else {
             if (text.isEmpty()) {

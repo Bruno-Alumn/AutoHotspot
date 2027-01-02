@@ -280,4 +280,74 @@ public final class WifiPeerStoreTest {
         WifiPeerStore.setRelayAllowed(samsung, OPPO, false);
         assertFalse(HotspotHostService.isOtpAllowed(samsung, OPPO));
     }
+
+    @Test
+    public void explicitRelayPauseSurvivesUnpairForSavedHotspotPeers() {
+        HotspotPeerStore.savePeer(samsung, new HotspotPeerStore.Peer("Oppo", OPPO, "", ""));
+        syncFromOppo();
+        WifiPeerStore.setRelayAllowed(samsung, OPPO, false);
+        assertFalse(WifiPeerStore.mayRelay(samsung, OPPO));
+
+        // Unpair removes the link key, but must not silently re-enable relay for the saved peer.
+        WifiPeerStore.keepOnly(samsung, java.util.Set.of());
+        assertNull(WifiPeerStore.find(samsung, OPPO));
+        assertFalse(WifiPeerStore.mayRelay(samsung, OPPO));
+        assertTrue(WifiPeerStore.isRelayPaused(samsung, OPPO));
+
+        // Re-syncing after re-pairing keeps relay paused until the user explicitly allows it.
+        syncFromOppo();
+        assertFalse(WifiPeerStore.mayRelay(samsung, OPPO));
+        assertTrue(WifiPeerStore.awaitingApproval(samsung).isEmpty());
+
+        WifiPeerStore.setRelayAllowed(samsung, OPPO, true);
+        assertTrue(WifiPeerStore.mayRelay(samsung, OPPO));
+        assertFalse(WifiPeerStore.isRelayPaused(samsung, OPPO));
+    }
+
+    @Test
+    public void clientOnlyCompanionsDoNotTriggerRelayApprovalOrTargets() {
+        String key = WifiCrypto.encodeKey(WifiCrypto.newKey());
+        String macLine = WifiPeerStore.formatSync(new SyncMessage(
+                key, "", SAMSUNG, "MacBook Pro", "", "", WifiPeerTransport.PORT, true));
+        assertNotNull(WifiPeerStore.answerSync(samsung, OPPO, macLine, "S24", SAMSUNG_AT, NOW));
+        Link link = WifiPeerStore.find(samsung, OPPO);
+        assertNotNull(link);
+        assertTrue(link.clientOnly);
+        assertTrue(link.isSynced());
+        assertTrue("client-only Mac must not trigger relay approval",
+                WifiPeerStore.awaitingApproval(samsung).isEmpty());
+        assertFalse("client-only Mac must not become a relay target",
+                WifiPeerStore.mayRelay(samsung, OPPO));
+    }
+
+    @Test
+    public void finishSyncDoesNotResurrectRemovedLink() {
+        String request = WifiPeerStore.beginSync(oppo, SAMSUNG, "Find N5", OPPO_AT);
+        String reply = WifiPeerStore.answerSync(samsung, OPPO, request, "S24", SAMSUNG_AT, NOW);
+        WifiPeerStore.remove(oppo, SAMSUNG);
+        assertFalse(WifiPeerStore.finishSync(oppo, SAMSUNG, reply, OPPO_AT, NOW));
+        assertNull(WifiPeerStore.find(oppo, SAMSUNG));
+    }
+
+    @Test
+    public void jsonNullFieldsDoNotBecomeLiteralNullStrings() {
+        String key = WifiCrypto.encodeKey(new byte[32]);
+        SyncMessage sync = WifiPeerStore.parseSync("WIFI_SYNC:{\"key\":\"" + key
+                + "\",\"mac\":null,\"peerMac\":null,\"name\":null,\"tailscaleIp\":null,\"lanIp\":null}");
+        assertNotNull(sync);
+        assertEquals("", sync.mac);
+        assertEquals("", sync.peerMac);
+        assertEquals("", sync.name);
+        assertEquals("", sync.tailscaleIp);
+        assertEquals("", sync.lanIp);
+
+        assertNull(WifiPeerStore.parseSync("WIFI_SYNC:{\"key\":null}"));
+        assertTrue(WifiPeerStore.parseLinks("[{\"mac\":null}]").isEmpty());
+        List<Link> links = WifiPeerStore.parseLinks(
+                "[{\"mac\":\"" + OPPO + "\",\"name\":null,\"customHost\":null,\"lanIp\":null}]");
+        assertEquals(1, links.size());
+        assertEquals("", links.get(0).name);
+        assertEquals("", links.get(0).customHost);
+        assertEquals("", links.get(0).lanIp);
+    }
 }

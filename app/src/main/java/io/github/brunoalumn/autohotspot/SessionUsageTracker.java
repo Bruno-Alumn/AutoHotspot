@@ -162,12 +162,29 @@ final class SessionUsageTracker {
         return String.format(Locale.US, "%.2f GB", safe / (double) BYTES_PER_GB);
     }
 
+    /** {@link #formatBytes} in words for TalkBack. */
+    static String spokenBytes(long bytes) {
+        long safe = Math.max(0L, bytes);
+        return safe > 0L && safe < BYTES_PER_MB ? "less than 1 MB" : formatBytes(safe);
+    }
+
     static String formatDuration(long ms) {
         long min = Math.max(0L, ms) / 60_000L;
         if (min < 1L) return "<1m";
         if (min < 60L) return min + "m";
         long rest = min % 60L;
         return (min / 60L) + "h" + (rest == 0L ? "" : " " + rest + "m");
+    }
+
+    /** {@link #formatDuration} in words for TalkBack, which can't tell minutes from metres. */
+    static String spokenDuration(long ms) {
+        long min = Math.max(0L, ms) / 60_000L;
+        if (min < 1L) return "less than a minute";
+        long hours = min / 60L;
+        long rest = min % 60L;
+        String h = hours == 0L ? "" : hours == 1L ? "1 hour" : hours + " hours";
+        String m = rest == 0L ? "" : rest == 1L ? "1 minute" : rest + " minutes";
+        return h.isEmpty() ? m : m.isEmpty() ? h : h + " " + m;
     }
 
     static String formatSummary(SessionStats stats) {

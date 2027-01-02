@@ -10,24 +10,77 @@ private let phoneAddress = "aa-bb-cc-dd-ee-02"
 private let phoneMac = "AA:BB:CC:DD:EE:02"
 private let macMac = "AA:BB:CC:DD:EE:01"
 
-private final class MemorySecrets: SecretStore {
+final class MemorySecrets: SecretStore {
     var keys: [String: String] = [:]
+    var unavailable = false
+    var failSaves = false
     var loads = 0
-    func loadKeys() -> [String: String] {
+    var saves = 0
+    func loadKeys() -> SecretLoadResult {
         loads += 1
-        return keys
+        return unavailable ? .unavailable : .loaded(keys)
     }
     func saveKeys(_ keys: [String: String]) -> Bool {
+        saves += 1
+        if failSaves { return false }
         self.keys = keys
         return true
     }
 }
 
-private func freshDefaults() -> UserDefaults {
-    let name = "autohotspot-tests-\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: name)!
-    defaults.removePersistentDomain(forName: name)
-    return defaults
+/// Pure in-memory UserDefaults subclass so tests never touch cfprefsd or write plist files
+/// into ~/Library/Preferences/.
+final class MemoryDefaults: UserDefaults {
+    private var storage: [String: Any] = [:]
+
+    init() {
+        super.init(suiteName: nil)!
+    }
+
+    override func object(forKey defaultName: String) -> Any? {
+        storage[defaultName]
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func set(_ value: Bool, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        storage.removeValue(forKey: defaultName)
+    }
+
+    override func bool(forKey defaultName: String) -> Bool {
+        storage[defaultName] as? Bool ?? false
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        storage[defaultName] as? String
+    }
+
+    override func stringArray(forKey defaultName: String) -> [String]? {
+        storage[defaultName] as? [String]
+    }
+
+    override func dictionary(forKey defaultName: String) -> [String: Any]? {
+        storage[defaultName] as? [String: Any]
+    }
+
+    override func dictionaryRepresentation() -> [String: Any] {
+        storage
+    }
+
+    override func synchronize() -> Bool {
+        true
+    }
+}
+
+/// Runs a test with an isolated in-memory UserDefaults instance.
+func withFreshDefaults(_ body: (UserDefaults) throws -> Void) rethrows {
+    try body(MemoryDefaults())
 }
 
 /// What a phone answers to WIFI_SYNC: WifiPeerStore.answerSync, for a phone that reaches the
@@ -39,6 +92,28 @@ private func phoneAnswer(to line: String, phoneKey: String = "", tailscaleIp: St
     return (WifiSync.format(.init(key: agreed, mac: message.peerMac, peerMac: macMac,
                                   name: "S24 \"Ñ\"", tailscaleIp: tailscaleIp, lanIp: lanIp)),
             agreed)
+}
+
+/// A Mac whose clocks a test moves.
+final class FakeMac {
+    var wall: Int64 = 1_780_000_000_000
+    private var elapsed: Int64 = 5_000_000
+    private var boot = 1
+
+    var clock: TimerClock {
+        TimerClock(wallMs: { self.wall }, elapsedMs: { self.elapsed }, bootId: { "boot-\(self.boot)" })
+    }
+
+    func pass(_ ms: Int64) {
+        wall += ms
+        elapsed += ms
+    }
+
+    func restart(afterMs ms: Int64) {
+        wall += ms
+        elapsed = 1_000
+        boot += 1
+    }
 }
 
 func linkTests() {
@@ -190,6 +265,7 @@ func linkTests() {
         expectEqual(sent.mac, "", "the Mac doesn't know its own address yet")
         expectEqual(sent.name, "Bruno's Mac")
         expectEqual(sent.tailscaleIp + sent.lanIp, "", "the Mac listens on no port")
+        expect(sent.clientOnly, "the Mac marks itself client-only so Android skips relay prompts")
         expect(!link.isSynced)
 
         let answer = try unwrap(phoneAnswer(to: line))
@@ -266,95 +342,369 @@ func linkTests() {
     suite("PhoneStore")
 
     test("keeps links across launches, with the key in the secret store and nothing else") {
-        let defaults = freshDefaults()
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: defaults, secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        expect(!store.link(for: phoneAddress).isSynced)
-        expect(store.syncedPhones.isEmpty)
+        try withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            expect(!store.link(for: phoneAddress).isSynced)
+            expect(store.syncedPhones.isEmpty)
 
-        var line = ""
-        store.updateLink(phoneAddress) {
-            line = WifiSync.begin(&$0, phoneAddress: phoneAddress, localName: "Mac")
-        }
-        let answer = try unwrap(phoneAnswer(to: line))
-        let saved = store.updateLink(phoneAddress) {
-            _ = WifiSync.finish(&$0, reply: answer.reply, nowMs: now)
-            $0.customHost = "find.tail.ts.net"
-        }
-        expect(saved.isSynced)
-        expectEqual(secrets.keys, [phoneAddress: answer.key])
-        let onDisk = defaults.dictionaryRepresentation().description
-        expect(!onDisk.contains(answer.key), "the key must not be in the preferences")
-        expect(onDisk.contains("192.168.1.30"))
+            var line = ""
+            store.updateLink(phoneAddress) {
+                line = WifiSync.begin(&$0, phoneAddress: phoneAddress, localName: "Mac")
+            }
+            let answer = try unwrap(phoneAnswer(to: line))
+            let saved = store.updateLink(phoneAddress) {
+                _ = WifiSync.finish(&$0, reply: answer.reply, nowMs: now)
+                $0.customHost = "find.tail.ts.net"
+            }
+            expect(saved.isSynced)
+            expectEqual(secrets.keys, [phoneAddress: answer.key])
+            let onDisk = defaults.dictionaryRepresentation().description
+            expect(!onDisk.contains(answer.key), "the key must not be in the preferences")
+            expect(onDisk.contains("192.168.1.30"))
 
-        let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
-        expectEqual(relaunched.link(for: phoneAddress), saved)
-        expectEqual(relaunched.link(for: phoneAddress).hosts,
-                    ["find.tail.ts.net", "192.168.1.30", "100.101.1.2"])
-        expectEqual(relaunched.syncedPhones.map(\.address), [phoneAddress])
-        _ = relaunched.link(for: phoneAddress)
-        expectEqual(secrets.loads, 2, "each launch asks the keychain once")
+            let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
+            expectEqual(relaunched.link(for: phoneAddress), saved)
+            expectEqual(relaunched.link(for: phoneAddress).hosts,
+                        ["find.tail.ts.net", "192.168.1.30", "100.101.1.2"])
+            expectEqual(relaunched.syncedPhones.map(\.address), [phoneAddress])
+            _ = relaunched.link(for: phoneAddress)
+            expectEqual(secrets.loads, 2, "each launch asks the keychain once")
+        }
     }
 
     test("a lost key closes the link until the next sync") {
-        let defaults = freshDefaults()
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: defaults, secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        store.updateLink(phoneAddress) {
-            $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
-            $0.syncedAtMs = now
-            $0.lanIp = "192.168.1.30"
-        }
-        expect(store.link(for: phoneAddress).isUsable)
-        secrets.keys = [:]
-        let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
-        expect(!relaunched.link(for: phoneAddress).isSynced)
-        expectEqual(relaunched.link(for: phoneAddress).lanIp, "192.168.1.30")
-    }
-
-    test("removing a phone from the menu forgets its key, addresses and timer") {
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: freshDefaults(), secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        store.pin(Phone(address: "aa-bb-cc-dd-ee-03", name: "Flip"))
-        for address in [phoneAddress, "aa-bb-cc-dd-ee-03"] {
-            store.updateLink(address) {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.updateLink(phoneAddress) {
                 $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
                 $0.syncedAtMs = now
                 $0.lanIp = "192.168.1.30"
             }
-            store.setOffTimer(now + 60_000, for: address)
+            expect(store.link(for: phoneAddress).isUsable)
+            secrets.keys = [:]
+            let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!relaunched.link(for: phoneAddress).isSynced)
+            expectEqual(relaunched.link(for: phoneAddress).lanIp, "192.168.1.30")
         }
-        store.unpin(phoneAddress)
-        expectEqual(store.link(for: phoneAddress), WifiLink())
-        expectEqual(Array(secrets.keys.keys), ["aa-bb-cc-dd-ee-03"])
-        expectEqual(store.offTimers, ["aa-bb-cc-dd-ee-03": now + 60_000])
-        expect(store.isHidden(phoneAddress) && !store.isPinned(phoneAddress))
-        expectEqual(store.pinned.map(\.name), ["Flip"])
-        expect(store.link(for: "aa-bb-cc-dd-ee-03").isUsable)
+    }
+
+    test("a transient keychain read failure never overwrites other phones' keys") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!store.link(for: phoneAddress).isSynced)
+            store.updateLink("aa-bb-cc-dd-ee-03") {
+                $0.key = keyB
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 0, "must not overwrite keychain while unreadable")
+            expectEqual(secrets.keys, [phoneAddress: keyA], "existing key stays intact")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-03").key, keyB, "ephemeral key works")
+
+            // Once the keychain unlocks, the next key write merges rather than wiping.
+            secrets.unavailable = false
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            store.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 1)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+        }
+    }
+
+    test("unpinning while keychain is unavailable deletes that key once keychain unlocks") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!store.link(for: phoneAddress).isSynced)
+            // Unpin while keychain is still locked: records tombstone, does not overwrite keychain.
+            store.unpin(phoneAddress)
+            expectEqual(secrets.saves, 0)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+
+            // Keychain unlocks; syncing a new phone merges the deletion tombstone too.
+            secrets.unavailable = false
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            store.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 1)
+            expectNil(secrets.keys[phoneAddress], "removed phone key must be deleted on merge")
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+
+            // Also verify direct unpin after unlock deletes immediately from keychain.
+            let secrets2 = MemorySecrets()
+            secrets2.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets2.unavailable = true
+            let store2 = PhoneStore(defaults: MemoryDefaults(), secrets: secrets2)
+            _ = store2.link(for: phoneAddress)
+            secrets2.unavailable = false
+            store2.unpin(phoneAddress)
+            expectEqual(secrets2.saves, 1)
+            expectNil(secrets2.keys[phoneAddress])
+            expectEqual(secrets2.keys["aa-bb-cc-dd-ee-03"], keyB)
+
+            // Cold store (no prior link(for:) read) unpinning while keychain is unavailable must
+            // still record the deletion tombstone and remove the key once keychain unlocks.
+            let secrets3 = MemorySecrets()
+            secrets3.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets3.unavailable = true
+            let coldStore = PhoneStore(defaults: MemoryDefaults(), secrets: secrets3)
+            coldStore.unpin(phoneAddress)
+            expectEqual(secrets3.saves, 0)
+            expectEqual(secrets3.keys[phoneAddress], keyA)
+            secrets3.unavailable = false
+            coldStore.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets3.saves, 1)
+            expectNil(secrets3.keys[phoneAddress], "cold unpin tombstone must delete key on merge")
+            expectEqual(secrets3.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets3.keys["aa-bb-cc-dd-ee-04"], keyC)
+        }
+    }
+
+    test("removing a phone from the menu forgets its key, addresses and timer") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.pin(Phone(address: "aa-bb-cc-dd-ee-03", name: "Flip"))
+            for address in [phoneAddress, "aa-bb-cc-dd-ee-03"] {
+                store.updateLink(address) {
+                    $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                    $0.syncedAtMs = now
+                    $0.lanIp = "192.168.1.30"
+                }
+                store.setOffTimer(now + 60_000, for: address)
+            }
+            store.unpin(phoneAddress)
+            expectEqual(store.link(for: phoneAddress), WifiLink())
+            expectEqual(Array(secrets.keys.keys), ["aa-bb-cc-dd-ee-03"])
+            expectEqual(store.offTimers, ["aa-bb-cc-dd-ee-03": now + 60_000])
+            expect(store.isHidden(phoneAddress) && !store.isPinned(phoneAddress))
+            expectEqual(store.pinned.map(\.name), ["Flip"])
+            expect(store.link(for: "aa-bb-cc-dd-ee-03").isUsable)
+        }
     }
 
     test("turn-off timers are kept per phone") {
-        let defaults = freshDefaults()
-        let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
-        expect(store.offTimers.isEmpty)
-        store.setOffTimer(now + 30 * 60_000, for: "a")
-        store.setOffTimer(now + 60 * 60_000, for: "b")
-        store.setOffTimer(now + 45 * 60_000, for: "a")
-        expectEqual(PhoneStore(defaults: defaults, secrets: MemorySecrets()).offTimers,
-                    ["a": now + 45 * 60_000, "b": now + 60 * 60_000])
-        store.setOffTimer(nil, for: "a")
-        expectEqual(store.offTimers, ["b": now + 60 * 60_000])
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            expect(store.offTimers.isEmpty)
+            store.setOffTimer(now + 30 * 60_000, for: "a")
+            store.setOffTimer(now + 60 * 60_000, for: "b")
+            store.setOffTimer(now + 45 * 60_000, for: "a")
+            expectEqual(PhoneStore(defaults: defaults, secrets: MemorySecrets()).offTimers,
+                        ["a": now + 45 * 60_000, "b": now + 60 * 60_000])
+            store.setOffTimer(nil, for: "a")
+            expectEqual(store.offTimers, ["b": now + 60 * 60_000])
+        }
+    }
+
+    test("changing the Mac's clock neither drops nor delays a turn-off timer") {
+        for change in [-3 * 60, -10, 6, 3 * 60] as [Int64] {
+            withFreshDefaults { defaults in
+                let mac = FakeMac()
+                let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+                store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+                mac.pass(20 * 60_000)
+                mac.wall += change * 60_000
+                expectEqual(store.offTimerLeftMs("a"), 10 * 60_000, "\(change) min")
+                mac.pass(10 * 60_000)
+                expectEqual(store.offTimerDelayMs("a"), 0, "\(change) min")
+                // Relaunched without a restart of the Mac.
+                let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                            clock: mac.clock)
+                expectEqual(relaunched.resumeOffTimer("a"), 0, "\(change) min")
+            }
+        }
+    }
+
+    test("a turn-off timer counts the time the Mac sleeps") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            // Asleep from the 5th minute to the 25th, with the clock corrected on wake-up.
+            store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+            mac.pass(25 * 60_000)
+            mac.wall += 7 * 60_000
+            expectEqual(store.resumeOffTimer("a"), 5 * 60_000)
+            // Asleep past the end: sent when that is recent, dropped from five minutes on.
+            mac.pass(9 * 60_000)
+            expectEqual(store.resumeOffTimer("a"), 0)
+            expectEqual(store.offTimerLeftMs("a"), -4 * 60_000, "waking up doesn't make it younger")
+            mac.pass(60_000)
+            expectNil(store.resumeOffTimer("a"))
+            expectEqual(store.offTimerDelayMs("a", graceMs: 10_000), 0,
+                        "held for the radios to come back")
+            mac.pass(10_000)
+            expectNil(store.offTimerDelayMs("a", graceMs: 10_000))
+        }
+    }
+
+    test("after a restart of the Mac its clock counts, and then no longer") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+            store.startOffTimer(afterMs: 5 * 60_000, for: "late")
+            mac.restart(afterMs: 10 * 60_000)
+            let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                        clock: mac.clock)
+            expectEqual(relaunched.resumeOffTimer("a"), 20 * 60_000)
+            expectNil(relaunched.resumeOffTimer("late"))
+            mac.wall += 3 * 60 * 60_000
+            expectEqual(relaunched.offTimerLeftMs("a"), 20 * 60_000)
+        }
+    }
+
+    test("a timer saved by another version goes by the clock until it is picked up") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.startOffTimer(afterMs: 60 * 60_000, for: "a")
+            // An older version, run in between, only writes this one.
+            defaults.set(["a": NSNumber(value: mac.wall + 30 * 60_000)], forKey: "offTimers")
+            expectEqual(store.resumeOffTimer("a"), 30 * 60_000)
+            mac.wall += 60 * 60_000
+            expectEqual(store.offTimerLeftMs("a"), 30 * 60_000)
+            store.setOffTimer(nil, for: "a")
+            expectNil(store.offTimerLeftMs("a"))
+            expectNil(store.resumeOffTimer("a"))
+            expectNil(store.offTimerDelayMs("a"))
+        }
+    }
+
+    test("the Mac's own clocks are usable for a timer") {
+        let clock = TimerClock.system
+        expect(!clock.bootId().isEmpty)
+        expectEqual(clock.bootId(), clock.bootId())
+        let start = clock.elapsedMs()
+        Thread.sleep(forTimeInterval: 0.05)
+        let passed = clock.elapsedMs() - start
+        expect(passed >= 49 && passed < 5_000, "\(passed) ms")
+        expect(abs(clock.wallMs() - Clock.nowMs()) < 5_000)
     }
 
     test("clamps an out-of-range persisted port back to the default") {
-        let defaults = freshDefaults()
-        defaults.set([phoneAddress: ["port": 0, "lanIp": "192.168.1.30"]], forKey: "wifiLinks")
-        let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
-        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
-        defaults.set([phoneAddress: ["port": 99999]], forKey: "wifiLinks")
-        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+        withFreshDefaults { defaults in
+            defaults.set([phoneAddress: ["port": 0, "lanIp": "192.168.1.30"]], forKey: "wifiLinks")
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+            defaults.set([phoneAddress: ["port": 99999]], forKey: "wifiLinks")
+            expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+        }
+    }
+
+    test("recovers saved keys on reloadKeysIfUnavailable once keychain unlocks and merges pending edits") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.updateLink(phoneAddress) { $0.syncedAtMs = now; $0.lanIp = "192.168.1.30" }
+            // Launch read sees locked keychain.
+            expect(!store.link(for: phoneAddress).isSynced)
+            expect(!store.reloadKeysIfUnavailable(), "still locked")
+
+            // Perform both a deletion and an addition while locked.
+            store.unpin("aa-bb-cc-dd-ee-03")
+            store.updateLink("aa-bb-cc-dd-ee-04") { $0.key = keyC; $0.syncedAtMs = now }
+            expectEqual(secrets.saves, 0)
+
+            // Keychain unlocks; reloadKeysIfUnavailable recovers keyA and flushes pending edits.
+            secrets.unavailable = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(store.link(for: phoneAddress).isSynced)
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-04").key, keyC)
+            expectNil(secrets.keys["aa-bb-cc-dd-ee-03"])
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+            expectEqual(secrets.saves, 1)
+
+            // Subsequent reload is a no-op once keys are cached.
+            let loadsAfter = secrets.loads
+            expect(!store.reloadKeysIfUnavailable())
+            expectEqual(secrets.loads, loadsAfter)
+        }
+    }
+
+    test("areKeysUnavailable tracks locked keychain state and hostError rejects trailing newlines") {
+        expect(NetAddress.hostError("phone.tailnet.ts.net\n") != nil)
+        expect(NetAddress.hostError("100.101.1.2\n") != nil)
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: WifiCrypto.encodeKey(WifiCrypto.newKey())]
+            secrets.unavailable = true
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.updateLink(phoneAddress) { $0.syncedAtMs = now; $0.lanIp = "192.168.1.30" }
+            expect(!store.link(for: phoneAddress).isUsable)
+            expect(store.areKeysUnavailable)
+            secrets.unavailable = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(!store.areKeysUnavailable)
+            expect(store.link(for: phoneAddress).isUsable)
+        }
+    }
+
+    test("PhoneStore retains pending key changes when saveKeys fails and retries on next reload") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            secrets.keys = [phoneAddress: keyA]
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+
+            // Keychain write fails mid-session.
+            secrets.failSaves = true
+            store.updateLink("aa-bb-cc-dd-ee-05") { $0.key = keyB; $0.syncedAtMs = now }
+            expect(store.areKeysUnavailable)
+            expectNil(secrets.keys["aa-bb-cc-dd-ee-05"])
+            expectEqual(store.link(for: phoneAddress).key, keyA, "a failed write costs no link")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, keyB)
+
+            // Readable but still not writable: everything keeps working from memory.
+            expect(!store.reloadKeysIfUnavailable())
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, keyB)
+            store.removeLink("aa-bb-cc-dd-ee-05")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, "", "a removal holds as well")
+            store.updateLink("aa-bb-cc-dd-ee-05") { $0.key = keyB; $0.syncedAtMs = now }
+
+            // Once Keychain accepts writes again, reloadKeysIfUnavailable persists keyB without losing keyA.
+            secrets.failSaves = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(!store.areKeysUnavailable)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-05"], keyB)
+        }
     }
 }

@@ -50,6 +50,10 @@ public final class AutoHotspotTileService extends TileService {
         }
         tile.setLabel("Auto Hotspot");
         tile.setSubtitle(subtitle);
+        // Avoid repeating "Wake sent" in both contentDescription and stateDescription.
+        tile.setContentDescription("Auto Hotspot, "
+                + (woken != null ? PeerUiModel.compactName(woken.name) : subtitle));
+        tile.setStateDescription(active ? "Wake sent" : null);
         // Lit only while a wake is recent. This phone can't see whether the hotspot is really on,
         // so merely having phones saved must not look like an active connection.
         tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
@@ -83,14 +87,28 @@ public final class AutoHotspotTileService extends TileService {
     }
 
     @Override
-    @SuppressWarnings("deprecation")
-    @SuppressLint("StartActivityAndCollapseDeprecated")
     public void onClick() {
         super.onClick();
-        if (TileActionMode.isInstantSmartWake(this)
+        if (isLocked()) {
+            unlockAndRun(this::handleClick);
+        } else {
+            handleClick();
+        }
+    }
+
+    private void handleClick() {
+        boolean readyForBluetooth = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED && isBluetoothOn();
+        if (readyForBluetooth && TileActionMode.isInstantSmartWake(this)
                 && TileActionMode.handleInstantSmartWake(this, this::refreshTile)) {
             return;
         }
+        launchPicker();
+    }
+
+    @SuppressWarnings("deprecation")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private void launchPicker() {
         Intent intent = new Intent(this, HotspotPickerActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (Build.VERSION.SDK_INT >= 34) {

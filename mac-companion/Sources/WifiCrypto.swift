@@ -22,6 +22,9 @@ enum WifiCrypto {
         var fromMac: String
         var fromName: String
         var payload: String
+        /// The same in every frame that asks one thing, while each frame has its own `id`. Empty
+        /// in answers, and from versions that don't send it; those ignore it, too.
+        var requestId = ""
     }
 
     enum SealError: Error {
@@ -67,19 +70,23 @@ enum WifiCrypto {
               ts.isFinite, abs(ts) < 9e15,
               let payload = json.exactString("payload") else { return nil }
         return Envelope(id: id, ts: Int64(ts), fromMac: json.string("fromMac") ?? "",
-                        fromName: json.string("fromName") ?? "", payload: payload)
+                        fromName: json.string("fromName") ?? "", payload: payload,
+                        requestId: json.string("req") ?? "")
     }
 
     static func isFresh(ts: Int64, nowMs: Int64) -> Bool {
-        ts >= nowMs - maxSkewMs && ts <= nowMs + maxSkewMs
+        let minTs = nowMs < Int64.min + maxSkewMs ? Int64.min : nowMs - maxSkewMs
+        let maxTs = nowMs > Int64.max - maxSkewMs ? Int64.max : nowMs + maxSkewMs
+        return ts >= minTs && ts <= maxTs
     }
 
     /// The same keys in the same order as Android writes them.
     private static func encode(_ envelope: Envelope) throws -> Data {
-        let fields: [(String, Any)] = [("id", envelope.id), ("ts", NSNumber(value: envelope.ts)),
+        var fields: [(String, Any)] = [("id", envelope.id), ("ts", NSNumber(value: envelope.ts)),
                                        ("fromMac", envelope.fromMac),
                                        ("fromName", envelope.fromName),
                                        ("payload", envelope.payload)]
+        if !envelope.requestId.isEmpty { fields.append(("req", envelope.requestId)) }
         var json = Data("{".utf8)
         for (index, field) in fields.enumerated() {
             guard let value = try? JSONSerialization.data(withJSONObject: field.1,
@@ -122,14 +129,20 @@ enum WifiCrypto {
                 guard let space = line.firstIndex(of: " "), space > line.startIndex,
                       let until = Int64(line[..<space]) else { continue }
                 let id = String(line[line.index(after: space)...])
-                if seen.updateValue(until, forKey: id) == nil { order.append(id) }
+                guard !id.isEmpty, !id.contains("\r") else { continue }
+                if seen[id] == nil {
+                    if order.count >= Self.maxIds { seen[order.removeFirst()] = nil }
+                    order.append(id)
+                }
+                seen[id] = until
             }
         }
 
         func accept(id: String?, ts: Int64, nowMs: Int64) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            guard let id, !id.isEmpty, WifiCrypto.isFresh(ts: ts, nowMs: nowMs) else { return false }
+            guard let id, !id.isEmpty, !id.contains("\n"), !id.contains("\r"),
+                  WifiCrypto.isFresh(ts: ts, nowMs: nowMs) else { return false }
             order.removeAll { key in
                 guard let until = seen[key], until < nowMs else { return false }
                 seen[key] = nil
@@ -137,7 +150,9 @@ enum WifiCrypto {
             }
             if seen[id] != nil { return false }
             if order.count >= Self.maxIds { seen[order.removeFirst()] = nil }
-            seen[id] = ts + WifiCrypto.maxSkewMs
+            let until = ts > Int64.max - WifiCrypto.maxSkewMs
+                ? Int64.max : ts + WifiCrypto.maxSkewMs
+            seen[id] = until
             order.append(id)
             save(order.map { "\(seen[$0] ?? 0) \($0)\n" }.joined())
             return true

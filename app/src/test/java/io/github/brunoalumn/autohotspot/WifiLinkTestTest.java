@@ -37,7 +37,7 @@ public final class WifiLinkTestTest {
     /** The Samsung listening on this machine, answering frames sealed with {@code key}. */
     private int listen(byte[] key, String reply) throws Exception {
         server = new Server(0, () -> List.of(new PeerKey(OPPO, "Find N5", SAMSUNG, key)),
-                () -> "S24", new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip) -> {
+                () -> "S24", new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip, requestId) -> {
                     handled.add(payload);
                     return reply;
                 });

@@ -160,6 +160,8 @@ func cryptoTests() {
         expect(!guardian.accept(id: "d", ts: now + 120_001, nowMs: now))
         expect(!guardian.accept(id: "", ts: now, nowMs: now))
         expect(!guardian.accept(id: nil, ts: now, nowMs: now))
+        expect(!guardian.accept(id: "bad\nid", ts: now, nowMs: now))
+        expect(!guardian.accept(id: "bad\rid", ts: now, nowMs: now))
         expect(WifiCrypto.isFresh(ts: now, nowMs: now))
         expect(!WifiCrypto.isFresh(ts: now - 120_001, nowMs: now))
     }
@@ -192,6 +194,24 @@ func cryptoTests() {
         expect(guardian.accept(id: "one-more", ts: now, nowMs: now))
         expect(guardian.accept(id: "id-0", ts: now, nowMs: now), "pushed out, so it is new again")
         expect(!guardian.accept(id: "id-4095", ts: now, nowMs: now))
+    }
+
+    test("handles extreme timestamps and caps bloated persisted replay state") {
+        expect(WifiCrypto.isFresh(ts: Int64.max, nowMs: Int64.max))
+        expect(!WifiCrypto.isFresh(ts: 0, nowMs: Int64.max))
+        expect(WifiCrypto.isFresh(ts: Int64.min, nowMs: Int64.min))
+        expect(!WifiCrypto.isFresh(ts: 0, nowMs: Int64.min))
+
+        let bloated = (0..<4200).map { "\(now + 120_000) id-\($0)" }.joined(separator: "\n")
+            + "\n\(now + 120_000) \n\(now + 120_000) bad\rid\n"
+        let guardian = WifiCrypto.ReplayGuard(saved: bloated)
+        expect(!guardian.accept(id: "id-4199", ts: now, nowMs: now), "newest persisted ids stay blocked")
+        expect(guardian.accept(id: "id-0", ts: now, nowMs: now), "entries beyond 4096 were trimmed on load")
+
+        let maxGuard = WifiCrypto.ReplayGuard()
+        expect(maxGuard.accept(id: "edge-max", ts: Int64.max, nowMs: Int64.max))
+        expect(!maxGuard.accept(id: "edge-max", ts: Int64.max, nowMs: Int64.max),
+               "saturated expiry must stay blocked without overflow")
     }
 
     test("a reply only counts for the request it answers") {

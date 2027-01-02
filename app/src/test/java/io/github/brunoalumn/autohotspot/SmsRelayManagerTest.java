@@ -43,9 +43,14 @@ public final class SmsRelayManagerTest {
     @Test
     public void rejectsMalformedIncoming() {
         for (String line : new String[] {null, "", "SMS_IN:", "SMS_IN:{", "SMS_IN:{}",
+                "SMS_IN:{\"id\":null,\"num\":\"600\",\"body\":\"x\"}",
                 "SMS_IN:{\"num\":\"1\",\"body\":\"x\"}", "SMS_IN:{\"id\":\"1\"}", "SMS_SEND:{}"}) {
             assertNull(line, SmsRelayManager.parseIncoming(line));
         }
+        IncomingSms nulls = SmsRelayManager.parseIncoming(
+                "SMS_IN:{\"id\":\"1\",\"num\":\"600\",\"name\":null,\"body\":\"hi\",\"code\":null}");
+        assertEquals("", nulls.name);
+        assertEquals("", nulls.code);
     }
 
     @Test
@@ -168,5 +173,40 @@ public final class SmsRelayManagerTest {
         assertEquals("S24 couldn't send the text",
                 SmsRelayManager.describeError("S24", SmsRelayManager.ERR_SMS_FAILED + "\r\n"));
         assertEquals("S24 couldn't do that", SmsRelayManager.describeError("S24", "ERR:X"));
+    }
+
+    @Test
+    public void pickSimIgnoresRemovedKnownSubscriptionAndDialableNormalizesUnicode() {
+        java.util.Set<Integer> active = java.util.Collections.singleton(1);
+        assertEquals("active known SIM is kept", 1, SmsRelayManager.pickSim(1, active, NONE, 2, 2));
+        assertEquals("disabled eSIM falls back to default voice", 2,
+                SmsRelayManager.pickSim(3, active, NONE, 2, 1));
+        assertEquals("disabled eSIM defers to Android when default SMS SIM exists", NONE,
+                SmsRelayManager.pickSim(3, active, 1, 2, 2));
+
+        assertEquals("+34600111222", SmsRelayManager.dialable("\u202A+34 600\u2011111\u2013222\u202C"));
+        assertEquals("+4930123456", SmsRelayManager.dialable("+49 30/123456"));
+        assertTrue(SmsRelayManager.isTextable("+49 30/123456"));
+        assertTrue(SmsRelayManager.isTextable("+34 600\u2011111\u2011222"));
+    }
+
+    @Test
+    public void aFailedTextNeverMovesTheRetryToTheOtherNumber() {
+        assertFalse(SmsRelayManager.mayForgetSim(1, java.util.Set.of(1, 2)));
+        assertTrue("taken out", SmsRelayManager.mayForgetSim(3, java.util.Set.of(1, 2)));
+        assertTrue("can't tell", SmsRelayManager.mayForgetSim(1, null));
+    }
+
+    @Test
+    public void refusesATextWithAnOverlongId() {
+        String longest = "i".repeat(64);
+        String rest = "\",\"to\":\"+34600111222\",\"num\":\"+34600111222\",\"body\":\"Hi\"}";
+        assertEquals(longest, SmsRelayManager.parseSend("SMS_SEND:{\"id\":\"" + longest + rest).id);
+        assertEquals(longest, SmsRelayManager.parseIncoming("SMS_IN:{\"id\":\"" + longest + rest).id);
+        // Its repeats couldn't be told apart, so it isn't sent at all rather than sent twice.
+        assertNull(SmsRelayManager.parseSend("SMS_SEND:{\"id\":\"" + longest + "i" + rest));
+        assertNull(SmsRelayManager.parseDeclineSms(
+                "CALL_DECLINE_SMS:{\"id\":\"" + longest + "i" + rest));
+        assertNull(SmsRelayManager.parseIncoming("SMS_IN:{\"id\":\"" + longest + "i" + rest));
     }
 }

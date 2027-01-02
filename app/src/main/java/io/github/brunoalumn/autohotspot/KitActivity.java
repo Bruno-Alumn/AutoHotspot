@@ -25,12 +25,14 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.method.DigitsKeyListener;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -205,10 +207,17 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         return getResources().getConfiguration().screenHeightDp < SHORT_HEIGHT_DP;
     }
 
+    /** At large text a title such as "Hotspot automation" is wider than a phone leaves it. */
+    static int barTitleLines(boolean largeText) {
+        return largeText ? 2 : 1;
+    }
+
     final TextView barTitle(String text) {
-        TextView title = kit.heading(text, kit.compact ? 20f : 24f, UiKit.BOLD);
+        TextView title = kit.heading(text, kit.compact || kit.largeText ? 18f : 24f, UiKit.BOLD);
         title.setLetterSpacing(-0.015f);
-        return UiKit.singleLine(title);
+        title.setMaxLines(barTitleLines(kit.largeText));
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        return title;
     }
 
     /**
@@ -312,8 +321,13 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                 ViewGroup.LayoutParams.MATCH_PARENT, kit.dp(DOCK_FADE_DP)));
         LinearLayout strip = kit.column();
         strip.setBackgroundColor(surface);
+        strip.setClickable(true);
+        strip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         strip.setPadding(kit.dp(pagePadDp()), 0, kit.dp(pagePadDp()), 0);
         strip.addView(button, kit.fullWidth(0));
+        button.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if ((b - t) != (ob - ot)) layoutBottom();
+        });
         column.addView(strip, kit.fullWidth(0));
         return column;
     }
@@ -328,10 +342,13 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     /** Keeps the last card, the dock and the feedback clear of each other and the system bar. */
     private void layoutBottom() {
         int above = insetBottom + kit.dp(DOCK_GAP_DP);
-        int overDock = above + (dockShown ? kit.dp(DOCK_BUTTON_DP + DOCK_GAP_DP) : 0);
+        int dockH = dockAction != null && dockAction.getHeight() > 0
+                ? Math.max(kit.dp(DOCK_BUTTON_DP), dockAction.getHeight())
+                : kit.dp(DOCK_BUTTON_DP);
+        int overDock = above + (dockShown ? dockH + kit.dp(DOCK_GAP_DP) : 0);
         pageBody.setPadding(pageBody.getPaddingLeft(), pageBody.getPaddingTop(),
                 pageBody.getPaddingRight(), dockShown
-                        ? above + kit.dp(DOCK_BUTTON_DP + DOCK_FADE_DP) : insetBottom + kit.dp(24));
+                        ? above + dockH + kit.dp(DOCK_FADE_DP) : insetBottom + kit.dp(24));
         if (dockAction != null) {
             View strip = (View) dockAction.getParent();
             if (strip != null) {
@@ -357,7 +374,12 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         // Kept so a fold or a role change, which rebuild the page, don't swallow it.
         showCurrentFeedback = () -> buildFeedback(message, error, action, onAction);
         showCurrentFeedback.run();
-        handler.postDelayed(hideFeedback, action == null ? FEEDBACK_MS : FEEDBACK_ACTION_MS);
+        int baseMs = (int) (action == null ? FEEDBACK_MS : FEEDBACK_ACTION_MS);
+        int flags = AccessibilityManager.FLAG_CONTENT_TEXT
+                | (action != null ? AccessibilityManager.FLAG_CONTENT_CONTROLS : 0);
+        AccessibilityManager am = getSystemService(AccessibilityManager.class);
+        long delayMs = am != null ? am.getRecommendedTimeoutMillis(baseMs, flags) : baseMs;
+        handler.postDelayed(hideFeedback, delayMs);
     }
 
     private void buildFeedback(String message, boolean error, String action, Runnable onAction) {
@@ -366,22 +388,23 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         feedback.removeAllViews();
         feedback.setBackground(kit.shape(error ? R.color.error_container
                 : R.color.primary_container, 16));
-        LinearLayout row = kit.row();
-        row.setMinimumHeight(kit.dp(48));
-        row.setPaddingRelative(kit.dp(16), 0, kit.dp(4), 0);
+        boolean stack = kit.largeText && action != null;
+        LinearLayout box = stack ? kit.column() : kit.row();
+        box.setMinimumHeight(kit.dp(48));
+        box.setPaddingRelative(kit.dp(16), 0, kit.dp(stack ? 16 : 4), stack ? kit.dp(4) : 0);
         TextView text = kit.text("", 14f, fg, UiKit.MEDIUM);
-        text.setPaddingRelative(0, kit.dp(12), kit.dp(12), kit.dp(12));
+        text.setPaddingRelative(0, kit.dp(12), kit.dp(stack ? 0 : 12), kit.dp(stack ? 4 : 12));
         text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        row.addView(text, kit.weighted(1f, 0));
+        box.addView(text, stack ? kit.fullWidth(0) : kit.weighted(1f, 0));
         if (action != null) {
             MaterialButton b = kit.button(action, UiKit.Style.TEXT, v -> {
                 hideFeedback();
                 onAction.run();
             });
             b.setTextColor(kit.c(fg));
-            row.addView(b, kit.wrap(0));
+            box.addView(b, kit.wrap(0));
         }
-        feedback.addView(row, kit.fullWidth(0));
+        feedback.addView(box, kit.fullWidth(0));
         kit.setShown(feedback, true, true);
         text.setText(message);
     }
@@ -438,7 +461,10 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         try {
             HotspotHostService.start(this);
         } catch (RuntimeException e) {
-            showFeedback("Android didn't let Remote wake start. Turn it off and on again.", true);
+            showFeedback(HotspotPeerStore.isHostEnabled(this)
+                    ? "Android didn't let Remote wake start. Turn it off and on again."
+                    : "Android didn't let AutoHotspot listen in the background. Reopen the app to retry.",
+                    true);
         }
     }
 
@@ -470,7 +496,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final boolean promptBlocked() {
-        return isPromptBlocked(missingPermissions(), blockedPermissions,
+        return isPromptBlocked(blockingPermissions(), blockedPermissions,
                 isSender() && notificationsMissing());
     }
 
@@ -488,6 +514,20 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         return out;
     }
 
+    /** Permissions whose absence actually blocks this role from working. */
+    final List<String> blockingPermissions() {
+        List<String> needed = new ArrayList<>();
+        for (String p : new String[] {
+                Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN}) {
+            if (!granted(p)) needed.add(p);
+        }
+        if (Build.VERSION.SDK_INT >= 33 && isSender()
+                && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        return needed;
+    }
+
     final List<String> missingPermissions() {
         List<String> needed = new ArrayList<>();
         for (String p : new String[] {
@@ -503,6 +543,16 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         return needed;
+    }
+
+    /** Requests only the permissions blocking this role, or opens Settings when blocked. */
+    final void requestBlockingPermissions() {
+        List<String> needed = blockingPermissions();
+        if (!needed.isEmpty()) {
+            request(REQ_PERMS, needed);
+        } else if (isSender() && notificationsMissing()) {
+            openNotificationSettings();
+        }
     }
 
     /** Asks for whatever this role is missing, or opens the settings screen that can grant it. */
@@ -724,6 +774,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                         if (!isSelected) selectRole(role);
                     });
             row.setSelected(isSelected);
+            row.setStateDescription(isSelected ? "Selected" : null);
             list.addView(row, kit.fullWidth(0));
         }
         showSheet(sheet, list);
@@ -855,6 +906,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                         if (index != selected) onPick.accept(index);
                     });
             row.setSelected(i == selected);
+            row.setStateDescription(i == selected ? "Selected" : null);
             list.addView(row, kit.fullWidth(0));
         }
         showSheet(sheet, list);
@@ -896,6 +948,35 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                 UiKit.result(v, false);
             }
         });
+    }
+
+    /** Wires IME Done on {@code field} to submit {@code dialog} and pops the keyboard when requested. */
+    final void submitOnDone(AlertDialog dialog, TextInputLayout field, boolean focusNow) {
+        android.widget.EditText edit = field.getEditText();
+        if (edit == null) return;
+        edit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        edit.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (positive != null && positive.isEnabled()) positive.performClick();
+                return true;
+            }
+            return false;
+        });
+        if (focusNow) {
+            edit.requestFocus();
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setSoftInputMode(
+                        android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+            }
+            edit.post(() -> {
+                android.view.inputmethod.InputMethodManager imm =
+                        getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if (imm != null) {
+                    imm.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                }
+            });
+        }
     }
 
     final LinearLayout dialogForm() {
@@ -955,8 +1036,14 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
 
     static boolean focusFirstError(TextInputLayout... fields) {
         for (TextInputLayout f : fields) {
-            if (f.getError() != null) {
-                f.requestFocus();
+            CharSequence err = f.getError();
+            if (err != null) {
+                EditText edit = f.getEditText();
+                View target = edit != null ? edit : f;
+                target.requestFocus();
+                // Re-setting error re-triggers TextInputLayout's polite live-region announcement.
+                f.setError(null);
+                f.setError(err);
                 return true;
             }
         }

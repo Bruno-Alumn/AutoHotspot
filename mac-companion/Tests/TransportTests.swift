@@ -439,4 +439,177 @@ func transportTests() {
         for _ in 0..<20 where weakCancelled != nil { Thread.sleep(forTimeInterval: 0.05) }
         expectNil(weakCancelled, "cancelled exchange must not stay retained for readTimeout")
     }
+
+    test("cancel suppresses an already-queued callback on callbackQueue") {
+        let phone = PretendPhone(key: key)
+        defer { phone.server.stop() }
+        let cbQueue = DispatchQueue(label: "test.cancel.race")
+        let gate = DispatchSemaphore(value: 0)
+        let blocked = DispatchSemaphore(value: 0)
+        cbQueue.async {
+            blocked.signal()
+            _ = gate.wait(timeout: .now() + 5)
+        }
+        expect(blocked.wait(timeout: .now() + 2) == .success)
+
+        var called = false
+        let ex = WifiExchange.start(
+            targets: [phone.target], peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 2, readTimeout: 2, callbackQueue: cbQueue) { _ in
+            called = true
+        }
+        // Wait until the pretend phone has processed and answered the request (so finish() has
+        // already enqueued onto cbQueue while cbQueue is blocked).
+        for _ in 0..<40 where phone.handled.isEmpty { Thread.sleep(forTimeInterval: 0.02) }
+        expectEqual(phone.handled.count, 1)
+        Thread.sleep(forTimeInterval: 0.05)
+        ex.cancel()
+        gate.signal()
+
+        let drained = DispatchSemaphore(value: 0)
+        cbQueue.async { drained.signal() }
+        expect(drained.wait(timeout: .now() + 2) == .success)
+        expect(!called, "cancelled exchange must not deliver a stale queued callback")
+    }
+
+    test("blackholed first host fails over within perHostReadCap and total read stays bounded") {
+        let phone = PretendPhone(key: key)
+        let blackhole1 = LineServer { _ in
+            Thread.sleep(forTimeInterval: 4)
+            return nil
+        }
+        let blackhole2 = LineServer { _ in
+            Thread.sleep(forTimeInterval: 4)
+            return nil
+        }
+        defer { [phone.server, blackhole1, blackhole2].forEach { $0.stop() } }
+
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        let t0 = Date()
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: blackhole1.port), phone.target],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 2, readTimeout: 10, perHostReadCap: 0.35,
+            callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 3) == .success)
+        let elapsed = Date().timeIntervalSince(t0)
+        expectEqual(got?.payload, "PONG:S24")
+        expect(elapsed < 2.0, "blackhole failover should finish well below 10s, took \(elapsed)s")
+
+        // Two silent hosts must stay bounded by readTimeout (0.6s), never 2 x readTimeout.
+        let done2 = DispatchSemaphore(value: 0)
+        var got2: WifiTransport.Reply?
+        let t1 = Date()
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: blackhole1.port),
+                      .host("127.0.0.1", port: blackhole2.port)],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 1, readTimeout: 0.6, perHostReadCap: 0.35,
+            callbackQueue: .global()
+        ) {
+            got2 = $0
+            done2.signal()
+        }
+        expect(done2.wait(timeout: .now() + 3) == .success)
+        let elapsed2 = Date().timeIntervalSince(t1)
+        expectNil(got2)
+        expect(elapsed2 < 1.3, "two blackholes must obey shared readDeadline, took \(elapsed2)s")
+    }
+
+    test("the only address that connected isn't cut short by one that failed meanwhile") {
+        let phone = PretendPhone(key: key)
+        let slow = LineServer { line in
+            Thread.sleep(forTimeInterval: 1.8)
+            return phone.answer(line)
+        }
+        defer { [phone.server, slow].forEach { $0.stop() } }
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        // 192.0.2.1 is reserved for documentation: it is still being dialed when the question
+        // goes out, and has timed out by the time the cap is reached.
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: slow.port), .host("192.0.2.1", port: slow.port)],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 0.3, readTimeout: 4, perHostReadCap: 1.2,
+            callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 6) == .success)
+        expectEqual(got?.payload, "PONG:S24")
+    }
+
+    test("the next address still works after the phone hung up on its idle connection") {
+        // Two addresses of one phone, where the path the question took first goes dead. Like the
+        // phone, LineServer hangs up on a connection that stays silent for 5 s.
+        let phone = PretendPhone(key: key)
+        let lock = NSLock()
+        var questions = 0
+        let answer: (String) -> String? = { line in
+            lock.lock()
+            questions += 1
+            let isFirst = questions == 1
+            lock.unlock()
+            if isFirst {
+                Thread.sleep(forTimeInterval: 12)
+                return nil
+            }
+            return phone.answer(line)
+        }
+        let addresses = [LineServer(answer), LineServer(answer)]
+        defer { ([phone.server] + addresses).forEach { $0.stop() } }
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        WifiExchange.start(
+            targets: addresses.map { .host("127.0.0.1", port: $0.port) },
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 1, readTimeout: 12, perHostReadCap: 5.7, callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 15) == .success)
+        expectEqual(got?.payload, "PONG:S24")
+        expectEqual(phone.handled, ["Mac|PING"])
+    }
+
+    test("asking the next address is the same request, and a second click is another") {
+        let lock = NSLock()
+        var frames: [WifiCrypto.Envelope] = []
+        let phone = PretendPhone(key: key)
+        // The first answer of every exchange gets lost on the way back.
+        let answer: (String) -> String? = { line in
+            lock.lock()
+            defer { lock.unlock() }
+            if let frame = WifiCrypto.open(key: key, frame: line) { frames.append(frame) }
+            return frames.count % 2 == 1 ? nil : phone.answer(line)
+        }
+        let addresses = [LineServer(answer), LineServer(answer)]
+        defer { ([phone.server] + addresses).forEach { $0.stop() } }
+        let targets = addresses.map { WifiTransport.Target.host("127.0.0.1", port: $0.port) }
+        for _ in 1...2 { expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING") }
+        expectEqual(frames.count, 4)
+        guard frames.count == 4 else { return }
+        expectEqual(Set(frames.map(\.id)).count, 4, "a phone drops a frame id it has seen")
+        expect(!frames[0].requestId.isEmpty)
+        expectEqual(frames[1].requestId, frames[0].requestId)
+        expectEqual(frames[3].requestId, frames[2].requestId)
+        expect(frames[2].requestId != frames[0].requestId)
+    }
+
+    test("PathChangeFilter triggers only on transitions to a new satisfied interface set") {
+        var filter = PathChangeFilter()
+        expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "initial snapshot ignored")
+        expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "identical snapshot ignored")
+        expect(!filter.accept(satisfied: false, interfaces: []), "unsatisfied transition ignored")
+        expect(filter.accept(satisfied: true, interfaces: ["en0"]), "re-satisfied triggers")
+        expect(filter.accept(satisfied: true, interfaces: ["utun3", "en0"]), "new VPN triggers")
+        expect(!filter.accept(satisfied: true, interfaces: ["en0", "utun3"]), "order-insensitive")
+    }
 }

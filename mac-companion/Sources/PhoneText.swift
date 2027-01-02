@@ -58,6 +58,13 @@ enum PhoneText {
         return status.netType.isEmpty ? level + " bars" : status.netType + " · " + level
     }
 
+    /// `signal` in words for VoiceOver, which reads "3/4" as three quarters.
+    static func spokenSignal(_ status: HostStatus) -> String {
+        if status.signalBars < 0 { return status.netType }
+        let level = "\(status.signalBars) of \(HostStatus.maxBars) bars"
+        return status.netType.isEmpty ? level : status.netType + ", " + level
+    }
+
     /// "Strong", "Fair", "Weak", or empty when the phone didn't report its signal.
     static func signalQuality(bars: Int) -> String {
         if bars < 0 { return "" }
@@ -166,6 +173,13 @@ enum PhoneText {
         [data(status, fresh: fresh, nowMs: nowMs), battery(status), fresh ? signal(status) : ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
+
+    /// Same facts as `summary` in words for VoiceOver.
+    static func spokenSummary(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> String {
+        [data(status, fresh: fresh, nowMs: nowMs), battery(status),
+         fresh ? spokenSignal(status) : ""]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
+    }
 }
 
 /// The few characters next to the menu-bar icon, for those who turned them on.
@@ -188,9 +202,9 @@ enum BarReadout {
     /// show. With digits of equal width, it only changes width when a number gains or loses a
     /// digit.
     static func text(_ status: HostStatus?, nowMs: Int64) -> String {
-        guard let status, status.updatedAtMs > 0, nowMs - status.updatedAtMs < maxAgeMs else {
-            return ""
-        }
+        guard let status, status.updatedAtMs > 0 else { return "" }
+        let age = nowMs - status.updatedAtMs
+        guard age >= 0, age < maxAgeMs else { return "" }
         var parts: [String] = []
         if status.batteryPct >= 0 { parts.append("\(min(100, status.batteryPct))%") }
         // A number the phone only got from a manual sync isn't worth a place in the menu bar.
@@ -206,6 +220,25 @@ enum BarReadout {
     }
 }
 
+/// The Mac's clocks, which only a test replaces.
+struct TimerClock {
+    var wallMs: () -> Int64
+    /// Since some moment before the Mac started, sleep included. Nobody can set it.
+    var elapsedMs: () -> Int64
+    /// Changes with every restart of the Mac; empty when unknown.
+    var bootId: () -> String
+
+    static let system = TimerClock(
+        wallMs: Clock.nowMs,
+        elapsedMs: { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000) },
+        bootId: {
+            var buffer = [CChar](repeating: 0, count: 64)
+            var size = buffer.count
+            guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return "" }
+            return String(cString: buffer)
+        })
+}
+
 /// A local countdown that turns one phone's hotspot off, following HotspotSleepTimer.java.
 enum OffTimer {
     static let presetMinutes = [30, 60]
@@ -215,8 +248,11 @@ enum OffTimer {
     static func remainingMs(fireAtMs: Int64, nowMs: Int64) -> Int64 { max(0, fireAtMs - nowMs) }
 
     /// Delay for a timer found after a relaunch: 0 when slightly overdue, nil when too late.
-    static func restoreDelayMs(fireAtMs: Int64, nowMs: Int64) -> Int64? {
-        nowMs - fireAtMs >= staleAfterMs ? nil : remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
+    /// `graceMs` extends the staleness cutoff when a timer was deliberately held to let radios
+    /// settle after wake or launch.
+    static func restoreDelayMs(fireAtMs: Int64, nowMs: Int64, graceMs: Int64 = 0) -> Int64? {
+        let limit = staleAfterMs + max(0, graceMs)
+        return nowMs - fireAtMs >= limit ? nil : remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
     }
 
     /// "24m" or "1h 5m", rounded to the nearest minute so a fresh 30-minute timer reads 30m.
@@ -228,5 +264,21 @@ enum OffTimer {
         let minutes = total % 60
         if hours == 0 { return "\(minutes)m" }
         return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
+    }
+
+    /// Never empty for an armed timer (including overdue timers held briefly during wake settle).
+    static func activeShort(remainingMs: Int64) -> String {
+        remainingMs < 60_000 ? "<1m" : short(remainingMs: remainingMs)
+    }
+
+    /// `activeShort` in words for VoiceOver, which can't tell minutes from metres in "24m".
+    static func spoken(remainingMs: Int64) -> String {
+        if remainingMs < 60_000 { return "less than a minute" }
+        let total = (remainingMs + 30_000) / 60_000
+        let hours = total / 60
+        let minutes = total % 60
+        return [hours > 0 ? "\(hours) hour" + (hours == 1 ? "" : "s") : nil,
+                minutes > 0 ? "\(minutes) minute" + (minutes == 1 ? "" : "s") : nil]
+            .compactMap { $0 }.joined(separator: " ")
     }
 }

@@ -44,6 +44,11 @@ final class SignalBarsView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
+        boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        if (rtl) {
+            canvas.save();
+            canvas.scale(-1f, 1f, getWidth() / 2f, 0f);
+        }
         float radius = density;
         for (int i = 0; i < HEIGHTS_DP.length; i++) {
             float left = i * (BAR_DP + GAP_DP) * density;
@@ -51,5 +56,6 @@ final class SignalBarsView extends View {
             canvas.drawRoundRect(left, getHeight() - HEIGHTS_DP[i] * density,
                     left + BAR_DP * density, getHeight(), radius, radius, paint);
         }
+        if (rtl) canvas.restore();
     }
 }

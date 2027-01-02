@@ -69,7 +69,7 @@ final class DailyBurnStore {
                     break;
                 }
                 days.add(new DayBurn(
-                        date.getDayOfWeek().getDisplayName(TextStyle.SHORT, Locale.ENGLISH),
+                        date.getDayOfWeek().getDisplayName(TextStyle.SHORT, Locale.getDefault()),
                         bytes / DataPlanTracker.BYTES_PER_GB, ago == 0));
             }
         }

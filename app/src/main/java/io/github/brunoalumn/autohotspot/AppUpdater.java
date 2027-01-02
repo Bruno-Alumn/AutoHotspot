@@ -19,6 +19,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -40,6 +41,8 @@ final class AppUpdater {
     private static final String PREFS = "autohotspot_updater";
     private static final String KEY_LAST_CHECK_MS = "last_check_ms";
     private static final long AUTO_CHECK_COOLDOWN_MS = 2L * 60L * 60L * 1000L; // 2 hours
+    static final int MAX_JSON_BYTES = 1024 * 1024;
+    static final long MAX_APK_BYTES = 50L * 1024 * 1024;
 
     private static final ExecutorService NET = Executors.newSingleThreadExecutor();
     private static volatile Handler mainHandler;
@@ -80,7 +83,7 @@ final class AppUpdater {
 
     interface DownloadCallback {
         void onProgress(int percent);
-        void onReadyToInstall();
+        void onReadyToInstall(Intent installIntent);
         void onPermissionRequired();
         void onError(String message);
     }
@@ -131,8 +134,13 @@ final class AppUpdater {
             return;
         }
         Context app = activity.getApplicationContext();
+        if (!isTrustedReleaseUrl(release.downloadUrl)) {
+            main().post(() -> callback.onError("Untrusted update download link."));
+            return;
+        }
         NET.execute(() -> {
             HttpURLConnection conn = null;
+            File target = null;
             try {
                 File dir = new File(app.getCacheDir(), "updates");
                 if (!dir.exists() && !dir.mkdirs()) {
@@ -147,7 +155,7 @@ final class AppUpdater {
                 }
                 String safeName = release.assetName.replaceAll("[^A-Za-z0-9._-]", "_");
                 if (!safeName.endsWith(".apk")) safeName = "AutoHotspot-update.apk";
-                File target = new File(dir, safeName);
+                target = new File(dir, safeName);
 
                 conn = openFollowingRedirects(release.downloadUrl, "application/octet-stream");
                 int code = conn.getResponseCode();
@@ -155,6 +163,9 @@ final class AppUpdater {
                     throw new IOException("HTTP " + code);
                 }
                 long total = conn.getContentLengthLong();
+                if (total > MAX_APK_BYTES) {
+                    throw new IOException("APK exceeds maximum allowed size");
+                }
                 long downloaded = 0L;
                 int lastPct = -1;
                 byte[] buf = new byte[16384];
@@ -162,8 +173,11 @@ final class AppUpdater {
                      FileOutputStream out = new FileOutputStream(target)) {
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
                         downloaded += n;
+                        if (downloaded > MAX_APK_BYTES) {
+                            throw new IOException("APK exceeds maximum allowed size");
+                        }
+                        out.write(buf, 0, n);
                         if (total > 0) {
                             int pct = (int) Math.min(100, (downloaded * 100L) / total);
                             if (pct != lastPct) {
@@ -175,22 +189,21 @@ final class AppUpdater {
                     }
                     out.flush();
                 }
+                if (downloaded <= 0L || (total > 0L && downloaded != total)) {
+                    throw new IOException("Incomplete download (" + downloaded + "/" + total + ")");
+                }
 
                 Uri apkUri = FileProvider.getUriForFile(
                         app, app.getPackageName() + ".fileprovider", target);
                 Intent install = new Intent(Intent.ACTION_VIEW);
                 install.setDataAndType(apkUri, "application/vnd.android.package-archive");
                 install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                main().post(() -> {
-                    callback.onReadyToInstall();
-                    try {
-                        app.startActivity(install);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Installer launch failed", t);
-                        callback.onError("Downloaded update, but couldn't open the installer.");
-                    }
-                });
+                main().post(() -> callback.onReadyToInstall(install));
             } catch (Exception e) {
+                if (target != null && target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
                 Log.w(TAG, "Update download failed", e);
                 main().post(() -> callback.onError("Download failed — try again when online."));
             } finally {
@@ -199,25 +212,47 @@ final class AppUpdater {
         });
     }
 
+    /** True only for https://github.com/Bruno-Alumn/AutoHotspot/releases[/*] without traversal. */
+    static boolean isTrustedReleaseUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (!"github.com".equalsIgnoreCase(uri.getHost())) return false;
+            if (uri.getUserInfo() != null || uri.getPort() != -1) return false;
+            String path = uri.getPath();
+            if (path == null) return false;
+            for (String segment : path.split("/")) {
+                if ("..".equals(segment)) return false;
+            }
+            String lower = path.toLowerCase(Locale.ROOT);
+            String allowed = "/" + REPO.toLowerCase(Locale.ROOT) + "/releases";
+            return lower.equals(allowed) || lower.startsWith(allowed + "/");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     static ReleaseInfo parseLatestRelease(String rawJson) {
         if (rawJson == null || rawJson.trim().isEmpty()) return null;
         try {
             JSONObject obj = new JSONObject(rawJson);
-            if (obj.optBoolean("draft", false)) return null;
-            String tag = obj.optString("tag_name", "").trim();
+            if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
+            String tag = RelayWire.optString(obj, "tag_name").trim();
             if (tag.isEmpty()) return null;
             String version = normalizeVersion(tag);
-            String notes = obj.optString("body", "").trim();
-            String htmlUrl = obj.optString("html_url", RELEASES_PAGE).trim();
+            String notes = RelayWire.optString(obj, "body").trim();
+            String rawHtmlUrl = RelayWire.optString(obj, "html_url").trim();
+            String htmlUrl = isTrustedReleaseUrl(rawHtmlUrl) ? rawHtmlUrl : RELEASES_PAGE;
 
             JSONArray assets = obj.optJSONArray("assets");
             if (assets == null) return null;
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.optJSONObject(i);
                 if (asset == null) continue;
-                String name = asset.optString("name", "").trim();
-                String url = asset.optString("browser_download_url", "").trim();
-                if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && url.startsWith("https://")) {
+                String name = RelayWire.optString(asset, "name").trim();
+                String url = RelayWire.optString(asset, "browser_download_url").trim();
+                if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && isTrustedReleaseUrl(url)) {
                     return new ReleaseInfo(tag, version, name, url, notes, htmlUrl);
                 }
             }
@@ -267,6 +302,26 @@ final class AppUpdater {
         return out;
     }
 
+    /** True only for HTTPS GitHub / GitHub CDN hosts used by release API & asset redirects. */
+    static boolean isTrustedDownloadHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (uri.getUserInfo() != null) return false;
+            int port = uri.getPort();
+            if (port != -1 && port != 443) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return lower.equals("github.com")
+                    || lower.endsWith(".github.com")
+                    || lower.endsWith(".githubusercontent.com");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private static String fetchText(String url) throws IOException {
         HttpURLConnection conn = openFollowingRedirects(url, "application/vnd.github+json");
         try {
@@ -278,7 +333,12 @@ final class AppUpdater {
                  ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[8192];
                 int n;
+                int total = 0;
                 while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_JSON_BYTES) {
+                        throw new IOException("Release metadata exceeds size limit");
+                    }
                     out.write(buf, 0, n);
                 }
                 return out.toString(StandardCharsets.UTF_8.name());
@@ -291,6 +351,9 @@ final class AppUpdater {
     private static HttpURLConnection openFollowingRedirects(String startUrl, String accept) throws IOException {
         String current = startUrl;
         for (int hop = 0; hop < 5; hop++) {
+            if (!isTrustedDownloadHost(current)) {
+                throw new IOException("Untrusted update host");
+            }
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(8000);
@@ -308,8 +371,8 @@ final class AppUpdater {
                     throw new IOException("Redirect without Location");
                 }
                 String resolved = new URL(new URL(current), loc).toString();
-                if (!resolved.startsWith("https://")) {
-                    throw new IOException("Non-HTTPS redirect");
+                if (!isTrustedDownloadHost(resolved)) {
+                    throw new IOException("Untrusted redirect host");
                 }
                 current = resolved;
                 continue;

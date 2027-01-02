@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 import java.util.Locale;
+import java.util.function.IntFunction;
 
 /**
  * Makes this phone ring when a paired phone asks where it is. Plays on the alarm stream, so it is
@@ -104,31 +105,77 @@ final class PhoneRinger {
         return handler;
     }
 
-    /** The alarm sound can be set to None or point at a deleted file; then use the ringtone. */
+    /** Abstraction over Android Ringtone so fallback logic is unit-testable on JVM. */
+    interface RingtoneLike {
+        void play();
+        void stop();
+    }
+
+    /**
+     * The alarm sound can be set to None; then use the ringtone. For one whose file was deleted,
+     * Android itself plays a built-in sound.
+     */
     private static Ringtone playFirstAvailable(Context app) {
+        Ringtone[] chosen = {null};
+        playFirstAvailable(type -> {
+            // getDefaultUri() is a fixed alias that is never null, so look behind it for None.
+            if (RingtoneManager.getActualDefaultRingtoneUri(app, type) == null) return null;
+            Ringtone candidate = RingtoneManager.getRingtone(app, RingtoneManager.getDefaultUri(type));
+            if (candidate == null) return null;
+            candidate.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            candidate.setLooping(true);
+            candidate.setVolume(1f);
+            return new RingtoneLike() {
+                @Override
+                public void play() {
+                    candidate.play();
+                    chosen[0] = candidate;
+                }
+
+                @Override
+                public void stop() {
+                    stopQuietly(candidate);
+                }
+            };
+        });
+        return chosen[0];
+    }
+
+    /**
+     * Picks the first configured sound whose {@link RingtoneLike#play()} succeeds without throwing.
+     * Note: Android's remote IRingtonePlayer starts playback asynchronously, so checking
+     * {@code isPlaying()} synchronously right after {@code play()} would wrongly kill it.
+     */
+    static RingtoneLike playFirstAvailable(IntFunction<RingtoneLike> opener) {
         int[] types = {RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_RINGTONE};
         for (int type : types) {
-            Ringtone candidate = null;
+            RingtoneLike candidate = null;
             try {
-                // getDefaultUri() is a fixed alias that is never null, so look behind it for None.
-                if (RingtoneManager.getActualDefaultRingtoneUri(app, type) == null) continue;
-                candidate = RingtoneManager.getRingtone(app, RingtoneManager.getDefaultUri(type));
+                candidate = opener.apply(type);
                 if (candidate == null) continue;
-                candidate.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build());
-                candidate.setLooping(true);
-                candidate.setVolume(1f);
                 candidate.play();
-                if (candidate.isPlaying()) return candidate;
+                return candidate;
             } catch (RuntimeException e) {
-                Log.w(TAG, "Could not play default sound of type " + type, e);
+                warn("Could not play default sound of type " + type, e);
             }
-            if (candidate != null) stopQuietly(candidate);
+            if (candidate != null) {
+                try {
+                    candidate.stop();
+                } catch (RuntimeException ignored) {}
+            }
         }
-        Log.w(TAG, "No alarm sound or ringtone could be played");
+        warn("No alarm sound or ringtone could be played", null);
         return null;
+    }
+
+    private static void warn(String msg, Throwable t) {
+        try {
+            if (t == null) Log.w(TAG, msg);
+            else Log.w(TAG, msg, t);
+        } catch (RuntimeException ignored) {}
     }
 
     private static void stopQuietly(Ringtone r) {

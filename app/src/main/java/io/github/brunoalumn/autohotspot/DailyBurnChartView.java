@@ -40,9 +40,9 @@ final class DailyBurnChartView extends View {
         labelSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, LABEL_SP,
                 getResources().getDisplayMetrics());
         todayColor = context.getColor(R.color.primary);
-        // primary_container alone barely shows against the card, so mix in some primary.
+        // primary_container alone barely shows against the card, so mix in enough primary for >=3:1.
         dayColor = ColorUtils.blendARGB(
-                context.getColor(R.color.primary_container), todayColor, 0.45f);
+                context.getColor(R.color.primary_container), todayColor, 0.62f);
         overColor = context.getColor(R.color.warning);
         zeroColor = context.getColor(R.color.surface_subtle);
         labelColor = context.getColor(R.color.on_surface_variant);
@@ -64,7 +64,8 @@ final class DailyBurnChartView extends View {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), Math.round(HEIGHT_DP * density));
+        int base = Math.round((HEIGHT_DP - LABEL_SP) * density + labelSizePx * 1.35f);
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), base);
     }
 
     @Override
@@ -84,6 +85,10 @@ final class DailyBurnChartView extends View {
         for (DailyBurnStore.DayBurn day : summary.days) {
             peak = Math.max(peak, day.gbUsed);
             widest = Math.max(widest, label.measureText(label(day, letters)));
+        }
+        // Keep the daily budget dashed line visible with headroom even on low-usage weeks.
+        if (summary.dailyBudgetGb > 0.0) {
+            peak = Math.max(peak, summary.dailyBudgetGb) * 1.1;
         }
         // Large system fonts shrink only as far as needed to keep neighbours apart.
         float room = column - 2f * density;
@@ -118,7 +123,7 @@ final class DailyBurnChartView extends View {
             canvas.drawText(label(day, letters), center, h - descent, label);
         }
         canvas.drawRect(0f, barBottom, w, barBottom + line, baseline);
-        if (summary.dailyBudgetGb > 0.0 && summary.dailyBudgetGb <= peak) {
+        if (summary.dailyBudgetGb > 0.0 && peak > 0.0 && summary.dailyBudgetGb <= peak) {
             float y = Math.max(density / 2f,
                     barBottom - (float) (summary.dailyBudgetGb / peak) * barBottom);
             canvas.drawLine(0f, y, w, y, budget);

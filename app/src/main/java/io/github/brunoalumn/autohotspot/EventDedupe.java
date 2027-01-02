@@ -6,6 +6,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 /**
@@ -15,7 +17,18 @@ import java.util.function.Supplier;
  */
 final class EventDedupe {
     static final long KEEP_MS = 10 * 60_000L;
+    static final long WAIT_TIMEOUT_MS = 20_000L;
     private static final int MAX_EVENTS = 512;
+
+    private final long waitTimeoutMs;
+
+    EventDedupe() {
+        this(WAIT_TIMEOUT_MS);
+    }
+
+    EventDedupe(long waitTimeoutMs) {
+        this.waitTimeoutMs = Math.max(1L, waitTimeoutMs);
+    }
 
     private static final class Entry {
         final FutureTask<String> task;
@@ -47,11 +60,14 @@ final class EventDedupe {
         }
         if (entry.task == mine) mine.run();
         try {
-            return entry.task.get();
+            return entry.task.get(waitTimeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } catch (ExecutionException ignored) {
-            // The work itself failed; a repeat would fail the same way.
+        } catch (ExecutionException | TimeoutException ignored) {
+            // Evict failed or timed-out entries so a retry is not stuck on a stale failure.
+            synchronized (events) {
+                if (events.get(key) == entry) events.remove(key);
+            }
         }
         return HotspotProtocol.RESP_ERR_PREFIX + "FAILED";
     }

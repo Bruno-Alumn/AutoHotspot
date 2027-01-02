@@ -546,7 +546,13 @@ final class UiKit {
         } else {
             MaterialButton b = button(actionLabel, actionStyle, v -> action.run());
             b.setContentDescription(actionLabel + " " + title);
-            row.root.addView(b, wrap(12));
+            if (largeText && row.root.getChildAt(0) instanceof LinearLayout) {
+                LinearLayout.LayoutParams lp = wrap(0);
+                lp.topMargin = dp(8);
+                ((LinearLayout) row.root.getChildAt(0)).addView(b, lp);
+            } else {
+                row.root.addView(b, wrap(12));
+            }
         }
         return row;
     }
