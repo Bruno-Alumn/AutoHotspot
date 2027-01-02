@@ -46,4 +46,41 @@ public final class AppUpdaterTest {
         assertNull(AppUpdater.parseLatestRelease("{\"tag_name\":\"v1.3.0\",\"draft\":true,\"assets\":[]}"));
         assertNull(AppUpdater.parseLatestRelease("{\"tag_name\":\"v1.3.0\",\"assets\":[{\"name\":\"notes.txt\",\"browser_download_url\":\"https://example.com/notes.txt\"}]}"));
     }
+
+    @Test
+    public void rejectsPrereleasesAndUntrustedUrls() {
+        String prerelease = "{"
+                + "\"tag_name\":\"v9.0.0-beta.1\",\"prerelease\":true,"
+                + "\"assets\":[{\"name\":\"AutoHotspot-v9.0.0-beta.1.apk\","
+                + "\"browser_download_url\":\"https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v9.0.0-beta.1/AutoHotspot-v9.0.0-beta.1.apk\"}]}";
+        assertNull(AppUpdater.parseLatestRelease(prerelease));
+
+        String evilHost = "{"
+                + "\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":false,"
+                + "\"assets\":[{\"name\":\"AutoHotspot-v2.2.0.apk\","
+                + "\"browser_download_url\":\"https://evil.example/AutoHotspot-v2.2.0.apk\"}]}";
+        assertNull(AppUpdater.parseLatestRelease(evilHost));
+
+        String badHtml = "{"
+                + "\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":false,"
+                + "\"html_url\":\"https://evil.example/phish\","
+                + "\"assets\":[{\"name\":\"AutoHotspot-v2.2.0.apk\","
+                + "\"browser_download_url\":\"https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.2.0/AutoHotspot-v2.2.0.apk\"}]}";
+        AppUpdater.ReleaseInfo info = AppUpdater.parseLatestRelease(badHtml);
+        assertNotNull(info);
+        assertEquals(AppUpdater.RELEASES_PAGE, info.htmlUrl);
+
+        assertTrue(AppUpdater.isTrustedReleaseUrl(
+                "https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.1.1/AutoHotspot-v2.1.1.apk"));
+        for (String bad : new String[] {null, "", "http://github.com/Bruno-Alumn/AutoHotspot/releases/x.apk",
+                "https://github.com/Other/AutoHotspot/releases/x.apk",
+                "https://github.com/Bruno-Alumn/AutoHotspot/releases/../../../evil/repo",
+                "https://user:pass@github.com/Bruno-Alumn/AutoHotspot/releases/x.apk",
+                "https://github.com:8443/Bruno-Alumn/AutoHotspot/releases/x.apk"}) {
+            assertFalse(String.valueOf(bad), AppUpdater.isTrustedReleaseUrl(bad));
+        }
+        assertNull(AppUpdater.parseLatestRelease("not json"));
+        assertEquals("0.0.0", AppUpdater.normalizeVersion(null));
+        assertEquals("2.1.1", AppUpdater.normalizeVersion(" V2.1.1 "));
+    }
 }

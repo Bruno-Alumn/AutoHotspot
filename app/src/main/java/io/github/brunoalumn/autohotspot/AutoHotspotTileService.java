@@ -83,14 +83,24 @@ public final class AutoHotspotTileService extends TileService {
     }
 
     @Override
-    @SuppressWarnings("deprecation")
-    @SuppressLint("StartActivityAndCollapseDeprecated")
     public void onClick() {
         super.onClick();
-        if (TileActionMode.isInstantSmartWake(this)
+        boolean readyForBluetooth = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED && isBluetoothOn();
+        if (readyForBluetooth && TileActionMode.isInstantSmartWake(this)
                 && TileActionMode.handleInstantSmartWake(this, this::refreshTile)) {
             return;
         }
+        if (isLocked()) {
+            unlockAndRun(this::launchPicker);
+        } else {
+            launchPicker();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private void launchPicker() {
         Intent intent = new Intent(this, HotspotPickerActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         if (Build.VERSION.SDK_INT >= 34) {

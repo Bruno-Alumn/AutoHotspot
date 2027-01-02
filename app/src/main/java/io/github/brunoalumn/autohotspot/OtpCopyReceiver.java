@@ -14,17 +14,23 @@ import android.widget.Toast;
 public final class OtpCopyReceiver extends BroadcastReceiver {
     static final String ACTION_COPY_OTP = "io.github.brunoalumn.autohotspot.action.COPY_OTP";
     static final String EXTRA_CODE = "otp_code";
+    static final String EXTRA_CANCEL_OTP = "cancel_otp";
 
     /** ClipDescription.EXTRA_IS_SENSITIVE, which needs API 33. Older versions ignore it. */
     private static final String EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE";
 
     static PendingIntent copyIntent(Context context, String code) {
-        // The code is part of the identity: several texts with a code can be on screen at once.
+        return copyIntent(context, code, true);
+    }
+
+    static PendingIntent copyIntent(Context context, String code, boolean cancelOtp) {
+        // The code and target kind are part of the identity: several texts can be on screen at once.
         return PendingIntent.getBroadcast(context, OtpForwarder.NOTIF_OTP_ID,
                 new Intent(context, OtpCopyReceiver.class)
                         .setAction(ACTION_COPY_OTP)
-                        .setIdentifier(code)
-                        .putExtra(EXTRA_CODE, code),
+                        .setIdentifier(code + "|" + cancelOtp)
+                        .putExtra(EXTRA_CODE, code)
+                        .putExtra(EXTRA_CANCEL_OTP, cancelOtp),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
@@ -41,7 +47,9 @@ public final class OtpCopyReceiver extends BroadcastReceiver {
         clip.getDescription().setExtras(extras);
         clipboard.setPrimaryClip(clip);
 
-        OtpForwarder.cancelOtpNotification(context);
+        if (intent.getBooleanExtra(EXTRA_CANCEL_OTP, true)) {
+            OtpForwarder.cancelOtpNotification(context);
+        }
         Toast.makeText(context.getApplicationContext(), "Copied " + code, Toast.LENGTH_SHORT).show();
     }
 }

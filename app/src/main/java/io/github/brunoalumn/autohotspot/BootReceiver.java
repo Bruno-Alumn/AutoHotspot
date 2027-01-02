@@ -14,7 +14,8 @@ public final class BootReceiver extends BroadcastReceiver {
                 && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             return;
         }
-        if (HotspotHostService.shouldListen(context)) {
+        if (HotspotHostService.shouldListen(context)
+                && HotspotHostService.hasBluetoothConnect(context)) {
             try {
                 HotspotHostService.start(context);
             } catch (Throwable ignored) {}

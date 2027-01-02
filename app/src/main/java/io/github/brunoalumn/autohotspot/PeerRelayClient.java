@@ -208,12 +208,17 @@ final class PeerRelayClient {
         AtomicBoolean cancelled = new AtomicBoolean();
         boolean bluetoothStarted = false;
         boolean wifiStarted = false;
+        // Only proximity-sensitive STATUS queries wait for Bluetooth after Wi-Fi answers; state-
+        // changing commands (HOTSPOT_ON, HOTSPOT_OFF, RING) settle immediately so Bluetooth never
+        // executes them a second time.
+        boolean holdForProximity = !sticky
+                && HotspotProtocol.CMD_STATUS.equals(HotspotProtocol.normalizeCommand(line));
         Result overWifi = null;
         try {
             while (bluetoothOpen || wifiOpen || overWifi != null) {
                 long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 if (elapsed >= budgetMs) break;
-                if (overWifi != null && (sticky || !bluetoothOpen || elapsed >= NEAR_GRACE_MS)) break;
+                if (overWifi != null && (!holdForProximity || !bluetoothOpen || elapsed >= NEAR_GRACE_MS)) break;
                 if (bluetoothOpen && !bluetoothStarted
                         && (!wifiFirst || !wifiOpen || elapsed >= HEAD_START_MS)) {
                     bluetoothStarted = true;

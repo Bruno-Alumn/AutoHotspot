@@ -312,6 +312,8 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                 ViewGroup.LayoutParams.MATCH_PARENT, kit.dp(DOCK_FADE_DP)));
         LinearLayout strip = kit.column();
         strip.setBackgroundColor(surface);
+        strip.setClickable(true);
+        strip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         strip.setPadding(kit.dp(pagePadDp()), 0, kit.dp(pagePadDp()), 0);
         strip.addView(button, kit.fullWidth(0));
         column.addView(strip, kit.fullWidth(0));
@@ -366,22 +368,23 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         feedback.removeAllViews();
         feedback.setBackground(kit.shape(error ? R.color.error_container
                 : R.color.primary_container, 16));
-        LinearLayout row = kit.row();
-        row.setMinimumHeight(kit.dp(48));
-        row.setPaddingRelative(kit.dp(16), 0, kit.dp(4), 0);
+        boolean stack = kit.largeText && action != null;
+        LinearLayout box = stack ? kit.column() : kit.row();
+        box.setMinimumHeight(kit.dp(48));
+        box.setPaddingRelative(kit.dp(16), 0, kit.dp(stack ? 16 : 4), stack ? kit.dp(4) : 0);
         TextView text = kit.text("", 14f, fg, UiKit.MEDIUM);
-        text.setPaddingRelative(0, kit.dp(12), kit.dp(12), kit.dp(12));
+        text.setPaddingRelative(0, kit.dp(12), kit.dp(stack ? 0 : 12), kit.dp(stack ? 4 : 12));
         text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        row.addView(text, kit.weighted(1f, 0));
+        box.addView(text, stack ? kit.fullWidth(0) : kit.weighted(1f, 0));
         if (action != null) {
             MaterialButton b = kit.button(action, UiKit.Style.TEXT, v -> {
                 hideFeedback();
                 onAction.run();
             });
             b.setTextColor(kit.c(fg));
-            row.addView(b, kit.wrap(0));
+            box.addView(b, kit.wrap(0));
         }
-        feedback.addView(row, kit.fullWidth(0));
+        feedback.addView(box, kit.fullWidth(0));
         kit.setShown(feedback, true, true);
         text.setText(message);
     }
@@ -896,6 +899,35 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                 UiKit.result(v, false);
             }
         });
+    }
+
+    /** Wires IME Done on {@code field} to submit {@code dialog} and pops the keyboard when requested. */
+    final void submitOnDone(AlertDialog dialog, TextInputLayout field, boolean focusNow) {
+        android.widget.EditText edit = field.getEditText();
+        if (edit == null) return;
+        edit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        edit.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (positive != null && positive.isEnabled()) positive.performClick();
+                return true;
+            }
+            return false;
+        });
+        if (focusNow) {
+            edit.requestFocus();
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setSoftInputMode(
+                        android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+            }
+            edit.post(() -> {
+                android.view.inputmethod.InputMethodManager imm =
+                        getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if (imm != null) {
+                    imm.showSoftInput(edit, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+                }
+            });
+        }
     }
 
     final LinearLayout dialogForm() {

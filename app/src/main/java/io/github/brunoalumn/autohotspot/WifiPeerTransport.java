@@ -12,12 +12,17 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -36,7 +41,10 @@ final class WifiPeerTransport {
     static final int MAX_LINE_BYTES = 128 * 1024;
 
     private static final int READ_TIMEOUT_MS = 5_000;
+    /** Covers read + handler + write so a stalled TCP peer cannot pin a server thread. */
+    private static final long SERVE_WATCHDOG_MS = 25_000L;
     private static final int MAX_CLIENTS = 8;
+    private static final int MAX_CLOCK_SKEW_IDS = 256;
     private static final long REBIND_MS = 5_000L;
     private static final String REPLY_ID_PREFIX = "re:";
     /** Marks a test of the link. Phones from before the test existed read it as any other id. */
@@ -50,6 +58,13 @@ final class WifiPeerTransport {
         t.setDaemon(true);
         return t;
     });
+
+    private static final ScheduledExecutorService SERVE_WATCHDOG =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "AutoHotspot-tcp-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
 
     /** The other phone, its shared key, and the address it knows this phone by. */
     static final class PeerKey {
@@ -131,6 +146,14 @@ final class WifiPeerTransport {
         private final WifiCrypto.ReplayGuard guard;
         private final ThreadPoolExecutor clients = new ThreadPoolExecutor(0, MAX_CLIENTS,
                 30L, TimeUnit.SECONDS, new SynchronousQueue<>());
+        /** Each stale test frame gets at most one ERR:CLOCK_SKEW so replays can't probe presence. */
+        private final Map<String, Boolean> clockSkewSeen = Collections.synchronizedMap(
+                new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                        return size() > MAX_CLOCK_SKEW_IDS;
+                    }
+                });
         private volatile boolean running = true;
         private volatile ServerSocket socket;
         private Thread thread;
@@ -185,15 +208,18 @@ final class WifiPeerTransport {
         }
 
         private void serve(Socket client) {
+            ScheduledFuture<?> watchdog = SERVE_WATCHDOG.schedule(
+                    () -> closeQuietly(client), SERVE_WATCHDOG_MS, TimeUnit.MILLISECONDS);
             try (Socket s = client) {
-                s.setSoTimeout(READ_TIMEOUT_MS);
-                String reply = answer(readLine(s.getInputStream(), MAX_LINE_BYTES,
-                        READ_TIMEOUT_MS), s.getInetAddress());
+                String reply = answer(readLine(s, MAX_LINE_BYTES, READ_TIMEOUT_MS),
+                        s.getInetAddress());
                 if (reply == null) return;
                 s.getOutputStream().write((reply + "\n").getBytes(StandardCharsets.UTF_8));
                 s.getOutputStream().flush();
             } catch (IOException | GeneralSecurityException | RuntimeException e) {
                 // Gone, too slow, or not one of ours.
+            } finally {
+                watchdog.cancel(false);
             }
         }
 
@@ -210,12 +236,14 @@ final class WifiPeerTransport {
                 }
                 long now = System.currentTimeMillis();
                 String reply;
-                if (guard.accept(peer.mac + "|" + in.id, in.ts, now)) {
+                String frameKey = peer.mac + "|" + in.id;
+                if (guard.accept(frameKey, in.ts, now)) {
                     reply = handler.handle(peer, in.fromName, in.payload, ip(remote));
-                } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)) {
+                } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)
+                        && clockSkewSeen.putIfAbsent(frameKey, Boolean.TRUE) == null) {
                     // A phone whose clock is off gets no answer to anything, and no hint why. A
-                    // test of the link is told: nothing is done for it, and only the other holder
-                    // of the key can read the answer.
+                    // test of the link is told once per frame id: nothing is done for it, and only
+                    // the other holder of the key can read the answer.
                     reply = ERR_CLOCK_SKEW;
                 } else {
                     return null;
@@ -348,7 +376,7 @@ final class WifiPeerTransport {
         s.getOutputStream().write(request);
         s.getOutputStream().flush();
         WifiCrypto.Envelope out = WifiCrypto.open(peer.key,
-                readLine(s.getInputStream(), MAX_LINE_BYTES, readTimeoutMs));
+                readLine(s, MAX_LINE_BYTES, readTimeoutMs));
         return out != null && out.id.equals(REPLY_ID_PREFIX + id)
                 && peer.mac.equalsIgnoreCase(out.fromMac) ? out : null;
     }
@@ -431,6 +459,32 @@ final class WifiPeerTransport {
     }
 
     // ── Shared ──
+
+    /** Socket-aware readLine that tightens SO_TIMEOUT to the remaining budget on every read. */
+    static String readLine(Socket socket, int maxBytes, long maxMs) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxMs);
+        InputStream in = socket.getInputStream();
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        byte[] chunk = new byte[4096];
+        while (true) {
+            long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+            if (leftMs <= 0L) return null;
+            socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, leftMs));
+            int n = in.read(chunk);
+            if (n < 0) {
+                return line.size() == 0 ? null
+                        : new String(line.toByteArray(), StandardCharsets.UTF_8);
+            }
+            for (int i = 0; i < n; i++) {
+                if (chunk[i] != '\n') continue;
+                line.write(chunk, 0, i);
+                return line.size() > maxBytes ? null
+                        : new String(line.toByteArray(), StandardCharsets.UTF_8);
+            }
+            line.write(chunk, 0, n);
+            if (line.size() > maxBytes || System.nanoTime() > deadline) return null;
+        }
+    }
 
     /** Null when the stream ends without any text, or when the line is longer or slower than allowed. */
     static String readLine(InputStream in, int maxBytes, long maxMs) throws IOException {

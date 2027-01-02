@@ -128,6 +128,7 @@ public final class MainActivity extends KitActivity
     private MaterialButton bestButton;
     private boolean bestDocked;
     private boolean bestShown;
+    private boolean bestSpinnerShown;
     private boolean pickingBest;
 
     private LinearLayout hostPanel;
@@ -269,6 +270,7 @@ public final class MainActivity extends KitActivity
         peerCards.clear();
         bestButton = null;
         bestDocked = false;
+        bestSpinnerShown = false;
         hostPanel = null;
         planCard = null;
         planShape = "";
@@ -479,7 +481,7 @@ public final class MainActivity extends KitActivity
         boolean inline = blocker && !kit.largeText;
         LinearLayout card = inline ? kit.row() : kit.column();
         int pad = kit.dp(kit.cardPadDp());
-        card.setPadding(pad, inline ? kit.dp(12) : pad, inline ? kit.dp(12) : pad,
+        card.setPaddingRelative(pad, inline ? kit.dp(12) : pad, inline ? kit.dp(12) : pad,
                 kit.dp(inline ? 12 : kit.cardPadDp() - 4));
         float radius = kit.cardRadius();
         card.setBackground(blocker ? kit.shape(R.color.warning_container, radius)
@@ -682,6 +684,14 @@ public final class MainActivity extends KitActivity
 
         bestButton.setEnabled(!pickingBest && !PeerSession.isBusy());
         bestButton.setText(pickingBest ? "Finding best phone…" : "Connect best phone");
+        if (pickingBest && !bestSpinnerShown) {
+            bestSpinnerShown = true;
+            kit.showSpinner(bestButton);
+        } else if (!pickingBest && bestSpinnerShown) {
+            bestSpinnerShown = false;
+            kit.restyle(bestButton, UiKit.Style.FILLED);
+            bestButton.setIconResource(R.drawable.ic_bolt);
+        }
         if (bestDocked) setDockShown(best, !firstBind);
         else kit.setShown(bestButton, best, !firstBind);
     }
@@ -1234,10 +1244,9 @@ public final class MainActivity extends KitActivity
                         caption.setText(DailyBurnStore.formatCaption(week));
                     }
                     burn.setVisibility(known ? View.VISIBLE : View.GONE);
-                    // The chart's budget line says the same thing, so this is only its stand-in.
-                    UiKit.setTextOrGone(pace, !known && s.daysLeft > 0
-                            ? "About " + PeerUiModel.formatGb(s.remainingGb / s.daysLeft)
-                            + " GB/day until then" : "");
+                    UiKit.setTextOrGone(pace, s.daysLeft > 0
+                            ? "Daily budget " + PeerUiModel.formatGb(s.remainingGb / s.daysLeft)
+                            + " GB/day until renewal" : "");
                 });
             });
         };

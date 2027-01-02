@@ -51,7 +51,7 @@ public final class VodafoneSmsReceiver extends BroadcastReceiver {
         if (intent == null
                 || !Telephony.Sms.Intents.SMS_RECEIVED_ACTION.equals(intent.getAction())) return;
         boolean syncPlan = isSmsSyncEnabled(context) && DataPlanTracker.loadConfig(context).enabled;
-        boolean forwardOtp = OtpForwarder.isOtpForwardEnabled(context);
+        boolean forwardOtp = OtpForwarder.sharesFromThisPhone(context);
         boolean relayTexts = CallRelayManager.sharesFromThisPhone(context);
         if (!syncPlan && !forwardOtp && !relayTexts) return;
         try {

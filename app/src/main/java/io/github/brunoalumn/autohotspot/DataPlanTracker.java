@@ -73,7 +73,7 @@ final class DataPlanTracker {
 
     private DataPlanTracker() {}
 
-    static PlanConfig loadConfig(Context context) {
+    static synchronized PlanConfig loadConfig(Context context) {
         SharedPreferences p = prefs(context);
         return new PlanConfig(
                 p.getBoolean(KEY_ENABLED, false),
@@ -84,7 +84,7 @@ final class DataPlanTracker {
                 p.getLong(KEY_ANCHOR_TIME_MS, 0L));
     }
 
-    static void saveConfig(Context context, double totalGb, double remainingNowGb,
+    static synchronized void saveConfig(Context context, double totalGb, double remainingNowGb,
                            int daysUntilRenewal, int cycleDays, long nowMs) {
         int safeCycle = Math.max(1, Math.min(365, cycleDays));
         int safeDaysLeft = Math.max(1, Math.min(safeCycle, daysUntilRenewal));
@@ -109,7 +109,7 @@ final class DataPlanTracker {
      * are. If a renewal passed since the plan was last read, the stored cycle start is first
      * brought up to the current cycle; otherwise computeCycle() would discard the new anchor.
      */
-    static void syncRemaining(Context context, double gb, long nowMs) {
+    static synchronized void syncRemaining(Context context, double gb, long nowMs) {
         PlanConfig cfg = loadConfig(context);
         if (!cfg.enabled || cfg.totalGb <= 0.0 || Double.isNaN(gb) || Double.isInfinite(gb)) return;
         SharedPreferences.Editor edit = prefs(context).edit();
@@ -123,7 +123,7 @@ final class DataPlanTracker {
     }
 
     /** Changes the plan's size, GB left and cycle length without moving the next renewal. */
-    static void updateKeepingRenewal(Context context, double totalGb, double remainingNowGb,
+    static synchronized void updateKeepingRenewal(Context context, double totalGb, double remainingNowGb,
                                      int cycleDays, long nowMs) {
         long nextRenewalMs = computeCycle(loadConfig(context), nowMs).nextRenewalMs;
         int safeCycle = Math.max(1, Math.min(365, cycleDays));
@@ -138,7 +138,7 @@ final class DataPlanTracker {
                 .apply();
     }
 
-    static void clearConfig(Context context) {
+    static synchronized void clearConfig(Context context) {
         prefs(context).edit().putBoolean(KEY_ENABLED, false).apply();
     }
 
@@ -205,7 +205,7 @@ final class DataPlanTracker {
         }
     }
 
-    static HotspotProtocol.HostStatus buildLiveStatus(Context context, String hostName) {
+    static synchronized HotspotProtocol.HostStatus buildLiveStatus(Context context, String hostName) {
         long now = System.currentTimeMillis();
         int batteryPct = readBatteryPercent(context);
         boolean charging = isCharging(context);

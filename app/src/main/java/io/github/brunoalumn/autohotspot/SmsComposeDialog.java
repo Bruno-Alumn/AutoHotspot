@@ -110,7 +110,7 @@ final class SmsComposeDialog {
                 .setTitle("Send text via " + host)
                 .setView(activity.scrolling(form))
                 .setNegativeButton("Close", null)
-                .setPositiveButton("Send via " + host, null)
+                .setPositiveButton("Send", null)
                 .create();
         AlertDialog opened = dialog;
         // What was typed goes with the dialog.

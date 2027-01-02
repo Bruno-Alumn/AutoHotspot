@@ -59,6 +59,8 @@ public final class SettingsActivity extends KitActivity {
 
     private LinearLayout tileSlot;
     private Boolean tileShown;
+    private LinearLayout widgetSlot;
+    private Boolean widgetShown;
     private UiKit.Row routineRow;
     private UiKit.Row planRow;
     private UiKit.Row vodafoneRow;
@@ -112,6 +114,8 @@ public final class SettingsActivity extends KitActivity {
         newKit();
         tileSlot = null;
         tileShown = null;
+        widgetSlot = null;
+        widgetShown = null;
         routineRow = null;
         planRow = null;
         vodafoneRow = null;
@@ -198,6 +202,7 @@ public final class SettingsActivity extends KitActivity {
     void refresh() {
         if (routinePage || accessSlot == null) return;
         if (tileSlot != null) refreshTile();
+        if (widgetSlot != null) refreshWidget();
         if (routineRow != null) {
             routineRow.setValue(UiPrefs.isRoutineVerified(this) ? "Working" : "Set up");
         }
@@ -255,9 +260,8 @@ public final class SettingsActivity extends KitActivity {
 
         AppWidgetManager widgets = AppWidgetManager.getInstance(this);
         if (widgets != null && widgets.isRequestPinAppWidgetSupported()) {
-            rows.add(kit.statusRow("Home screen widget", null, false, "", "Add", UiKit.Style.TONAL,
-                    () -> widgets.requestPinAppWidget(
-                            new ComponentName(this, AutoHotspotWidgetProvider.class), null, null)).root);
+            widgetSlot = kit.column();
+            rows.add(widgetSlot);
         }
         return rows.toArray(new View[0]);
     }
@@ -269,6 +273,22 @@ public final class SettingsActivity extends KitActivity {
         tileSlot.removeAllViews();
         tileSlot.addView(kit.statusRow("Quick Settings tile", null, added, "Added", "Add",
                 UiKit.Style.TONAL, this::requestAddTile).root, kit.fullWidth(0));
+    }
+
+    private void refreshWidget() {
+        AppWidgetManager widgets = AppWidgetManager.getInstance(this);
+        if (widgets == null) return;
+        int[] ids = widgets.getAppWidgetIds(
+                new ComponentName(this, AutoHotspotWidgetProvider.class));
+        boolean placed = ids != null && ids.length > 0;
+        if (widgetShown != null && widgetShown == placed) return;
+        widgetShown = placed;
+        widgetSlot.removeAllViews();
+        widgetSlot.addView(kit.statusRow("Home screen widget",
+                placed ? "Placed on your home screen" : null, placed, "Added", "Add",
+                UiKit.Style.TONAL, () -> widgets.requestPinAppWidget(
+                        new ComponentName(this, AutoHotspotWidgetProvider.class), null, null))
+                .root, kit.fullWidth(0));
     }
 
     // ── Sharing and mobile data ──
@@ -671,6 +691,7 @@ public final class SettingsActivity extends KitActivity {
                 UiKit.Style.TONAL, null);
         sync.setEnabled(!linkablePhones().isEmpty());
         sync.setOnClickListener(v -> {
+            UiKit.tick(v);
             if (nearbyMissing()) {
                 requestNearby();
                 return;
@@ -730,7 +751,7 @@ public final class SettingsActivity extends KitActivity {
     private View linkTestRow(String mac, String name) {
         LinearLayout row = kit.largeText ? kit.column() : kit.row();
         // The button's label lines up with the phone's name above it.
-        row.setPadding(kit.dp(46), 0, kit.dp(20), kit.dp(4));
+        row.setPaddingRelative(kit.dp(46), 0, kit.dp(20), kit.dp(4));
         TextView result = kit.text("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
         result.setVisibility(View.GONE);
         result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -761,7 +782,7 @@ public final class SettingsActivity extends KitActivity {
         });
         if (kit.largeText) {
             row.addView(test, kit.wrap(0));
-            result.setPadding(kit.dp(14), 0, 0, kit.dp(8));
+            result.setPaddingRelative(kit.dp(14), 0, 0, kit.dp(8));
             row.addView(result, kit.fullWidth(0));
         } else {
             row.addView(test, kit.wrap(0));
@@ -1016,6 +1037,7 @@ public final class SettingsActivity extends KitActivity {
                 : DateUtils.FORMAT_SHOW_DATE | DateUtils.FORMAT_ABBREV_MONTH));
         String detail = entry.routeLabel() + " · " + when + " · " + entry.outcome;
         LinearLayout copy = kit.column();
+        copy.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         copy.addView(kit.text(entry.title(), 16f, R.color.on_surface, UiKit.SEMIBOLD),
                 kit.fullWidth(0));
         copy.addView(kit.number(detail, 13f, tint, UiKit.REGULAR), kit.fullWidth(1));

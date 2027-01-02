@@ -399,7 +399,8 @@ final class SmsRelayManager {
                 .setAutoCancel(true);
         if (!code.isEmpty()) {
             b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_copy, "Copy " + code,
-                    OtpCopyReceiver.copyIntent(context, code)).setAuthenticationRequired(true).build());
+                    OtpCopyReceiver.copyIntent(context, code, false))
+                    .setAuthenticationRequired(true).build());
         }
         if (isTextable(num)) {
             b.addAction(new NotificationCompat.Action.Builder(R.drawable.ic_edit, "Reply",

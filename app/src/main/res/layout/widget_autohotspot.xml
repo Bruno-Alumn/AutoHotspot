@@ -14,7 +14,7 @@
     <LinearLayout
         android:id="@+id/widget_header"
         android:layout_width="match_parent"
-        android:layout_height="32dp"
+        android:layout_height="36dp"
         android:layout_alignParentTop="true"
         android:layout_marginBottom="4dp"
         android:gravity="center_vertical"
@@ -47,11 +47,12 @@
 
         <ImageView
             android:id="@+id/widget_refresh"
-            android:layout_width="40dp"
-            android:layout_height="32dp"
+            android:layout_width="48dp"
+            android:layout_height="36dp"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
             android:contentDescription="Refresh phones"
-            android:paddingHorizontal="10dp"
-            android:paddingVertical="6dp"
+            android:paddingHorizontal="14dp"
+            android:paddingVertical="8dp"
             android:src="@drawable/ic_refresh"
             android:tint="@color/on_surface_variant"
             tools:ignore="UseAppTint" />
@@ -75,7 +76,8 @@
             android:background="@drawable/widget_slot_bg"
             android:gravity="center_vertical"
             android:orientation="vertical"
-            android:padding="8dp">
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="6dp">
 
             <TextView
                 android:id="@+id/widget_slot1_name"
@@ -106,7 +108,7 @@
             <TextView
                 android:id="@+id/widget_slot1_connect"
                 android:layout_width="match_parent"
-                android:layout_height="32dp"
+                android:layout_height="40dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/widget_connect_bg"
                 android:ellipsize="end"
@@ -129,7 +131,8 @@
             android:background="@drawable/widget_slot_bg"
             android:gravity="center_vertical"
             android:orientation="vertical"
-            android:padding="8dp">
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="6dp">
 
             <TextView
                 android:id="@+id/widget_slot2_name"
@@ -160,7 +163,7 @@
             <TextView
                 android:id="@+id/widget_slot2_connect"
                 android:layout_width="match_parent"
-                android:layout_height="32dp"
+                android:layout_height="40dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/widget_connect_bg"
                 android:ellipsize="end"

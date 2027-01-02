@@ -56,9 +56,12 @@ enum MenuStyle {
             case .text(let string):
                 text.append(NSAttributedString(string: string))
             case .symbol(let name, let value):
-                guard let image = symbol(name, value: value) else { continue }
+                guard let image = symbol(name, value: value, color: color) else { continue }
                 let attachment = NSTextAttachment()
                 attachment.image = image
+                attachment.bounds = NSRect(x: 0,
+                                           y: round((detailFont.capHeight - image.size.height) / 2),
+                                           width: image.size.width, height: image.size.height)
                 text.append(NSAttributedString(attachment: attachment))
             }
         }
@@ -108,11 +111,34 @@ enum MenuStyle {
     }
 
     static func note(_ text: String, isError: Bool) -> NSAttributedString {
-        guard isError else { return line([.text(text)]) }
+        let wrapped = wrap(text, limit: 46)
+        guard isError else { return line([.text(wrapped)]) }
         let warning = NSMutableAttributedString(attributedString: line(
             [.symbol("exclamationmark.triangle.fill"), .text(" ")], color: .systemOrange))
-        warning.append(line([.text(text)]))
+        warning.append(line([.text(wrapped)]))
         return warning
+    }
+
+    /// Breaks long notes across lines so NSMenu items don't widen the whole menu across the screen.
+    static func wrap(_ text: String, limit: Int = 46) -> String {
+        guard limit > 0, text.count > limit else { return text }
+        var lines: [String] = []
+        for paragraph in text.components(separatedBy: "\n") {
+            var current = ""
+            for word in paragraph.split(separator: " ", omittingEmptySubsequences: true) {
+                let piece = String(word)
+                if current.isEmpty {
+                    current = piece
+                } else if current.count + 1 + piece.count <= limit {
+                    current += " " + piece
+                } else {
+                    lines.append(current)
+                    current = piece
+                }
+            }
+            if !current.isEmpty || paragraph.isEmpty { lines.append(current) }
+        }
+        return lines.joined(separator: "\n")
     }
 
     // MARK: Badge
@@ -166,7 +192,7 @@ enum MenuStyle {
         return false
     }
 
-    private static func symbol(_ name: String, value: Double?) -> NSImage? {
+    private static func symbol(_ name: String, value: Double?, color: NSColor) -> NSImage? {
         let image: NSImage?
         if let value, #available(macOS 13.0, *) {
             image = NSImage(systemSymbolName: name, variableValue: value,
@@ -174,8 +200,9 @@ enum MenuStyle {
         } else {
             image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         }
-        return image?.withSymbolConfiguration(NSImage.SymbolConfiguration(
-            pointSize: detailFont.pointSize, weight: .regular))
+        let config = NSImage.SymbolConfiguration(pointSize: detailFont.pointSize, weight: .regular)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        return image?.withSymbolConfiguration(config)
     }
 
     private static func batterySymbol(_ percent: Int) -> String {

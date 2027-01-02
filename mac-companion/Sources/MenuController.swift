@@ -69,9 +69,12 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private var shownTitle = ""
     private var flashCount = 0
     private var iconIsAtRest = true
+    private var isFlashing = false
+    private var busyKeys: Set<String> = []
     private let messageItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let bestItem = NSMenuItem(title: "Connect Best Phone", action: #selector(connectBest),
                                       keyEquivalent: "b")
+    private let topSeparator = NSMenuItem.separator()
     private let refreshItem = NSMenuItem(title: "Refresh All", action: #selector(refreshAll),
                                          keyEquivalent: "r")
     private let readoutItem = NSMenuItem(title: "Show Best Phone in Menu Bar",
@@ -158,6 +161,18 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         case .unsupported: return "This Mac doesn't support Bluetooth."
         default: return "Waiting for Bluetooth…"
         }
+    }
+
+    @objc private func openBluetoothSettings() {
+        let target: String
+        if bluetoothState == .unauthorized {
+            target = "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+        } else if #available(macOS 13.0, *) {
+            target = "x-apple.systempreferences:com.apple.BluetoothSettings"
+        } else {
+            target = "x-apple.systempreferences:com.apple.preferences.Bluetooth"
+        }
+        if let url = URL(string: target) { NSWorkspace.shared.open(url) }
     }
 
     private func pairedDevices() -> [IOBluetoothDevice] {
@@ -250,21 +265,26 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         if let phone = phone(for: sender) { send(.ring, to: phone) }
     }
 
-    private func send(_ command: HotspotCommand, to phone: Phone, because reason: String? = nil) {
+    @discardableResult
+    private func send(_ command: HotspotCommand, to phone: Phone,
+                      because reason: String? = nil) -> Bool {
         let address = phone.address
+        let busyKey = "cmd:\(address):\(command.rawValue)"
         let started = courier.send(command.rawValue, to: address, priority: .user) {
             [weak self] result in
+            self?.busyKeys.remove(busyKey)
             self?.commandFinished(command, phone, result, reason)
         }
-        guard started else { return }
+        guard started else { return false }
         let prefix = reason.map { $0 + ": " } ?? ""
         switch command {
         case .on: setNote(prefix + "Sending wake…", for: address)
         case .off: setNote(prefix + "Sending turn-off…", for: address)
         default: setNote("Ringing…", for: address)
         }
-        showBusy("Contacting \(phone.name)")
+        beginBusy(busyKey, "Contacting \(phone.name)")
         render()
+        return true
     }
 
     private func commandFinished(_ command: HotspotCommand, _ phone: Phone,
@@ -313,9 +333,11 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         if store.isPinned(address) {
             cancelOffTimer(for: address)
             courier.cancelAll(for: address)
+            busyKeys = busyKeys.filter { !$0.contains(":\(address)") }
             states[address] = nil
             store.unpin(address)
             courier.lookAround()
+            clearBusyIfIdle()
         } else {
             let phone = Phone(address: address, name: sender.title)
             store.pin(phone)
@@ -346,7 +368,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         }
         let runId = run.id
         pick = run
-        showBusy("Finding the best phone")
+        beginBusy("pick", "Finding the best phone")
         // Bluetooth asks one phone at a time, so the ones that were near go first.
         let nearFirst = toAsk.filter { run.nearbyBefore.contains($0.address) }
             + toAsk.filter { !run.nearbyBefore.contains($0.address) }
@@ -372,6 +394,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             return
         }
         pick = nil
+        busyKeys.remove("pick")
         let candidates = phones.map {
             SmartPick.Candidate(address: $0.address, name: $0.name,
                                 status: states[$0.address]?.status,
@@ -383,7 +406,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             render()
             return
         }
-        send(.on, to: phone, because: "Best phone")
+        if !send(.on, to: phone, because: "Best phone") {
+            clearBusyIfIdle()
+        }
         render()
     }
 
@@ -530,9 +555,11 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     @objc private func syncNow(_ sender: NSMenuItem) {
         guard let phone = phone(for: sender) else { return }
+        let busyKey = "sync:\(phone.address)"
         setNote("Syncing over Bluetooth…", for: phone.address)
-        showBusy("Syncing with \(phone.name)")
+        beginBusy(busyKey, "Syncing with \(phone.name)")
         courier.sync(phone.address, priority: .user) { [weak self] synced in
+            self?.busyKeys.remove(busyKey)
             self?.report(synced
                 ? "Linked. It can now be reached over Wi-Fi or Tailscale."
                 : "Couldn't sync. Keep it near, with AutoHotspot 1.9 or later.",
@@ -544,10 +571,17 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     /// One encrypted PING over Wi-Fi or Tailscale, to see whether and how fast the phone answers.
     @objc private func testLink(_ sender: NSMenuItem) {
         guard let phone = phone(for: sender) else { return }
+        let busyKey = "test:\(phone.address)"
         setNote("Testing the link…", for: phone.address)
-        showBusy("Testing the link to \(phone.name)")
+        beginBusy(busyKey, "Testing the link to \(phone.name)")
         courier.testLink(phone.address) { [weak self] ok, text in
-            self?.report(text, isError: !ok, for: phone)
+            guard let self else { return }
+            self.busyKeys.remove(busyKey)
+            guard self.store.isPinned(phone.address) else {
+                self.clearBusyIfIdle()
+                return
+            }
+            self.report(text, isError: !ok, for: phone)
         }
         render()
     }
@@ -629,7 +663,14 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     // MARK: Updates
 
     @objc private func checkForUpdates() {
-        updater.check { [weak self] result in self?.showUpdateResult(result) }
+        guard !updater.isChecking else { return }
+        beginBusy("update", "Checking for updates")
+        updater.check { [weak self] result in
+            guard let self else { return }
+            self.busyKeys.remove("update")
+            self.clearBusyIfIdle()
+            self.showUpdateResult(result)
+        }
     }
 
     @objc private func toggleAutoUpdate() {
@@ -695,18 +736,28 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         statusItem?.button?.toolTip = description
     }
 
-    private func showBusy(_ description: String) {
+    private func beginBusy(_ key: String, _ description: String) {
+        busyKeys.insert(key)
+        isFlashing = false
         flashCount += 1
         setIcon("antenna.radiowaves.left.and.right", description)
     }
 
+    private func clearBusyIfIdle() {
+        guard busyKeys.isEmpty, !isFlashing, !iconIsAtRest else { return }
+        setIcon(Self.idleSymbol, "AutoHotspot")
+        renderStatusItem(store.pinned, now: Date())
+    }
+
     /// The menu has closed by the time a command finishes, so the icon shows the outcome.
     private func flash(_ symbol: String, _ description: String) {
+        isFlashing = true
         flashCount += 1
         let current = flashCount
         setIcon(symbol, description)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.flashTime) { [weak self] in
             guard let self, self.flashCount == current else { return }
+            self.isFlashing = false
             self.setIcon(Self.idleSymbol, "AutoHotspot")
             self.renderStatusItem(self.store.pinned, now: Date())
         }
@@ -717,7 +768,8 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private func renderStatusItem(_ phones: [Phone], now: Date) {
         guard let button = statusItem?.button else { return }
         let nowMs = Clock.nowMs()
-        button.appearsDisabled = !phones.isEmpty && !phones.contains { courier.canReach($0.address) }
+        let unreachable = !phones.isEmpty && !phones.contains { courier.canReach($0.address) }
+        button.appearsDisabled = unreachable
         let best = likelyBest(phones, now: now)
         let next = phones.compactMap { offTimerRemainingMs($0.address, nowMs: nowMs) }.min()
         let title = BarReadout.title(
@@ -731,10 +783,20 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         }
         // A result or "contacting" keeps its own description for as long as it shows.
         guard iconIsAtRest else { return }
+        var spoken = ["AutoHotspot"]
+        if unreachable {
+            spoken.append("no phones reachable")
+        } else if let best {
+            spoken.append(best.reason)
+        }
+        if let next {
+            spoken.append("hotspot turns off in " + OffTimer.short(remainingMs: next))
+        }
+        button.setAccessibilityLabel(spoken.joined(separator: ", "))
         if let best {
             button.toolTip = "AutoHotspot – " + best.reason
         } else {
-            button.toolTip = "AutoHotspot"
+            button.toolTip = unreachable ? "AutoHotspot – No phones reachable" : "AutoHotspot"
         }
     }
 
@@ -763,17 +825,24 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         let anyReachable = phones.contains { courier.canReach($0.address) }
 
         var message = bluetoothProblem
+        let canOpenSettings = bluetoothState == .unauthorized || bluetoothState == .poweredOff
         if message != nil, bluetoothState == .poweredOff, anyReachable {
             message = "Bluetooth is off. Only phones linked over Wi-Fi or Tailscale answer."
         } else if message == nil, phones.isEmpty {
-            message = "No phones yet. Turn on Allow remote wake, then refresh."
+            message = "No phones yet. Pair in Bluetooth, turn on Remote wake, then refresh."
         }
         messageItem.title = message ?? ""
         messageItem.isHidden = message == nil
+        messageItem.target = canOpenSettings ? self : nil
+        messageItem.action = canOpenSettings ? #selector(openBluetoothSettings) : nil
+        messageItem.isEnabled = canOpenSettings
+        let anyChecking = phones.contains { states[$0.address]?.isChecking == true }
+        refreshItem.title = anyChecking ? "Refreshing…" : "Refresh All"
         refreshItem.isEnabled = bluetoothProblem == nil || anyReachable
 
-        bestItem.isHidden = phones.isEmpty
+        bestItem.isHidden = phones.count < 2
         bestItem.isEnabled = pick == nil && anyReachable
+        topSeparator.isHidden = messageItem.isHidden && bestItem.isHidden
         let hint = pick != nil ? "Asking your phones…" : likelyBest(phones, now: now)?.reason
         if #available(macOS 14.4, *) {
             bestItem.subtitle = hint
@@ -785,15 +854,21 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             guard let row = items[phone.address] else { continue }
             let state = states[phone.address] ?? PhoneState()
             let remaining = offTimerRemainingMs(phone.address, nowMs: nowMs)
-            row.header.attributedTitle = header(phone, state, timerMs: remaining, nowMs: nowMs)
-            row.header.setAccessibilityLabel(spokenSummary(phone, state, nowMs: nowMs))
+            let asOf = staleTimestamp(for: state)
+            row.header.attributedTitle = header(phone, state, timerMs: remaining, asOf: asOf,
+                                                nowMs: nowMs)
+            row.header.setAccessibilityLabel(spokenSummary(phone, state, timerMs: remaining,
+                                                           asOf: asOf, nowMs: nowMs))
             let reachable = courier.canReach(phone.address)
-            [row.wake, row.off, row.timer, row.ring].forEach { $0.isEnabled = reachable }
+            [row.wake, row.off, row.ring].forEach { $0.isEnabled = reachable }
+            row.timer.isEnabled = reachable || remaining != nil
+            row.presets.forEach { $0.isEnabled = reachable }
             row.timer.title = remaining.map { "Turns Off in " + OffTimer.short(remainingMs: $0) }
                 ?? "Turn Off In"
             row.cancelTimer.isEnabled = remaining != nil
             let link = store.link(for: phone.address)
-            row.linkInfo.title = PhoneText.link(link, nowMs: nowMs)
+            row.linkInfo.attributedTitle = MenuStyle.line(
+                [.text(MenuStyle.wrap(PhoneText.link(link, nowMs: nowMs), limit: 46))])
             row.testLink.isEnabled = link.isUsable
             row.sync.isEnabled = courier.bluetoothIsOn
         }
@@ -810,17 +885,24 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         renderStatusItem(phones, now: now)
     }
 
-    private func header(_ phone: Phone, _ state: PhoneState, timerMs: Int64?,
+    private func staleTimestamp(for state: PhoneState) -> String? {
+        guard let status = state.status, state.isStale else { return nil }
+        let dateStyle: DateFormatter.Style = Calendar.current.isDateInToday(status.updatedAt)
+            ? .none : .short
+        return DateFormatter.localizedString(from: status.updatedAt, dateStyle: dateStyle,
+                                             timeStyle: .short)
+    }
+
+    private func header(_ phone: Phone, _ state: PhoneState, timerMs: Int64?, asOf: String?,
                         nowMs: Int64) -> NSAttributedString {
         var lines: [NSAttributedString] = []
         if let status = state.status {
             let fresh = !state.isStale
-            let asOf = fresh ? nil : DateFormatter.localizedString(
-                from: status.updatedAt, dateStyle: .none, timeStyle: .short)
             if let vitals = MenuStyle.vitals(status, fresh: fresh, asOf: asOf) {
                 lines.append(vitals)
             }
             lines.append(MenuStyle.data(status, fresh: fresh, nowMs: nowMs))
+            if state.isChecking { lines.append(MenuStyle.line([.text("Checking…")])) }
         } else if state.isChecking {
             lines.append(MenuStyle.line([.text("Checking…")]))
         } else if state.note == nil {
@@ -839,11 +921,21 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     }
 
     /// The header's symbols say nothing to VoiceOver, so it gets the same facts in words.
-    private func spokenSummary(_ phone: Phone, _ state: PhoneState, nowMs: Int64) -> String {
+    private func spokenSummary(_ phone: Phone, _ state: PhoneState, timerMs: Int64?,
+                               asOf: String?, nowMs: Int64) -> String {
         var parts = [phone.name]
         if let badge = state.route.badge { parts.append("reached over " + badge) }
         if let status = state.status {
             parts.append(PhoneText.summary(status, fresh: !state.isStale, nowMs: nowMs))
+            if let asOf { parts.append("as of " + asOf) }
+        } else if state.isChecking {
+            parts.append("checking")
+        } else if state.note == nil {
+            parts.append("not checked yet")
+        }
+        if state.status != nil, state.isChecking { parts.append("checking") }
+        if let timerMs {
+            parts.append("hotspot turns off in " + OffTimer.short(remainingMs: timerMs))
         }
         if let note = state.note { parts.append(note) }
         return parts.joined(separator: ", ")
@@ -855,7 +947,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         menu.removeAllItems()
         menu.addItem(messageItem)
         menu.addItem(bestItem)
-        menu.addItem(.separator())
+        menu.addItem(topSeparator)
 
         for phone in phones {
             let header = NSMenuItem(title: phone.name, action: nil, keyEquivalent: "")

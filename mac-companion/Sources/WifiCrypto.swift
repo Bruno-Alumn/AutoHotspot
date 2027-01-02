@@ -129,7 +129,8 @@ enum WifiCrypto {
         func accept(id: String?, ts: Int64, nowMs: Int64) -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            guard let id, !id.isEmpty, WifiCrypto.isFresh(ts: ts, nowMs: nowMs) else { return false }
+            guard let id, !id.isEmpty, !id.contains("\n"), !id.contains("\r"),
+                  WifiCrypto.isFresh(ts: ts, nowMs: nowMs) else { return false }
             order.removeAll { key in
                 guard let until = seen[key], until < nowMs else { return false }
                 seen[key] = nil

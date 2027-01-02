@@ -2,6 +2,8 @@
 
 A menu-bar app for the phones you share a hotspot from. It shows each phone's remaining data, mobile signal and battery, wakes the best one with a single click, and turns hotspots off again, over Bluetooth when the phone is near and over an encrypted Wi-Fi or Tailscale link when it isn't.
 
+Download the universal `AutoHotspotBar-macos-v<version>.zip` from the [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest), unzip it, and move `AutoHotspotBar.app` to Applications. Or build from source:
+
 ```bash
 cd mac-companion
 ./build.sh
@@ -24,7 +26,7 @@ Each phone has a header with what it last reported:
 
 ```
 Galaxy S24 Ultra  [Bluetooth]
-▂▄▆█ 5G · 81% ⚡
+▂▄▆█ 5G · 81% (charging)
 42.4 GB left · 3.5 GB/day · 12 of 30 days left
 ```
 
@@ -35,16 +37,19 @@ Galaxy S24 Ultra  [Bluetooth]
 
 | Item | What it does |
 | --- | --- |
-| **Connect Best Phone** (⌘B) | Asks every phone at once and wakes the hotspot of the best one. The line under it (a tooltip before macOS 14.4) says which phone that would be right now, and why. |
+| **Connect Best Phone** (<kbd>⌘</kbd><kbd>B</kbd>) | Asks every phone at once and wakes the hotspot of the best one (shown when two or more phones are pinned). The line under it (a tooltip before macOS 14.4) says which phone that would be right now, and why. |
 | **Wake Hotspot** | Asks this phone to turn its hotspot on. |
 | **Turn Off Hotspot** | Turns it off again. |
-| **Turn Off In › 30 Minutes / 60 Minutes** | Turns the hotspot off after that time. The countdown shows in the phone's header and next to the menu-bar icon. **Cancel Timer** stops it. |
+| **Turn Off In › 30 Minutes / 60 Minutes** | Turns the hotspot off after that time. The countdown shows in the phone's header and next to the menu-bar icon. **Cancel Timer** stops it even if the link drops. |
 | **Ring Phone** | Rings the phone at full alarm volume for 15 seconds, even on silent, to find it in a bag or a couch. |
 | **Wi-Fi & Tailscale** | The link used when the phone is out of Bluetooth range: its state, **Set Address…**, **Test Link** and **Sync Over Bluetooth**. See below. |
-| **Refresh All** (⌘R) | Checks every phone now. |
+| **Refresh All** (<kbd>⌘</kbd><kbd>R</kbd>) | Checks every phone now. |
+| **Choose Paired Phones** | Pins or hides paired Bluetooth phones in the menu. Unticking a phone removes its key. |
 | **Show Best Phone in Menu Bar** | Puts the best phone's battery and remaining data next to the icon. Off at first. See below. |
 | **Launch at Login** | Opens AutoHotspot when you log in. Needs macOS 13 or later; on macOS 12 the item isn't there. |
 | **Check for Updates…** | Asks GitHub whether a newer version is out. See [Updates](#updates). |
+| **Check for Updates Automatically** | Checks GitHub once a day in the background. Off at first. |
+| **Quit AutoHotspot** (<kbd>⌘</kbd><kbd>Q</kbd>) | Closes the menu bar companion. |
 
 After a command, the menu-bar icon briefly shows a tick if the phone got the request or a warning if it didn't. Open the menu for details, such as a phone refusing to share because its battery or data is low.
 
@@ -104,7 +109,7 @@ Unticking a phone under **Choose Paired Phones**, or unpairing it in System Sett
 
 ## Updates
 
-**Check for Updates…** asks GitHub for the [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest) and compares it with the version you have. If a newer one is out, the menu gets a line such as **Update available (v2.2.0) — Download**, which fetches that release's `AutoHotspotBar-macos-v….zip` with your browser, or opens the release's page if it has no Mac download. Unpack the zip, quit AutoHotspot and put the new app in place of the old one.
+**Check for Updates…** asks GitHub for the [latest release](https://github.com/Bruno-Alumn/AutoHotspot/releases/latest) and compares it with the version you have. If a newer one is out, the menu gets a line such as **Download Update (v2.2.0)…**, which fetches that release's `AutoHotspotBar-macos-v….zip` with your browser, or opens the release's page if it has no Mac download. Unpack the zip, quit AutoHotspot and put the new app in place of the old one.
 
 **Check for Updates Automatically** is off at first. Turned on, the app asks once a day, and says nothing unless there is news: then the same line appears in the menu.
 
@@ -117,7 +122,7 @@ AutoHotspot keeps a single menu-bar item for as long as it runs, under a fixed n
 ## Good to know
 
 - **Wake Hotspot** asks the phone to turn its hotspot on. The Mac doesn't join the Wi-Fi for you, but macOS can do so if you have saved that network with auto-join on.
-- A phone with **Share calls & texts** or login codes on asks **Share calls, texts and codes with** this Mac after the first sync. Answer no: the Mac shows none of them, and the link works either way.
+- AutoHotspot for Android 2.1.1 and later recognises this Mac as client-only and skips the calls and texts approval prompt. On older Android versions with **Share calls & texts** or login codes on, answer no when asked: the Mac shows none of them, and the link works either way.
 - The default build is signed ad hoc, so after a rebuild macOS may ask for Bluetooth access again, and for your password before the app can read its keys from the keychain. To avoid both, build with your own certificate: `CODESIGN_IDENTITY="Apple Development: …" ./build.sh`.
 - Nothing leaves your devices: the app talks to your paired phones and, only when you check for updates or have turned on the daily check, to GitHub.
 - The app's icon is drawn by `Tools/MakeIcon.swift` when building, so the repository holds no image files for it.

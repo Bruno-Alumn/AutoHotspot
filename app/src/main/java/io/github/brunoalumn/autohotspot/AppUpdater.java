@@ -19,6 +19,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -80,7 +81,7 @@ final class AppUpdater {
 
     interface DownloadCallback {
         void onProgress(int percent);
-        void onReadyToInstall();
+        void onReadyToInstall(Intent installIntent);
         void onPermissionRequired();
         void onError(String message);
     }
@@ -131,8 +132,13 @@ final class AppUpdater {
             return;
         }
         Context app = activity.getApplicationContext();
+        if (!isTrustedReleaseUrl(release.downloadUrl)) {
+            main().post(() -> callback.onError("Untrusted update download link."));
+            return;
+        }
         NET.execute(() -> {
             HttpURLConnection conn = null;
+            File target = null;
             try {
                 File dir = new File(app.getCacheDir(), "updates");
                 if (!dir.exists() && !dir.mkdirs()) {
@@ -147,7 +153,7 @@ final class AppUpdater {
                 }
                 String safeName = release.assetName.replaceAll("[^A-Za-z0-9._-]", "_");
                 if (!safeName.endsWith(".apk")) safeName = "AutoHotspot-update.apk";
-                File target = new File(dir, safeName);
+                target = new File(dir, safeName);
 
                 conn = openFollowingRedirects(release.downloadUrl, "application/octet-stream");
                 int code = conn.getResponseCode();
@@ -175,22 +181,21 @@ final class AppUpdater {
                     }
                     out.flush();
                 }
+                if (downloaded <= 0L || (total > 0L && downloaded != total)) {
+                    throw new IOException("Incomplete download (" + downloaded + "/" + total + ")");
+                }
 
                 Uri apkUri = FileProvider.getUriForFile(
                         app, app.getPackageName() + ".fileprovider", target);
                 Intent install = new Intent(Intent.ACTION_VIEW);
                 install.setDataAndType(apkUri, "application/vnd.android.package-archive");
                 install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                main().post(() -> {
-                    callback.onReadyToInstall();
-                    try {
-                        app.startActivity(install);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "Installer launch failed", t);
-                        callback.onError("Downloaded update, but couldn't open the installer.");
-                    }
-                });
+                main().post(() -> callback.onReadyToInstall(install));
             } catch (Exception e) {
+                if (target != null && target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
                 Log.w(TAG, "Update download failed", e);
                 main().post(() -> callback.onError("Download failed — try again when online."));
             } finally {
@@ -199,16 +204,38 @@ final class AppUpdater {
         });
     }
 
+    /** True only for https://github.com/Bruno-Alumn/AutoHotspot/releases[/*] without traversal. */
+    static boolean isTrustedReleaseUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (!"github.com".equalsIgnoreCase(uri.getHost())) return false;
+            if (uri.getUserInfo() != null || uri.getPort() != -1) return false;
+            String path = uri.getPath();
+            if (path == null) return false;
+            for (String segment : path.split("/")) {
+                if ("..".equals(segment)) return false;
+            }
+            String lower = path.toLowerCase(Locale.ROOT);
+            String allowed = "/" + REPO.toLowerCase(Locale.ROOT) + "/releases";
+            return lower.equals(allowed) || lower.startsWith(allowed + "/");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     static ReleaseInfo parseLatestRelease(String rawJson) {
         if (rawJson == null || rawJson.trim().isEmpty()) return null;
         try {
             JSONObject obj = new JSONObject(rawJson);
-            if (obj.optBoolean("draft", false)) return null;
+            if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
             String tag = obj.optString("tag_name", "").trim();
             if (tag.isEmpty()) return null;
             String version = normalizeVersion(tag);
             String notes = obj.optString("body", "").trim();
-            String htmlUrl = obj.optString("html_url", RELEASES_PAGE).trim();
+            String rawHtmlUrl = obj.optString("html_url", RELEASES_PAGE).trim();
+            String htmlUrl = isTrustedReleaseUrl(rawHtmlUrl) ? rawHtmlUrl : RELEASES_PAGE;
 
             JSONArray assets = obj.optJSONArray("assets");
             if (assets == null) return null;
@@ -217,7 +244,7 @@ final class AppUpdater {
                 if (asset == null) continue;
                 String name = asset.optString("name", "").trim();
                 String url = asset.optString("browser_download_url", "").trim();
-                if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && url.startsWith("https://")) {
+                if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && isTrustedReleaseUrl(url)) {
                     return new ReleaseInfo(tag, version, name, url, notes, htmlUrl);
                 }
             }

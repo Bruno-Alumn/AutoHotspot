@@ -15,12 +15,13 @@ final class PlanDialogs {
         TextInputLayout gb = a.numberField("GB left", PeerUiModel.trimZero(now.remainingGb),
                 "Copy it from your carrier's app. Your renewal date stays the same.", true);
         form.addView(gb, a.kit.fullWidth(4));
-        a.showValidated(new MaterialAlertDialogBuilder(a)
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(a)
                 .setTitle("Sync GB left")
                 .setView(a.scrolling(form))
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Sync", null)
-                .create(), () -> {
+                .create();
+        a.showValidated(dialog, () -> {
             double value = UiKit.parseDecimal(KitActivity.fieldText(gb));
             gb.setError(remainingError(value));
             if (KitActivity.focusFirstError(gb)) return false;
@@ -28,7 +29,8 @@ final class PlanDialogs {
             onSaved.run();
             return true;
         });
-        gb.getEditText().selectAll();
+        a.submitOnDone(dialog, gb, true);
+        if (gb.getEditText() != null) gb.getEditText().selectAll();
     }
 
     static void showEdit(KitActivity a, Runnable onSaved) {
@@ -60,7 +62,8 @@ final class PlanDialogs {
         if (existing) {
             builder.setNeutralButton("Stop tracking", (d, w) -> confirmStop(a, onSaved));
         }
-        a.showValidated(builder.create(), () -> {
+        androidx.appcompat.app.AlertDialog editDialog = builder.create();
+        a.showValidated(editDialog, () -> {
             double totalGb = UiKit.parseDecimal(KitActivity.fieldText(total));
             double leftGb = UiKit.parseDecimal(KitActivity.fieldText(left));
             double cycleDays = UiKit.parseDecimal(KitActivity.fieldText(cycle));
@@ -85,6 +88,7 @@ final class PlanDialogs {
             a.showFeedback("Data plan saved", false);
             return true;
         });
+        a.submitOnDone(editDialog, cycle, false);
     }
 
     static void confirmStop(KitActivity a, Runnable onSaved) {

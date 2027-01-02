@@ -124,7 +124,7 @@ struct AppUpdate: Equatable {
     let isDirectDownload: Bool
 
     /// The line in the menu.
-    var menuTitle: String { "Update available (v\(version)) — Download" }
+    var menuTitle: String { "Download Update (v\(version))…" }
 }
 
 enum UpdateOutcome: Equatable {

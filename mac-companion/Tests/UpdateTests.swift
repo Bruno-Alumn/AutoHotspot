@@ -168,7 +168,7 @@ func updateTests() {
         expectEqual(update.downloadURL.absoluteString,
                     "\(base)/download/v2.0.0/AutoHotspotBar-macos-v2.0.0.zip")
         expectEqual(update.pageURL.absoluteString, "\(base)/tag/v2.0.0")
-        expectEqual(update.menuTitle, "Update available (v2.0.0) — Download")
+        expectEqual(update.menuTitle, "Download Update (v2.0.0)…")
     }
 
     test("says up to date for the same or an older release") {
@@ -241,5 +241,29 @@ func updateTests() {
         expect(UpdateCheck.isDue(lastCheck: now.addingTimeInterval(-30 * 24 * 3600), now: now))
         // The clock was set back since the last look.
         expect(UpdateCheck.isDue(lastCheck: now.addingTimeInterval(3600), now: now))
+    }
+
+    test("restores a saved update across launches and clears it once caught up") {
+        withFreshDefaults { defaults in
+            defaults.set("2.3.0", forKey: "updateFoundVersion")
+            defaults.set("\(base)/download/v2.3.0/AutoHotspotBar-macos-v2.3.0.zip",
+                         forKey: "updateFoundDownload")
+            defaults.set("\(base)/tag/v2.3.0", forKey: "updateFoundPage")
+
+            let older = UpdateChecker(current: SemVer(2, 1, 1), defaults: defaults)
+            expectEqual(older.available?.version, SemVer(2, 3, 0))
+            expect(older.available?.isDirectDownload == true)
+            expect(!older.checksAutomatically)
+
+            let caughtUp = UpdateChecker(current: SemVer(2, 3, 0), defaults: defaults)
+            expectNil(caughtUp.available)
+
+            // Untrusted persisted download URL is ignored and falls back to the trusted page URL.
+            defaults.set("https://evil.example/AutoHotspotBar-macos-v2.3.0.zip",
+                         forKey: "updateFoundDownload")
+            let guarded = UpdateChecker(current: SemVer(2, 1, 1), defaults: defaults)
+            expect(guarded.available?.isDirectDownload == false)
+            expectEqual(guarded.available?.downloadURL.absoluteString, "\(base)/tag/v2.3.0")
+        }
     }
 }

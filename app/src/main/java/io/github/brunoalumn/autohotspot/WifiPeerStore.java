@@ -29,6 +29,8 @@ final class WifiPeerStore {
 
     private static final String PREFS = "autohotspot_wifi";
     private static final String KEY_LINKS = "links_json";
+    /** Saved-peer explicit relay denials that must survive Bluetooth unpair/link removal. */
+    private static final String KEY_PAUSED_MACS = "relay_paused_macs";
     private static final Pattern IPV4 = Pattern.compile("[0-9]{1,3}(?:\\.[0-9]{1,3}){3}");
     private static final Pattern HOST_NAME = Pattern.compile(
             "[A-Za-z0-9](?:[A-Za-z0-9_-]{0,62})(?:\\.[A-Za-z0-9_-]{1,63})*\\.?");
@@ -53,6 +55,8 @@ final class WifiPeerStore {
         boolean relayPaused;
         /** The user agreed to share with this phone. One they added here needs no second yes. */
         boolean relayApproved;
+        /** True for client-only companions (e.g. macOS menu bar) that accept no call/SMS/OTP push. */
+        boolean clientOnly;
 
         Link(String mac) {
             this.mac = normalizeMac(mac);
@@ -103,9 +107,15 @@ final class WifiPeerStore {
         final String tailscaleIp;
         final String lanIp;
         final int port;
+        final boolean clientOnly;
 
         SyncMessage(String key, String mac, String peerMac, String name, String tailscaleIp,
                     String lanIp, int port) {
+            this(key, mac, peerMac, name, tailscaleIp, lanIp, port, false);
+        }
+
+        SyncMessage(String key, String mac, String peerMac, String name, String tailscaleIp,
+                    String lanIp, int port, boolean clientOnly) {
             this.key = key;
             this.mac = normalizeMac(mac);
             this.peerMac = normalizeMac(peerMac);
@@ -113,6 +123,7 @@ final class WifiPeerStore {
             this.tailscaleIp = isTailscaleIp(tailscaleIp) ? tailscaleIp : "";
             this.lanIp = isPrivateLanIp(lanIp) ? lanIp : "";
             this.port = port > 0 && port <= 65535 ? port : WifiPeerTransport.PORT;
+            this.clientOnly = clientOnly;
         }
     }
 
@@ -153,6 +164,20 @@ final class WifiPeerStore {
         return link;
     }
 
+    /** Changes one phone's link only if it already exists; atomic under the class lock. */
+    static synchronized boolean updateIfPresent(Context context, String mac, Consumer<Link> change) {
+        List<Link> links = loadLinks(context);
+        String wanted = normalizeMac(mac);
+        for (Link l : links) {
+            if (l.mac.equals(wanted)) {
+                change.accept(l);
+                save(context, links);
+                return true;
+            }
+        }
+        return false;
+    }
+
     static synchronized void remove(Context context, String mac) {
         List<Link> links = loadLinks(context);
         String wanted = normalizeMac(mac);
@@ -184,6 +209,7 @@ final class WifiPeerStore {
                 link.sentAddresses = o.optString("sent", "");
                 link.relayPaused = o.optBoolean("paused", false);
                 link.relayApproved = o.optBoolean("approved", false);
+                link.clientOnly = o.optBoolean("clientOnly", false);
                 out.add(link);
             }
         } catch (JSONException ignored) {
@@ -208,7 +234,8 @@ final class WifiPeerStore {
                         .put("syncedAt", l.syncedAtMs)
                         .put("sent", l.sentAddresses)
                         .put("paused", l.relayPaused)
-                        .put("approved", l.relayApproved));
+                        .put("approved", l.relayApproved)
+                        .put("clientOnly", l.clientOnly));
             } catch (JSONException ignored) {}
         }
         return arr.toString();
@@ -235,9 +262,14 @@ final class WifiPeerStore {
         for (HotspotPeerStore.Peer peer : HotspotPeerStore.loadPeers(context)) {
             macs.add(normalizeMac(peer.btAddress));
         }
+        Set<String> paused = pausedMacs(context);
+        macs.removeAll(paused);
         for (Link link : loadLinks(context)) {
-            if (link.relayPaused) macs.remove(link.mac);
-            else if (link.relayApproved) macs.add(link.mac);
+            if (link.relayPaused || link.clientOnly || paused.contains(link.mac)) {
+                macs.remove(link.mac);
+            } else if (link.relayApproved) {
+                macs.add(link.mac);
+            }
         }
         return new ArrayList<>(macs);
     }
@@ -249,15 +281,24 @@ final class WifiPeerStore {
     /** Synced phones the user hasn't said yes or no to. */
     static List<Link> awaitingApproval(Context context) {
         List<String> allowed = relayTargets(context);
+        Set<String> paused = pausedMacs(context);
         List<Link> out = new ArrayList<>();
         for (Link link : loadLinks(context)) {
-            if (link.isSynced() && !link.relayPaused && !allowed.contains(link.mac)) out.add(link);
+            if (link.isSynced() && !link.clientOnly && !link.relayPaused
+                    && !paused.contains(link.mac) && !allowed.contains(link.mac)) {
+                out.add(link);
+            }
         }
         return out;
     }
 
-    static void setRelayAllowed(Context context, String mac, boolean allowed) {
-        update(context, mac, l -> {
+    static synchronized void setRelayAllowed(Context context, String mac, boolean allowed) {
+        String wanted = normalizeMac(mac);
+        Set<String> paused = pausedMacs(context);
+        if (allowed) paused.remove(wanted);
+        else if (!wanted.isEmpty()) paused.add(wanted);
+        prefs(context).edit().putStringSet(KEY_PAUSED_MACS, paused).apply();
+        update(context, wanted, l -> {
             l.relayApproved = allowed;
             l.relayPaused = !allowed;
         });
@@ -270,8 +311,22 @@ final class WifiPeerStore {
     }
 
     static boolean isRelayPaused(Context context, String mac) {
-        Link link = find(context, mac);
+        String wanted = normalizeMac(mac);
+        if (pausedMacs(context).contains(wanted)) return true;
+        Link link = find(context, wanted);
         return link != null && link.relayPaused;
+    }
+
+    private static synchronized Set<String> pausedMacs(Context context) {
+        Set<String> saved = prefs(context).getStringSet(KEY_PAUSED_MACS, null);
+        Set<String> out = new LinkedHashSet<>();
+        if (saved != null) {
+            for (String m : saved) {
+                String n = normalizeMac(m);
+                if (!n.isEmpty()) out.add(n);
+            }
+        }
+        return out;
     }
 
     /** The name the user gave the phone, else its own. */
@@ -394,22 +449,26 @@ final class WifiPeerStore {
     }
 
     /** Remembers where an authenticated frame really came from; addresses change all the time. */
-    static void noteAddress(Context context, String mac, String remoteIp) {
+    static synchronized void noteAddress(Context context, String mac, String remoteIp) {
         boolean tailscale = isTailscaleIp(remoteIp);
         if (!tailscale && !isPrivateLanIp(remoteIp)) return;
-        Link link = find(context, mac);
-        if (link == null || remoteIp.equals(tailscale ? link.tailscaleIp : link.lanIp)) return;
-        update(context, mac, l -> {
+        List<Link> links = loadLinks(context);
+        String wanted = normalizeMac(mac);
+        for (Link l : links) {
+            if (!l.mac.equals(wanted)) continue;
+            if (remoteIp.equals(tailscale ? l.tailscaleIp : l.lanIp)) return;
             if (tailscale) l.tailscaleIp = remoteIp;
             else l.lanIp = remoteIp;
-        });
+            save(context, links);
+            return;
+        }
     }
 
     // ── Exchange over Bluetooth ──
 
     static String formatSync(SyncMessage m) {
         try {
-            return CMD_WIFI_SYNC_PREFIX + new JSONObject()
+            JSONObject obj = new JSONObject()
                     .put("key", m.key)
                     .put("mac", m.mac)
                     .put("peerMac", m.peerMac)
@@ -417,6 +476,8 @@ final class WifiPeerStore {
                     .put("tailscaleIp", m.tailscaleIp)
                     .put("lanIp", m.lanIp)
                     .put("port", m.port);
+            if (m.clientOnly) obj.put("clientOnly", true);
+            return CMD_WIFI_SYNC_PREFIX + obj;
         } catch (JSONException e) {
             return "";
         }
@@ -429,7 +490,7 @@ final class WifiPeerStore {
         return new SyncMessage(o.optString("key").trim(), o.optString("mac", ""),
                 o.optString("peerMac", ""), o.optString("name", ""),
                 o.optString("tailscaleIp", ""), o.optString("lanIp", ""),
-                o.optInt("port", WifiPeerTransport.PORT));
+                o.optInt("port", WifiPeerTransport.PORT), o.optBoolean("clientOnly", false));
     }
 
     /**
@@ -461,10 +522,9 @@ final class WifiPeerStore {
     static boolean finishSync(Context context, String peerMac, String reply, Addresses local,
                               long nowMs) {
         SyncMessage m = parseSync(reply);
-        // Removed while the answer was on its way: don't bring it back.
-        if (m == null || find(context, peerMac) == null) return false;
-        apply(context, peerMac, m, local, nowMs);
-        return true;
+        if (m == null) return false;
+        // Atomic check-and-update: if removed while the answer was on its way, don't resurrect it.
+        return updateIfPresent(context, peerMac, l -> applyFields(l, m, local, nowMs));
     }
 
     private static SyncMessage message(Link link, String localName, Addresses local) {
@@ -475,17 +535,20 @@ final class WifiPeerStore {
     /** The bonded address is the identity; what the message says about itself is only a hint. */
     private static Link apply(Context context, String peerMac, SyncMessage m, Addresses local,
                               long nowMs) {
-        return update(context, peerMac, l -> {
-            l.key = agreeOnKey(l.key, m.key);
-            if (!m.peerMac.isEmpty()) l.selfMac = m.peerMac;
-            if (!m.name.isEmpty()) l.name = m.name;
-            // An empty address means "not connected right now", so the last one is still the best.
-            if (!m.tailscaleIp.isEmpty()) l.tailscaleIp = m.tailscaleIp;
-            if (!m.lanIp.isEmpty()) l.lanIp = m.lanIp;
-            l.port = m.port;
-            l.syncedAtMs = nowMs;
-            l.sentAddresses = local.signature();
-        });
+        return update(context, peerMac, l -> applyFields(l, m, local, nowMs));
+    }
+
+    private static void applyFields(Link l, SyncMessage m, Addresses local, long nowMs) {
+        l.key = agreeOnKey(l.key, m.key);
+        if (!m.peerMac.isEmpty()) l.selfMac = m.peerMac;
+        if (!m.name.isEmpty()) l.name = m.name;
+        // An empty address means "not connected right now", so the last one is still the best.
+        if (!m.tailscaleIp.isEmpty()) l.tailscaleIp = m.tailscaleIp;
+        if (!m.lanIp.isEmpty()) l.lanIp = m.lanIp;
+        l.port = m.port;
+        l.clientOnly = m.clientOnly;
+        l.syncedAtMs = nowMs;
+        l.sentAddresses = local.signature();
     }
 
     private static SharedPreferences prefs(Context context) {

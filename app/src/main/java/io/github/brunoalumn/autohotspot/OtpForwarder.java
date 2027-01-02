@@ -50,6 +50,12 @@ final class OtpForwarder {
         return prefs(context).getBoolean(KEY_ENABLED, false);
     }
 
+    /** Receiver-only devices display incoming codes from other phones without forwarding their own. */
+    static boolean sharesFromThisPhone(Context context) {
+        return isOtpForwardEnabled(context)
+                && !HotspotPeerStore.ROLE_CLIENT.equals(HotspotPeerStore.getDeviceRole(context));
+    }
+
     static void setOtpForwardEnabled(Context context, boolean enabled) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply();
     }
@@ -278,7 +284,7 @@ final class OtpForwarder {
     static void forwardToSavedPeers(Context context, OtpPayload otp, Runnable onDone) {
         Context app = context.getApplicationContext();
         String line = formatOtpCommand(otp, WifiCrypto.newId());
-        if (line.isEmpty() || !isOtpForwardEnabled(app)) {
+        if (line.isEmpty() || !sharesFromThisPhone(app)) {
             if (onDone != null) onDone.run();
             return;
         }

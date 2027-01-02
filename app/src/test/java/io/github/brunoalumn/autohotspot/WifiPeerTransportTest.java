@@ -288,10 +288,12 @@ public final class WifiPeerTransportTest {
     public void aTestCannotBeUsedToGetAnythingElseDone() throws Exception {
         long now = System.currentTimeMillis();
         long old = now - WifiCrypto.MAX_SKEW_MS - 5_000L;
-        // Old and marked as a test: told about the clock, and the command is not run.
-        Envelope out = WifiCrypto.open(KEY, raw(WifiCrypto.seal(KEY, new Envelope(
-                WifiPeerTransport.TEST_ID_PREFIX + "1", old, OPPO, "", "HOTSPOT_ON"))));
+        // Old and marked as a test: told about the clock once, and the command is not run.
+        String staleTest = WifiCrypto.seal(KEY, new Envelope(
+                WifiPeerTransport.TEST_ID_PREFIX + "1", old, OPPO, "", "HOTSPOT_ON"));
+        Envelope out = WifiCrypto.open(KEY, raw(staleTest));
         assertEquals(WifiPeerTransport.ERR_CLOCK_SKEW, out.payload);
+        assertNull("replaying a stale test frame must not act as an online oracle", raw(staleTest));
         assertTrue(handled.isEmpty());
         // A stranger's key, or the wrong sender, gets nothing even when marked as a test.
         assertNull(raw(WifiCrypto.seal(WifiCrypto.newKey(), new Envelope(

@@ -17,6 +17,8 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  */
 final class SmartHostPicker {
     static final long GATHER_WINDOW_MS = 3_500L;
+    /** A fresh Bluetooth answer within this window is reused without re-polling. */
+    static final long PICK_REUSE_MS = 10_000L;
     static final int LOW_BATTERY_PCT = 20;
 
     // Each tier outweighs everything below it: reachable, then enough data, then enough battery,
@@ -226,7 +228,18 @@ final class SmartHostPicker {
                 for (int i = 0; i < n; i++) {
                     int slot = i;
                     HotspotPeerStore.Peer peer = peers.get(i);
-                    HotspotClient.queryStatus(app, peer, (status, live) -> {
+                    HotspotProtocol.HostStatus cached =
+                            HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
+                    if (cached != null && cached.updatedAtMs > 0L
+                            && startedAt - cached.updatedAtMs >= 0L
+                            && startedAt - cached.updatedAtMs < PICK_REUSE_MS
+                            && HotspotClient.routeOf(peer.btAddress)
+                                    == PeerRelayClient.Route.BLUETOOTH) {
+                        answers.set(slot, new Candidate(peer, cached, true));
+                        pending.countDown();
+                        continue;
+                    }
+                    HotspotClient.queryStatusForPick(app, peer, GATHER_WINDOW_MS, (status, live) -> {
                         // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely
                         // out of range too: it ranks with the phones that didn't answer.
                         answers.set(slot, new Candidate(peer, status,
@@ -249,8 +262,9 @@ final class SmartHostPicker {
                                 HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
                         // Our check may be queued behind another one that this phone just answered.
                         c = new Candidate(peer, cached,
-                                cached != null && cached.updatedAtMs >= startedAt
-                                        && !HotspotClient.routeOf(peer.btAddress).isWifi());
+                                cached != null && startedAt - cached.updatedAtMs < PICK_REUSE_MS
+                                        && HotspotClient.routeOf(peer.btAddress)
+                                                == PeerRelayClient.Route.BLUETOOTH);
                     }
                     candidates.add(c);
                 }

@@ -160,6 +160,8 @@ func cryptoTests() {
         expect(!guardian.accept(id: "d", ts: now + 120_001, nowMs: now))
         expect(!guardian.accept(id: "", ts: now, nowMs: now))
         expect(!guardian.accept(id: nil, ts: now, nowMs: now))
+        expect(!guardian.accept(id: "bad\nid", ts: now, nowMs: now))
+        expect(!guardian.accept(id: "bad\rid", ts: now, nowMs: now))
         expect(WifiCrypto.isFresh(ts: now, nowMs: now))
         expect(!WifiCrypto.isFresh(ts: now - 120_001, nowMs: now))
     }

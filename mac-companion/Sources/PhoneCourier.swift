@@ -206,7 +206,9 @@ final class PhoneCourier {
         noteAddress(exchange.address, reply.remoteIp)
         let delivery = Delivery(reply: reply.payload,
                                 route: NetAddress.isPrivateLanIp(reply.remoteIp) ? .lan : .tailscale)
-        if exchange.bluetoothOpen {
+        // Only hold proximity-sensitive STATUS replies while Bluetooth finishes; state-changing
+        // commands (wake, turn-off, ring) settle immediately so Bluetooth never runs them twice.
+        if exchange.bluetoothOpen, exchange.line == HotspotCommand.status.rawValue {
             exchange.held = delivery
             deliverHeldAnswerInTime(exchange)
         } else {

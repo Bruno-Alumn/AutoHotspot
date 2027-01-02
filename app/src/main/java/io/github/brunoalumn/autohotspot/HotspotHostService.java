@@ -84,7 +84,14 @@ public final class HotspotHostService extends Service {
                 || CallRelayManager.isRelayEnabled(context);
     }
 
+    static boolean hasBluetoothConnect(Context context) {
+        return context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     static void start(Context context) {
+        // API 34+ requires BLUETOOTH_CONNECT for connectedDevice foreground services.
+        if (!hasBluetoothConnect(context)) return;
         PENDING_STARTS.incrementAndGet();
         try {
             context.startForegroundService(new Intent(context, HotspotHostService.class));
@@ -163,6 +170,7 @@ public final class HotspotHostService extends Service {
                 .setContentIntent(openApp)
                 .setOngoing(true)
                 .build();
+        boolean inForeground = false;
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIF_SERVICE_ID, fg,
@@ -170,12 +178,19 @@ public final class HotspotHostService extends Service {
             } else {
                 startForeground(NOTIF_SERVICE_ID, fg);
             }
+            inForeground = true;
         } catch (RuntimeException e) {
             // Android refuses this when it restarts the service by itself while the app is in the
-            // background. Listening for as long as Android allows beats ending the app.
+            // background or when BLUETOOTH_CONNECT was revoked.
             Log.w(TAG, "Not in the foreground: " + e.getClass().getSimpleName());
         }
         int remainingStarts = PENDING_STARTS.updateAndGet(n -> Math.max(0, n - 1));
+        if (!inForeground && intent != null) {
+            // An explicit startForegroundService() that failed startForeground() cannot stay
+            // START_STICKY without risking repeated ForegroundServiceDidNotStartInTime crashes.
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!wanted && remainingStarts == 0) {
             // Switched off while this start was on its way. Only now may the service stop: Android
             // ends the app if a service it was asked to bring to the foreground never gets there.

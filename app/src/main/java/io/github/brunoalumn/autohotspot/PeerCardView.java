@@ -102,12 +102,14 @@ final class PeerCardView extends LinearLayout {
 
         battery = kit.row();
         netType = kit.number("", 12f, R.color.on_surface_variant, UiKit.MEDIUM);
+        netType.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         battery.addView(netType, kit.wrap(0));
         signalBars = new SignalBarsView(kit.ctx);
         battery.addView(signalBars, kit.wrap(4));
         batteryIcon = kit.icon(R.drawable.ic_battery, R.color.on_surface_variant);
         battery.addView(batteryIcon, kit.square(16, 6));
         batteryText = kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM);
+        batteryText.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         battery.addView(batteryText, kit.wrap(3));
         battery.setScreenReaderFocusable(true);
         top.addView(battery, kit.wrap(8));
@@ -116,26 +118,27 @@ final class PeerCardView extends LinearLayout {
         top.addView(more, kit.square(48, 0));
         addView(top, kit.fullWidth(0));
 
+        boolean narrowCard = kit.compact || kit.largeText || kit.widthDp < 380 || kit.wide;
         LinearLayout statusRow = kit.row();
         dot = new LiveDotView(kit.ctx);
         LayoutParams dotLp = kit.wrap(0);
         dotLp.setMarginStart(-kit.dp(4)); // The dot is centred in a 16dp box; align it to the name.
         statusRow.addView(dot, dotLp);
         status = UiKit.singleLine(kit.number("", 13f, R.color.on_surface_variant, UiKit.MEDIUM));
-        statusRow.addView(status, kit.wrap(2));
+        statusRow.addView(status, narrowCard ? kit.weighted(1f, 2) : kit.wrap(2));
         // Quieter than the warning beside it: how the phone was reached is only good to know.
         routeChip = kit.chip("", R.color.on_surface_variant, R.color.surface_high);
         routeChip.setVisibility(GONE);
         if (!kit.largeText) statusRow.addView(routeChip, kit.wrap(8));
         chip = kit.chip("", R.color.warning, R.color.warning_container);
-        if (!kit.largeText) statusRow.addView(chip, kit.wrap(8));
+        if (!narrowCard) statusRow.addView(chip, kit.wrap(8));
         addInset(statusRow, -8); // Closes the slack the 48dp header leaves under the name.
-        if (kit.largeText) {
+        if (narrowCard) {
             addInset(chip, 4);
             chip.getLayoutParams().width = LayoutParams.WRAP_CONTENT;
         }
 
-        boolean stackMeta = kit.compact || kit.largeText;
+        boolean stackMeta = kit.compact || kit.largeText || kit.wide;
         dataRow = kit.baselineRow();
         gb = kit.hero(kit.compact ? 32f : 40f, -0.02f);
         dataRow.addView(gb, kit.wrap(0));
@@ -386,7 +389,7 @@ final class PeerCardView extends LinearLayout {
         boolean hasSignal = hasBars || !m.netType.isEmpty();
         boolean hasBattery = !m.batteryText.isEmpty();
         battery.setVisibility(hasSignal || hasBattery ? VISIBLE : GONE);
-        UiKit.setTextOrGone(netType, kit.compact ? "" : m.netType);
+        UiKit.setTextOrGone(netType, (kit.compact || kit.wide) ? "" : m.netType);
         signalBars.setVisibility(hasBars ? VISIBLE : GONE);
         signalBars.setBars(m.signalBars);
         batteryIcon.setVisibility(hasBattery ? VISIBLE : GONE);

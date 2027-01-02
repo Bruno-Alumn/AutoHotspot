@@ -20,7 +20,16 @@ import java.util.concurrent.Executors;
 final class HotspotClient {
     private static final String TAG = "AutoHotspotClient";
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
-    private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(3);
+    private static final ExecutorService STATUS_POOL = Executors.newFixedThreadPool(6, r -> {
+        Thread t = new Thread(r, "AutoHotspot-status");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final ExecutorService PICK_POOL = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "AutoHotspot-pick");
+        t.setDaemon(true);
+        return t;
+    });
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
     interface Callback {
@@ -41,9 +50,20 @@ final class HotspotClient {
     }
 
     static void queryStatus(Context context, HotspotPeerStore.Peer peer, StatusCallback callback) {
+        queryStatus(context, peer, PeerRelayClient.COMMAND_BUDGET_MS, STATUS_POOL, callback);
+    }
+
+    /** Bounded, dedicated-pool poll for latency-sensitive Smart Pick so background polls can't starve it. */
+    static void queryStatusForPick(Context context, HotspotPeerStore.Peer peer, long budgetMs,
+                                   StatusCallback callback) {
+        queryStatus(context, peer, budgetMs, PICK_POOL, callback);
+    }
+
+    private static void queryStatus(Context context, HotspotPeerStore.Peer peer, long budgetMs,
+                                    ExecutorService pool, StatusCallback callback) {
         Context app = context.getApplicationContext();
-        STATUS_POOL.execute(() -> {
-            PeerRelayClient.Result r = exchange(app, peer, HotspotProtocol.CMD_STATUS);
+        pool.execute(() -> {
+            PeerRelayClient.Result r = exchange(app, peer, HotspotProtocol.CMD_STATUS, budgetMs);
             HotspotProtocol.HostStatus parsed =
                     HotspotProtocol.parseStatusResponse(r.reply, System.currentTimeMillis());
             if (parsed != null) {
@@ -57,8 +77,13 @@ final class HotspotClient {
 
     private static PeerRelayClient.Result exchange(Context app, HotspotPeerStore.Peer peer,
                                                    String command) {
+        return exchange(app, peer, command, PeerRelayClient.COMMAND_BUDGET_MS);
+    }
+
+    private static PeerRelayClient.Result exchange(Context app, HotspotPeerStore.Peer peer,
+                                                   String command, long budgetMs) {
         PeerRelayClient.Result r = PeerRelayClient.exchange(app, peer.btAddress, command, false,
-                PeerRelayClient.COMMAND_BUDGET_MS);
+                budgetMs);
         ROUTES.put(WifiPeerStore.normalizeMac(peer.btAddress), r.route);
         return r;
     }

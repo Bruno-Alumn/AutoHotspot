@@ -273,6 +273,10 @@ final class CallRelayManager {
     private static final List<Runnable> SPEAKER_TASKS = new ArrayList<>();
     private static Handler mainHandler;
     private static Runnable ringWithoutNumber;
+    /** True while waiting up to NUMBER_WAIT_MS for Android's second RINGING broadcast. */
+    private static boolean pendingRing;
+    /** Highest CallLog _ID seen when the current ring started, or -1 if unread. */
+    private static volatile long ringBaselineCallLogId = -1L;
     private static boolean speakerForced;
     private static long rangAtMs;
 
@@ -295,20 +299,35 @@ final class CallRelayManager {
             ringWithoutNumber = null;
         }
         if (TelephonyManager.EXTRA_STATE_RINGING.equals(state)) {
-            if (!TRACKER.isRinging()) rangAtMs = System.currentTimeMillis();
+            if (!TRACKER.isRinging() && !pendingRing) {
+                rangAtMs = System.currentTimeMillis();
+                ringBaselineCallLogId = -1L;
+                PeerRelayClient.execute(() -> ringBaselineCallLogId = latestCallLogId(app));
+            }
             boolean numberFollows = number == null
                     && granted(app, Manifest.permission.READ_CALL_LOG);
             if (numberFollows && !TRACKER.isRinging()) {
-                ringWithoutNumber = () -> pushRing(app, "", null);
+                pendingRing = true;
+                ringWithoutNumber = () -> {
+                    pendingRing = false;
+                    pushRing(app, "", null);
+                };
                 main().postDelayed(ringWithoutNumber, NUMBER_WAIT_MS);
                 if (onDone != null) onDone.run();
             } else {
+                pendingRing = false;
                 pushRing(app, number, onDone);
             }
             return;
         }
         boolean answered = TelephonyManager.EXTRA_STATE_OFFHOOK.equals(state);
         if (!answered) releaseSpeaker(app);
+        if (pendingRing) {
+            pendingRing = false;
+            // Caller hung up (or answered) within NUMBER_WAIT_MS before the second RINGING
+            // broadcast arrived; synthesize a ring id so a short missed call is still relayed.
+            TRACKER.ring("", WifiCrypto.newId());
+        }
         CallEvent end = TRACKER.end(answered, System.currentTimeMillis());
         if (end == null) {
             if (onDone != null) onDone.run();
@@ -316,12 +335,14 @@ final class CallRelayManager {
         }
         boolean unsure = TRACKER.isUnsure();
         long since = rangAtMs - LOG_MARGIN_MS;
+        long baselineId = ringBaselineCallLogId;
         // Looking at the log comes on top of the budget that broadcast() keeps to.
         Runnable done = PeerRelayClient.once(onDone);
         if (onDone != null) main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
         PeerRelayClient.execute(() -> {
             try {
-                boolean missed = unsure ? wasMissed(app, since, end.missed) : end.missed;
+                boolean missed = unsure
+                        ? wasMissed(app, since, baselineId, end.num, end.missed) : end.missed;
                 CallEvent told = new CallEvent(end.id, missed, end.num, "", "", "", end.ts);
                 PeerRelayClient.broadcast(app, formatEnd(describe(app, told)), done);
             } catch (RuntimeException e) {
@@ -331,12 +352,30 @@ final class CallRelayManager {
         });
     }
 
+    private static long latestCallLogId(Context app) {
+        if (!granted(app, Manifest.permission.READ_CALL_LOG)) return -1L;
+        try (Cursor c = app.getContentResolver().query(CallLog.Calls.CONTENT_URI,
+                new String[] {CallLog.Calls._ID}, null, null, CallLog.Calls._ID + " DESC")) {
+            return c != null && c.moveToFirst() ? c.getLong(0) : 0L;
+        } catch (RuntimeException e) {
+            return -1L;
+        }
+    }
+
     /**
      * Android's phone states don't tell a missed call from a rejected one, but the kind of the
      * newest call log entry does. It is written moments after the call. Reads nothing else.
      */
-    private static boolean wasMissed(Context app, long sinceMs, boolean otherwise) {
+    private static boolean wasMissed(Context app, long sinceMs, long baselineId, String number,
+                                     boolean otherwise) {
         if (!granted(app, Manifest.permission.READ_CALL_LOG)) return otherwise;
+        String wantedNum = SmsRelayManager.dialable(number);
+        String selection = CallLog.Calls.DATE + " >= ? AND "
+                + CallLog.Calls.TYPE + " != " + CallLog.Calls.OUTGOING_TYPE
+                + (baselineId >= 0L ? " AND " + CallLog.Calls._ID + " > ?" : "");
+        String[] args = baselineId >= 0L
+                ? new String[] {String.valueOf(sinceMs), String.valueOf(baselineId)}
+                : new String[] {String.valueOf(sinceMs)};
         for (int i = 0; i < LOG_TRIES; i++) {
             try {
                 Thread.sleep(LOG_PAUSE_MS);
@@ -345,12 +384,21 @@ final class CallRelayManager {
                 return otherwise;
             }
             try (Cursor c = app.getContentResolver().query(CallLog.Calls.CONTENT_URI,
-                    new String[] {CallLog.Calls.TYPE}, CallLog.Calls.DATE + " >= ? AND "
-                            + CallLog.Calls.TYPE + " != " + CallLog.Calls.OUTGOING_TYPE,
-                    new String[] {String.valueOf(sinceMs)}, CallLog.Calls.DATE + " DESC")) {
-                if (c != null && c.moveToFirst()) {
-                    return c.getInt(0) == CallLog.Calls.MISSED_TYPE;
+                    new String[] {CallLog.Calls.TYPE, CallLog.Calls.NUMBER}, selection, args,
+                    CallLog.Calls._ID + " DESC")) {
+                if (c == null || !c.moveToFirst()) continue;
+                int fallbackType = c.getInt(0);
+                if (!wantedNum.isEmpty()) {
+                    do {
+                        String rowNum = SmsRelayManager.dialable(c.getString(1));
+                        if (!rowNum.isEmpty()
+                                && (rowNum.equals(wantedNum) || rowNum.endsWith(wantedNum)
+                                        || wantedNum.endsWith(rowNum))) {
+                            return c.getInt(0) == CallLog.Calls.MISSED_TYPE;
+                        }
+                    } while (c.moveToNext());
                 }
+                return fallbackType == CallLog.Calls.MISSED_TYPE;
             } catch (RuntimeException e) {
                 return otherwise;
             }

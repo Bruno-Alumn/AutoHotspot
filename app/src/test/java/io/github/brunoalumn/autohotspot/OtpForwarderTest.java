@@ -167,4 +167,21 @@ public final class OtpForwarderTest {
         assertEquals("", OtpForwarder.formatOtpCommand(null));
         assertEquals("", OtpForwarder.formatOtpCommand(new OtpPayload("", "Bank", NOW)));
     }
+
+    @Test
+    public void receiverOnlyDevicesNeverForwardOwnOtps() {
+        FakeContext ctx = new FakeContext();
+        OtpForwarder.setOtpForwardEnabled(ctx, true);
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_CLIENT);
+        assertFalse(OtpForwarder.sharesFromThisPhone(ctx));
+
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_HOST);
+        assertTrue(OtpForwarder.sharesFromThisPhone(ctx));
+
+        HotspotPeerStore.setDeviceRole(ctx, HotspotPeerStore.ROLE_BOTH);
+        assertTrue(OtpForwarder.sharesFromThisPhone(ctx));
+
+        OtpForwarder.setOtpForwardEnabled(ctx, false);
+        assertFalse(OtpForwarder.sharesFromThisPhone(ctx));
+    }
 }

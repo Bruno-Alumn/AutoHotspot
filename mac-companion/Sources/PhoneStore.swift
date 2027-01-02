@@ -7,10 +7,17 @@ struct Phone: Equatable {
     var name: String
 }
 
+/// Outcome of reading the secret store. Distinguishing "no item saved yet" from a transient
+/// Keychain error (locked keychain or denied prompt) prevents overwriting other phones' keys.
+enum SecretLoadResult: Equatable {
+    case loaded([String: String])
+    case unavailable
+}
+
 /// Where the keys shared with the phones are kept. The app uses the login keychain.
 protocol SecretStore {
-    /// Phone address to base64 key. Empty when nothing was saved or it can't be read.
-    func loadKeys() -> [String: String]
+    /// Phone address to base64 key, or `.unavailable` when the keychain could not be read.
+    func loadKeys() -> SecretLoadResult
     /// False when the keys couldn't be saved; they then last until the app quits.
     @discardableResult
     func saveKeys(_ keys: [String: String]) -> Bool
@@ -20,10 +27,18 @@ protocol SecretStore {
 /// and any turn-off timers. Phones running AutoHotspot are added when found, unless the user has
 /// removed them.
 final class PhoneStore {
+    private enum PendingKeyChange {
+        case set(String)
+        case remove
+    }
+
     private let defaults: UserDefaults
     private let secrets: SecretStore
-    /// Read once, so the keychain is asked at most once per launch.
-    private lazy var keys: [String: String] = secrets.loadKeys()
+    /// Read once on success, so the keychain is asked at most once per launch.
+    private var cachedKeys: [String: String]?
+    private var keysUnavailable = false
+    /// In-memory additions and deletions held while the keychain is unreadable, applied on merge.
+    private var pendingKeyChanges: [String: PendingKeyChange] = [:]
 
     private static let pinnedKey = "pinnedPhones"
     private static let hiddenKey = "hiddenPhones"
@@ -71,9 +86,60 @@ final class PhoneStore {
 
     // MARK: Wi-Fi and Tailscale links
 
+    private func currentKeys() -> [String: String] {
+        if let cachedKeys { return cachedKeys }
+        if keysUnavailable { return ephemeralSnapshot() }
+        switch secrets.loadKeys() {
+        case .loaded(let found):
+            cachedKeys = found
+            return found
+        case .unavailable:
+            keysUnavailable = true
+            return ephemeralSnapshot()
+        }
+    }
+
+    private func ephemeralSnapshot() -> [String: String] {
+        var out: [String: String] = [:]
+        for (address, change) in pendingKeyChanges {
+            if case .set(let key) = change { out[address] = key }
+        }
+        return out
+    }
+
+    private func setKey(_ key: String?, for address: String) {
+        if cachedKeys == nil {
+            switch secrets.loadKeys() {
+            case .loaded(let original):
+                var merged = original
+                for (k, change) in pendingKeyChanges {
+                    switch change {
+                    case .set(let value): merged[k] = value
+                    case .remove: merged[k] = nil
+                    }
+                }
+                pendingKeyChanges.removeAll()
+                keysUnavailable = false
+                merged[address] = key
+                cachedKeys = merged
+                if merged != original { secrets.saveKeys(merged) }
+                return
+            case .unavailable:
+                keysUnavailable = true
+                pendingKeyChanges[address] = key.map { .set($0) } ?? .remove
+                return
+            }
+        }
+        var updated = cachedKeys ?? [:]
+        guard updated[address] != key else { return }
+        updated[address] = key
+        cachedKeys = updated
+        secrets.saveKeys(updated)
+    }
+
     func link(for address: String) -> WifiLink {
         var link = WifiLink()
-        link.key = keys[address] ?? ""
+        link.key = currentKeys()[address] ?? ""
         guard let saved = savedLinks[address] else { return link }
         link.name = saved["name"] as? String ?? ""
         link.selfMac = saved["selfMac"] as? String ?? ""
@@ -100,8 +166,7 @@ final class PhoneStore {
                           "syncedAt": NSNumber(value: link.syncedAtMs)]
         defaults.set(links, forKey: Self.linksKey)
         if link.key != before.key {
-            keys[address] = link.key.isEmpty ? nil : link.key
-            secrets.saveKeys(keys)
+            setKey(link.key.isEmpty ? nil : link.key, for: address)
         }
         return link
     }
@@ -109,7 +174,9 @@ final class PhoneStore {
     func removeLink(_ address: String) {
         var links = savedLinks
         if links.removeValue(forKey: address) != nil { defaults.set(links, forKey: Self.linksKey) }
-        if keys.removeValue(forKey: address) != nil { secrets.saveKeys(keys) }
+        if cachedKeys == nil || cachedKeys?[address] != nil {
+            setKey(nil, for: address)
+        }
     }
 
     /// Pinned phones the Mac shares a confirmed key with.

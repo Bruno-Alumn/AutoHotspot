@@ -76,9 +76,8 @@ final class HotspotSleepTimer {
         long fireAtMs = prefs.getLong(KEY_FIRE_AT, 0L);
         if (address.isEmpty() || fireAtMs <= 0L) return;
         long nowMs = System.currentTimeMillis();
-        // A timer still held by this process was only delayed by sleep, so it is never stale.
-        long delayMs = pending != null
-                ? remainingMs(fireAtMs, nowMs) : restoreDelayMs(fireAtMs, nowMs);
+        // Even an in-process timer can pause across overnight Doze; drop it if stale.
+        long delayMs = restoreDelayMs(fireAtMs, nowMs);
         if (delayMs == STALE) {
             cancel(app);
             return;
@@ -151,7 +150,11 @@ final class HotspotSleepTimer {
     private static void fire(Context app, HotspotPeerStore.Peer peer, int armed, Listener listener) {
         synchronized (HotspotSleepTimer.class) {
             if (armed != generation) return;
+            long fireAtMs = prefs(app).getLong(KEY_FIRE_AT, 0L);
             cancel(app);
+            if (fireAtMs > 0L && restoreDelayMs(fireAtMs, System.currentTimeMillis()) == STALE) {
+                return;
+            }
         }
         // HotspotClient reports back on the main thread.
         HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_OFF, (ok, message) -> {

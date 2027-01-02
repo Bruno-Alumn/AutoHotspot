@@ -15,11 +15,19 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Test;
 
 public final class RelayTestTest {
     private static final long NOW = 1_790_000_000_000L;
     private static final String MAC = "AA:BB:CC:DD:EE:01";
+
+    @After
+    public void cleanWaiting() {
+        RelayTest.forget("w1");
+        RelayTest.forget("w2");
+        RelayTest.forget("w3");
+    }
 
     // ── Wire format ──
 

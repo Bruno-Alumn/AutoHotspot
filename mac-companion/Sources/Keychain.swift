@@ -15,17 +15,21 @@ struct KeychainSecretStore: SecretStore {
          kSecAttrAccount as String: Self.account]
     }
 
-    func loadKeys() -> [String: String] {
+    func loadKeys() -> SecretLoadResult {
         var query = item
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var found: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        if status == errSecItemNotFound {
+            return .loaded([:])
+        }
+        guard status == errSecSuccess,
               let data = found as? Data,
               let keys = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+            return .unavailable
         }
-        return keys
+        return .loaded(keys)
     }
 
     @discardableResult

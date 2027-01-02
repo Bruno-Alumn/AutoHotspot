@@ -12,22 +12,73 @@ private let macMac = "AA:BB:CC:DD:EE:01"
 
 private final class MemorySecrets: SecretStore {
     var keys: [String: String] = [:]
+    var unavailable = false
     var loads = 0
-    func loadKeys() -> [String: String] {
+    var saves = 0
+    func loadKeys() -> SecretLoadResult {
         loads += 1
-        return keys
+        return unavailable ? .unavailable : .loaded(keys)
     }
     func saveKeys(_ keys: [String: String]) -> Bool {
+        saves += 1
         self.keys = keys
         return true
     }
 }
 
-private func freshDefaults() -> UserDefaults {
-    let name = "autohotspot-tests-\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: name)!
-    defaults.removePersistentDomain(forName: name)
-    return defaults
+/// Pure in-memory UserDefaults subclass so tests never touch cfprefsd or write plist files
+/// into ~/Library/Preferences/.
+final class MemoryDefaults: UserDefaults {
+    private var storage: [String: Any] = [:]
+
+    init() {
+        super.init(suiteName: nil)!
+    }
+
+    override func object(forKey defaultName: String) -> Any? {
+        storage[defaultName]
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func set(_ value: Bool, forKey defaultName: String) {
+        storage[defaultName] = value
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        storage.removeValue(forKey: defaultName)
+    }
+
+    override func bool(forKey defaultName: String) -> Bool {
+        storage[defaultName] as? Bool ?? false
+    }
+
+    override func string(forKey defaultName: String) -> String? {
+        storage[defaultName] as? String
+    }
+
+    override func stringArray(forKey defaultName: String) -> [String]? {
+        storage[defaultName] as? [String]
+    }
+
+    override func dictionary(forKey defaultName: String) -> [String: Any]? {
+        storage[defaultName] as? [String: Any]
+    }
+
+    override func dictionaryRepresentation() -> [String: Any] {
+        storage
+    }
+
+    override func synchronize() -> Bool {
+        true
+    }
+}
+
+/// Runs a test with an isolated in-memory UserDefaults instance.
+func withFreshDefaults(_ body: (UserDefaults) throws -> Void) rethrows {
+    try body(MemoryDefaults())
 }
 
 /// What a phone answers to WIFI_SYNC: WifiPeerStore.answerSync, for a phone that reaches the
@@ -190,6 +241,7 @@ func linkTests() {
         expectEqual(sent.mac, "", "the Mac doesn't know its own address yet")
         expectEqual(sent.name, "Bruno's Mac")
         expectEqual(sent.tailscaleIp + sent.lanIp, "", "the Mac listens on no port")
+        expect(sent.clientOnly, "the Mac marks itself client-only so Android skips relay prompts")
         expect(!link.isSynced)
 
         let answer = try unwrap(phoneAnswer(to: line))
@@ -266,95 +318,193 @@ func linkTests() {
     suite("PhoneStore")
 
     test("keeps links across launches, with the key in the secret store and nothing else") {
-        let defaults = freshDefaults()
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: defaults, secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        expect(!store.link(for: phoneAddress).isSynced)
-        expect(store.syncedPhones.isEmpty)
+        try withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            expect(!store.link(for: phoneAddress).isSynced)
+            expect(store.syncedPhones.isEmpty)
 
-        var line = ""
-        store.updateLink(phoneAddress) {
-            line = WifiSync.begin(&$0, phoneAddress: phoneAddress, localName: "Mac")
-        }
-        let answer = try unwrap(phoneAnswer(to: line))
-        let saved = store.updateLink(phoneAddress) {
-            _ = WifiSync.finish(&$0, reply: answer.reply, nowMs: now)
-            $0.customHost = "find.tail.ts.net"
-        }
-        expect(saved.isSynced)
-        expectEqual(secrets.keys, [phoneAddress: answer.key])
-        let onDisk = defaults.dictionaryRepresentation().description
-        expect(!onDisk.contains(answer.key), "the key must not be in the preferences")
-        expect(onDisk.contains("192.168.1.30"))
+            var line = ""
+            store.updateLink(phoneAddress) {
+                line = WifiSync.begin(&$0, phoneAddress: phoneAddress, localName: "Mac")
+            }
+            let answer = try unwrap(phoneAnswer(to: line))
+            let saved = store.updateLink(phoneAddress) {
+                _ = WifiSync.finish(&$0, reply: answer.reply, nowMs: now)
+                $0.customHost = "find.tail.ts.net"
+            }
+            expect(saved.isSynced)
+            expectEqual(secrets.keys, [phoneAddress: answer.key])
+            let onDisk = defaults.dictionaryRepresentation().description
+            expect(!onDisk.contains(answer.key), "the key must not be in the preferences")
+            expect(onDisk.contains("192.168.1.30"))
 
-        let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
-        expectEqual(relaunched.link(for: phoneAddress), saved)
-        expectEqual(relaunched.link(for: phoneAddress).hosts,
-                    ["find.tail.ts.net", "192.168.1.30", "100.101.1.2"])
-        expectEqual(relaunched.syncedPhones.map(\.address), [phoneAddress])
-        _ = relaunched.link(for: phoneAddress)
-        expectEqual(secrets.loads, 2, "each launch asks the keychain once")
+            let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
+            expectEqual(relaunched.link(for: phoneAddress), saved)
+            expectEqual(relaunched.link(for: phoneAddress).hosts,
+                        ["find.tail.ts.net", "192.168.1.30", "100.101.1.2"])
+            expectEqual(relaunched.syncedPhones.map(\.address), [phoneAddress])
+            _ = relaunched.link(for: phoneAddress)
+            expectEqual(secrets.loads, 2, "each launch asks the keychain once")
+        }
     }
 
     test("a lost key closes the link until the next sync") {
-        let defaults = freshDefaults()
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: defaults, secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        store.updateLink(phoneAddress) {
-            $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
-            $0.syncedAtMs = now
-            $0.lanIp = "192.168.1.30"
-        }
-        expect(store.link(for: phoneAddress).isUsable)
-        secrets.keys = [:]
-        let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
-        expect(!relaunched.link(for: phoneAddress).isSynced)
-        expectEqual(relaunched.link(for: phoneAddress).lanIp, "192.168.1.30")
-    }
-
-    test("removing a phone from the menu forgets its key, addresses and timer") {
-        let secrets = MemorySecrets()
-        let store = PhoneStore(defaults: freshDefaults(), secrets: secrets)
-        store.pin(Phone(address: phoneAddress, name: "S24"))
-        store.pin(Phone(address: "aa-bb-cc-dd-ee-03", name: "Flip"))
-        for address in [phoneAddress, "aa-bb-cc-dd-ee-03"] {
-            store.updateLink(address) {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.updateLink(phoneAddress) {
                 $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
                 $0.syncedAtMs = now
                 $0.lanIp = "192.168.1.30"
             }
-            store.setOffTimer(now + 60_000, for: address)
+            expect(store.link(for: phoneAddress).isUsable)
+            secrets.keys = [:]
+            let relaunched = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!relaunched.link(for: phoneAddress).isSynced)
+            expectEqual(relaunched.link(for: phoneAddress).lanIp, "192.168.1.30")
         }
-        store.unpin(phoneAddress)
-        expectEqual(store.link(for: phoneAddress), WifiLink())
-        expectEqual(Array(secrets.keys.keys), ["aa-bb-cc-dd-ee-03"])
-        expectEqual(store.offTimers, ["aa-bb-cc-dd-ee-03": now + 60_000])
-        expect(store.isHidden(phoneAddress) && !store.isPinned(phoneAddress))
-        expectEqual(store.pinned.map(\.name), ["Flip"])
-        expect(store.link(for: "aa-bb-cc-dd-ee-03").isUsable)
+    }
+
+    test("a transient keychain read failure never overwrites other phones' keys") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!store.link(for: phoneAddress).isSynced)
+            store.updateLink("aa-bb-cc-dd-ee-03") {
+                $0.key = keyB
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 0, "must not overwrite keychain while unreadable")
+            expectEqual(secrets.keys, [phoneAddress: keyA], "existing key stays intact")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-03").key, keyB, "ephemeral key works")
+
+            // Once the keychain unlocks, the next key write merges rather than wiping.
+            secrets.unavailable = false
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            store.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 1)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+        }
+    }
+
+    test("unpinning while keychain is unavailable deletes that key once keychain unlocks") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expect(!store.link(for: phoneAddress).isSynced)
+            // Unpin while keychain is still locked: records tombstone, does not overwrite keychain.
+            store.unpin(phoneAddress)
+            expectEqual(secrets.saves, 0)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+
+            // Keychain unlocks; syncing a new phone merges the deletion tombstone too.
+            secrets.unavailable = false
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            store.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets.saves, 1)
+            expectNil(secrets.keys[phoneAddress], "removed phone key must be deleted on merge")
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+
+            // Also verify direct unpin after unlock deletes immediately from keychain.
+            let secrets2 = MemorySecrets()
+            secrets2.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets2.unavailable = true
+            let store2 = PhoneStore(defaults: MemoryDefaults(), secrets: secrets2)
+            _ = store2.link(for: phoneAddress)
+            secrets2.unavailable = false
+            store2.unpin(phoneAddress)
+            expectEqual(secrets2.saves, 1)
+            expectNil(secrets2.keys[phoneAddress])
+            expectEqual(secrets2.keys["aa-bb-cc-dd-ee-03"], keyB)
+
+            // Cold store (no prior link(for:) read) unpinning while keychain is unavailable must
+            // still record the deletion tombstone and remove the key once keychain unlocks.
+            let secrets3 = MemorySecrets()
+            secrets3.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets3.unavailable = true
+            let coldStore = PhoneStore(defaults: MemoryDefaults(), secrets: secrets3)
+            coldStore.unpin(phoneAddress)
+            expectEqual(secrets3.saves, 0)
+            expectEqual(secrets3.keys[phoneAddress], keyA)
+            secrets3.unavailable = false
+            coldStore.updateLink("aa-bb-cc-dd-ee-04") {
+                $0.key = keyC
+                $0.syncedAtMs = now
+            }
+            expectEqual(secrets3.saves, 1)
+            expectNil(secrets3.keys[phoneAddress], "cold unpin tombstone must delete key on merge")
+            expectEqual(secrets3.keys["aa-bb-cc-dd-ee-03"], keyB)
+            expectEqual(secrets3.keys["aa-bb-cc-dd-ee-04"], keyC)
+        }
+    }
+
+    test("removing a phone from the menu forgets its key, addresses and timer") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.pin(Phone(address: "aa-bb-cc-dd-ee-03", name: "Flip"))
+            for address in [phoneAddress, "aa-bb-cc-dd-ee-03"] {
+                store.updateLink(address) {
+                    $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                    $0.syncedAtMs = now
+                    $0.lanIp = "192.168.1.30"
+                }
+                store.setOffTimer(now + 60_000, for: address)
+            }
+            store.unpin(phoneAddress)
+            expectEqual(store.link(for: phoneAddress), WifiLink())
+            expectEqual(Array(secrets.keys.keys), ["aa-bb-cc-dd-ee-03"])
+            expectEqual(store.offTimers, ["aa-bb-cc-dd-ee-03": now + 60_000])
+            expect(store.isHidden(phoneAddress) && !store.isPinned(phoneAddress))
+            expectEqual(store.pinned.map(\.name), ["Flip"])
+            expect(store.link(for: "aa-bb-cc-dd-ee-03").isUsable)
+        }
     }
 
     test("turn-off timers are kept per phone") {
-        let defaults = freshDefaults()
-        let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
-        expect(store.offTimers.isEmpty)
-        store.setOffTimer(now + 30 * 60_000, for: "a")
-        store.setOffTimer(now + 60 * 60_000, for: "b")
-        store.setOffTimer(now + 45 * 60_000, for: "a")
-        expectEqual(PhoneStore(defaults: defaults, secrets: MemorySecrets()).offTimers,
-                    ["a": now + 45 * 60_000, "b": now + 60 * 60_000])
-        store.setOffTimer(nil, for: "a")
-        expectEqual(store.offTimers, ["b": now + 60 * 60_000])
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            expect(store.offTimers.isEmpty)
+            store.setOffTimer(now + 30 * 60_000, for: "a")
+            store.setOffTimer(now + 60 * 60_000, for: "b")
+            store.setOffTimer(now + 45 * 60_000, for: "a")
+            expectEqual(PhoneStore(defaults: defaults, secrets: MemorySecrets()).offTimers,
+                        ["a": now + 45 * 60_000, "b": now + 60 * 60_000])
+            store.setOffTimer(nil, for: "a")
+            expectEqual(store.offTimers, ["b": now + 60 * 60_000])
+        }
     }
 
     test("clamps an out-of-range persisted port back to the default") {
-        let defaults = freshDefaults()
-        defaults.set([phoneAddress: ["port": 0, "lanIp": "192.168.1.30"]], forKey: "wifiLinks")
-        let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
-        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
-        defaults.set([phoneAddress: ["port": 99999]], forKey: "wifiLinks")
-        expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+        withFreshDefaults { defaults in
+            defaults.set([phoneAddress: ["port": 0, "lanIp": "192.168.1.30"]], forKey: "wifiLinks")
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+            defaults.set([phoneAddress: ["port": 99999]], forKey: "wifiLinks")
+            expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
+        }
     }
 }
