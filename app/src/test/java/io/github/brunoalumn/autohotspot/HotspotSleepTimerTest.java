@@ -233,4 +233,17 @@ public final class HotspotSleepTimerTest {
         clock.pass(-7 * 60 * MINUTE - 45 * MINUTE);
         assertEquals("gone for good", 0L, left());
     }
+
+    @Test
+    public void speaksTheCountdownInWords() {
+        assertEquals("", HotspotSleepTimer.spokenRemaining(0L));
+        assertEquals("Off in less than a minute", HotspotSleepTimer.spokenRemaining(1L));
+        assertEquals("Off in less than a minute", HotspotSleepTimer.spokenRemaining(MINUTE - 1L));
+        assertEquals("Off in 1 minute", HotspotSleepTimer.spokenRemaining(MINUTE));
+        assertEquals("Off in 2 minutes", HotspotSleepTimer.spokenRemaining(MINUTE + 30 * SECOND));
+        assertEquals("Off in 24 minutes", HotspotSleepTimer.spokenRemaining(24 * MINUTE));
+        assertEquals("Off in 1 hour", HotspotSleepTimer.spokenRemaining(60 * MINUTE - 1L));
+        assertEquals("Off in 1 hour 1 minute", HotspotSleepTimer.spokenRemaining(61 * MINUTE));
+        assertEquals("Off in 1 hour 30 minutes", HotspotSleepTimer.spokenRemaining(90 * MINUTE));
+    }
 }

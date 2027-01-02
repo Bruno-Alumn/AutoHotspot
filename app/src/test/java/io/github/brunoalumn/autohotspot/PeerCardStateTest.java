@@ -216,10 +216,12 @@ public final class PeerCardStateTest {
         joinedSession(false);
         PeerCardState s = state();
         assertEquals("Timer", s.timerLabel);
+        assertEquals("Set a turn-off timer", s.timerDescription);
         assertFalse(s.timerActive);
         timerMs = 45L * MIN;
         s = state();
         assertEquals("Off in 45m", s.timerLabel);
+        assertEquals("Turn-off timer. Off in 45 minutes", s.timerDescription);
         assertTrue(s.timerActive);
     }
 

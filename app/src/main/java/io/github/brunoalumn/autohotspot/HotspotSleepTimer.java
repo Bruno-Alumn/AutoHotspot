@@ -280,6 +280,18 @@ public final class HotspotSleepTimer {
         return "Off in " + hours + "h " + minutes + "m";
     }
 
+    /** {@link #formatRemaining} in words for TalkBack, which can't tell minutes from metres. */
+    static String spokenRemaining(long remainingMs) {
+        if (remainingMs <= 0L) return "";
+        if (remainingMs < MINUTE_MS) return "Off in less than a minute";
+        long total = (remainingMs + MINUTE_MS / 2L) / MINUTE_MS;
+        long hours = total / 60L;
+        long minutes = total % 60L;
+        String h = hours == 0L ? "" : hours == 1L ? " 1 hour" : " " + hours + " hours";
+        String m = minutes == 0L ? "" : minutes == 1L ? " 1 minute" : " " + minutes + " minutes";
+        return "Off in" + h + m;
+    }
+
     // ── Scheduling (class lock held) ──
 
     private static void arm(Context app, HotspotPeerStore.Peer peer, long delayMs, Listener listener) {

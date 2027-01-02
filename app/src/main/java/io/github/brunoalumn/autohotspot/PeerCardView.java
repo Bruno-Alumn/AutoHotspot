@@ -467,8 +467,7 @@ final class PeerCardView extends LinearLayout {
         kit.setIcon(timerIcon, R.drawable.ic_timer, timerColor);
         timerText.setTextColor(kit.c(timerColor));
         timerText.setText(s.timerLabel);
-        timer.setContentDescription(s.timerActive
-                ? "Turn-off timer. " + s.timerLabel : "Set a turn-off timer");
+        timer.setContentDescription(s.timerDescription);
         openWifi.setVisibility(s.showOpenWifi ? VISIBLE : GONE);
         // A line that ends leaves at once, so the card never holds an emptied box.
         kit.setShown(live, hasLine, animate && hasLine);

@@ -834,7 +834,9 @@ public final class MainActivity extends KitActivity
         long offIn = HotspotSleepTimer.getActiveTimerForPeer(this, address, System.currentTimeMillis());
         if (offIn > 0L) {
             addMenuItem(menu, "Cancel timer (" + HotspotSleepTimer.formatRemaining(offIn) + ")",
-                    R.drawable.ic_timer, R.color.on_surface_variant, this::cancelTimer);
+                    R.drawable.ic_timer, R.color.on_surface_variant, this::cancelTimer)
+                    .setContentDescription(
+                            "Cancel timer, " + HotspotSleepTimer.spokenRemaining(offIn));
         } else {
             addMenuItem(menu, "Turn-off timer…", R.drawable.ic_timer, R.color.on_surface_variant,
                     () -> showTimerSheet(peer));
@@ -858,10 +860,15 @@ public final class MainActivity extends KitActivity
         LinearLayout list = sheetList("Turn-off timer");
         long offIn = HotspotSleepTimer.getActiveTimerForPeer(
                 this, peer.btAddress, System.currentTimeMillis());
-        list.addView(sheetNote((offIn > 0L
+        String late = "May run late if Android pauses the app.";
+        TextView note = sheetNote((offIn > 0L
                 ? peer.name + ": " + HotspotSleepTimer.formatRemaining(offIn).toLowerCase(Locale.ROOT) + ". "
-                : "Turns off the hotspot on " + peer.name + ". ")
-                + "May run late if Android pauses the app."), kit.fullWidth(0));
+                : "Turns off the hotspot on " + peer.name + ". ") + late);
+        if (offIn > 0L) {
+            note.setContentDescription(peer.name + ": "
+                    + HotspotSleepTimer.spokenRemaining(offIn).toLowerCase(Locale.ROOT) + ". " + late);
+        }
+        list.addView(note, kit.fullWidth(0));
         for (int minutes : HotspotSleepTimer.PRESET_MINUTES) {
             String label = "In " + (minutes < 60 ? minutes + " minutes"
                     : minutes == 60 ? "1 hour" : "1 hour " + (minutes - 60) + " minutes");
@@ -887,7 +894,8 @@ public final class MainActivity extends KitActivity
         showFeedback("Turn-off timer cancelled", false);
     }
 
-    private void addMenuItem(PopupMenu menu, String title, int iconRes, int tintRes, Runnable action) {
+    private MenuItem addMenuItem(PopupMenu menu, String title, int iconRes, int tintRes,
+                                 Runnable action) {
         MenuItem item = menu.getMenu().add(Menu.NONE, Menu.NONE, Menu.NONE, title);
         item.setIcon(iconRes);
         item.setIconTintList(ColorStateList.valueOf(kit.c(tintRes)));
@@ -895,6 +903,7 @@ public final class MainActivity extends KitActivity
             action.run();
             return true;
         });
+        return item;
     }
 
     private void confirmRemove(HotspotPeerStore.Peer peer) {
