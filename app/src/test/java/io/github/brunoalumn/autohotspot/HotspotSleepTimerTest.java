@@ -3,6 +3,8 @@ package io.github.brunoalumn.autohotspot;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.After;
@@ -154,6 +156,7 @@ public final class HotspotSleepTimerTest {
     public void stopTheTimer() {
         HotspotSleepTimer.cancel(context);
         HotspotSleepTimer.clock = HotspotSleepTimer.SYSTEM_CLOCK;
+        HotspotSleepTimer.sender = HotspotSleepTimer.SYSTEM_SENDER;
     }
 
     private void start(int minutes) {
@@ -245,5 +248,71 @@ public final class HotspotSleepTimerTest {
         assertEquals("Off in 1 hour", HotspotSleepTimer.spokenRemaining(60 * MINUTE - 1L));
         assertEquals("Off in 1 hour 1 minute", HotspotSleepTimer.spokenRemaining(61 * MINUTE));
         assertEquals("Off in 1 hour 30 minutes", HotspotSleepTimer.spokenRemaining(90 * MINUTE));
+    }
+
+    @Test
+    public void overdueTimerOnBootAcquiresHoldAndFiresImmediately() {
+        start(15);
+        // Phone reboots and comes back 1 minute past the timer's end.
+        clock.wall += 16 * MINUTE;
+        clock.elapsed = MINUTE;
+        clock.boot++;
+
+        Runnable[] finishSend = new Runnable[1];
+        HotspotPeerStore.Peer[] sentPeer = new HotspotPeerStore.Peer[1];
+        HotspotSleepTimer.sender = (app, peer, listener, onComplete) -> {
+            sentPeer[0] = peer;
+            finishSend[0] = () -> {
+                if (listener != null) listener.onSleepTimerFired(peer, true, "Turn-off requested.");
+                if (onComplete != null) onComplete.run();
+            };
+        };
+        boolean[] holdAcquired = new boolean[1];
+        boolean[] holdReleased = new boolean[1];
+        boolean[] listenerCalled = new boolean[1];
+
+        HotspotSleepTimer.restoreIfPending(context,
+                (peer, ok, msg) -> listenerCalled[0] = ok && PHONE.equals(peer.btAddress),
+                () -> {
+                    holdAcquired[0] = true;
+                    return () -> holdReleased[0] = true;
+                });
+
+        assertTrue("broadcast hold must be acquired synchronously on boot", holdAcquired[0]);
+        assertNotNull("turn-off must be dispatched immediately", sentPeer[0]);
+        assertEquals(PHONE, sentPeer[0].btAddress);
+        assertFalse("hold stays active until turn-off finishes", holdReleased[0]);
+        assertEquals("saved timer is cleared once firing begins", 0L, left());
+
+        finishSend[0].run();
+        assertTrue(listenerCalled[0]);
+        assertTrue("hold releases once turn-off completes", holdReleased[0]);
+    }
+
+    @Test
+    public void futureOrStaleTimerOnBootDoesNotAcquireBroadcastHold() {
+        start(30);
+        // Phone reboots with 10 minutes left: should rearm, not hold the broadcast.
+        clock.wall += 20 * MINUTE;
+        clock.elapsed = MINUTE;
+        clock.boot++;
+        int[] holds = new int[1];
+        HotspotSleepTimer.restoreIfPending(context, null, () -> {
+            holds[0]++;
+            return () -> {};
+        });
+        assertEquals(0, holds[0]);
+        assertEquals(10 * MINUTE, left());
+
+        // Phone reboots again 16 minutes later (6 minutes overdue, past STALE_AFTER_MS).
+        clock.wall += 16 * MINUTE;
+        clock.elapsed = MINUTE;
+        clock.boot++;
+        HotspotSleepTimer.restoreIfPending(context, null, () -> {
+            holds[0]++;
+            return () -> {};
+        });
+        assertEquals(0, holds[0]);
+        assertEquals(0L, left());
     }
 }

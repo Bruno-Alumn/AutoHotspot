@@ -14,6 +14,7 @@ import android.provider.Settings;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Turns one phone's hotspot off after a chosen time. Only one timer exists at a time; a new one
@@ -34,7 +35,7 @@ public final class HotspotSleepTimer {
     /** How late the last alarm of a timer may be by Android's own rules. */
     static final long MAX_ALARM_SLACK_MS = 4L * 60_000L;
     /** Within the 60 s a background broadcast gets, and longer than any one command takes. */
-    private static final long BROADCAST_DEADLINE_MS = 45_000L;
+    static final long BROADCAST_DEADLINE_MS = 45_000L;
 
     private static final String ACTION_SLEEP_ALARM =
             "io.github.brunoalumn.autohotspot.action.SLEEP_TIMER_ALARM";
@@ -50,15 +51,27 @@ public final class HotspotSleepTimer {
     private static final long MINUTE_MS = 60_000L;
     static final long MAX_DELAY_MS = PRESET_MINUTES[PRESET_MINUTES.length - 1] * MINUTE_MS;
 
+    /** Keeps a broadcast receiver alive until an asynchronous turn-off completes or times out. */
+    static Runnable holdBroadcast(BroadcastReceiver.PendingResult pending) {
+        if (pending == null) return () -> {};
+        Handler main = new Handler(Looper.getMainLooper());
+        Runnable[] finishRef = new Runnable[1];
+        Runnable finish = PeerRelayClient.once(() -> {
+            main.removeCallbacks(finishRef[0]);
+            pending.finish();
+        });
+        finishRef[0] = finish;
+        main.postDelayed(finish, BROADCAST_DEADLINE_MS);
+        return finish;
+    }
+
     /** Receives the Doze-safe wakeup alarm and fires the pending turn-off with goAsync(). */
     public static final class AlarmReceiver extends BroadcastReceiver {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null || !ACTION_SLEEP_ALARM.equals(intent.getAction())) return;
             Context app = context.getApplicationContext();
-            PendingResult pending = goAsync();
-            Runnable finish = PeerRelayClient.once(pending::finish);
-            new Handler(Looper.getMainLooper()).postDelayed(finish, BROADCAST_DEADLINE_MS);
+            Runnable finish = holdBroadcast(goAsync());
             PeerRelayClient.execute(() -> onAlarm(app, finish));
         }
     }
@@ -123,6 +136,24 @@ public final class HotspotSleepTimer {
 
     static volatile Clock clock = SYSTEM_CLOCK;
 
+    /** How the turn-off command is sent, which only a test replaces. */
+    interface Sender {
+        void sendOff(Context app, HotspotPeerStore.Peer peer, Listener listener,
+                     Runnable onComplete);
+    }
+
+    static final Sender SYSTEM_SENDER = (app, peer, listener, onComplete) ->
+            HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_OFF, (ok, message) -> {
+                try {
+                    if (ok) PeerSession.onTurnedOff(app, peer.btAddress);
+                    if (listener != null) listener.onSleepTimerFired(peer, ok, message);
+                } finally {
+                    if (onComplete != null) onComplete.run();
+                }
+            });
+
+    static volatile Sender sender = SYSTEM_SENDER;
+
     interface Listener {
         /** Called on the main thread once the host answered or couldn't be reached. */
         void onSleepTimerFired(HotspotPeerStore.Peer peer, boolean ok, String message);
@@ -169,20 +200,47 @@ public final class HotspotSleepTimer {
      * Picks a saved timer up again after a restart, or sets a running one again and
      * hands it the new listener. Safe to call on every resume.
      */
-    static synchronized void restoreIfPending(Context context, Listener listener) {
+    static void restoreIfPending(Context context, Listener listener) {
+        restoreIfPending(context, listener, null);
+    }
+
+    /**
+     * Picks a saved timer up again after a restart or resume. When called from a
+     * {@link BroadcastReceiver} and the timer is already due, invokes {@code acquireHold}
+     * synchronously before firing so Android keeps a receiver-only process alive until the
+     * turn-off finishes.
+     */
+    static void restoreIfPending(Context context, Listener listener,
+                                 Supplier<Runnable> acquireHold) {
         Context app = context.getApplicationContext();
-        SharedPreferences prefs = prefs(app);
-        String address = prefs.getString(KEY_ADDRESS, "");
-        if (address.isEmpty() || prefs.getLong(KEY_FIRE_AT, 0L) <= 0L) return;
-        // A timer still armed in this process only waits for a late alarm. Either way one that
-        // slept through the night is dropped.
-        long delayMs = delayMs(leftMs(app, clock.wallMs()), 0L,
-                pending != null ? LATE_ALARM_MS : STALE_AFTER_MS);
-        if (delayMs == STALE) {
-            cancel(app);
-            return;
+        HotspotPeerStore.Peer duePeer;
+        int armed;
+        Runnable onComplete = null;
+        synchronized (HotspotSleepTimer.class) {
+            SharedPreferences prefs = prefs(app);
+            String address = prefs.getString(KEY_ADDRESS, "");
+            if (address.isEmpty() || prefs.getLong(KEY_FIRE_AT, 0L) <= 0L) return;
+            // A timer still armed in this process only waits for a late alarm. Either way one that
+            // slept through the night is dropped.
+            long delayMs = delayMs(leftMs(app, clock.wallMs()), 0L,
+                    pending != null && sameBoot(app) ? LATE_ALARM_MS : STALE_AFTER_MS);
+            if (delayMs == STALE) {
+                cancel(app);
+                return;
+            }
+            if (delayMs > 0L) {
+                rearm(app, delayMs, listener);
+                return;
+            }
+            // Due now: fire immediately with the broadcast hold rather than scheduling a task
+            // after onReceive() returns, when Android may freeze a receiver-only process.
+            disarm();
+            armed = generation;
+            duePeer = new HotspotPeerStore.Peer(
+                    prefs.getString(KEY_NAME, address), address, "", "");
+            if (acquireHold != null) onComplete = acquireHold.get();
         }
-        rearm(app, delayMs, listener);
+        fire(app, duePeer, armed, listener, onComplete);
     }
 
     /** Arms the saved timer again. Class lock held. */
@@ -205,6 +263,11 @@ public final class HotspotSleepTimer {
         edit.apply();
     }
 
+    private static boolean sameBoot(Context context) {
+        int boot = prefs(context).getInt(KEY_BOOT, -1);
+        return boot >= 0 && boot == bootCount(context);
+    }
+
     /**
      * Time until the saved end, negative once it has passed. Within one run of the phone this
      * doesn't go by the wall clock: setting that back would keep the hotspot on for longer, and
@@ -212,8 +275,7 @@ public final class HotspotSleepTimer {
      */
     private static long leftMs(Context context, long wallNowMs) {
         SharedPreferences prefs = prefs(context);
-        int boot = prefs.getInt(KEY_BOOT, -1);
-        if (boot >= 0 && boot == bootCount(context)) {
+        if (sameBoot(context)) {
             return prefs.getLong(KEY_END_ELAPSED, 0L) - clock.elapsedMs();
         }
         return prefs.getLong(KEY_FIRE_AT, 0L) - wallNowMs;
@@ -364,14 +426,12 @@ public final class HotspotSleepTimer {
             }
         }
         // HotspotClient reports back on the main thread.
-        HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_OFF, (ok, message) -> {
-            try {
-                if (ok) PeerSession.onTurnedOff(app, peer.btAddress);
-                if (listener != null) listener.onSleepTimerFired(peer, ok, message);
-            } finally {
-                if (onComplete != null) onComplete.run();
-            }
-        });
+        try {
+            sender.sendOff(app, peer, listener, onComplete);
+        } catch (RuntimeException e) {
+            if (onComplete != null) onComplete.run();
+            throw e;
+        }
     }
 
     private static SharedPreferences prefs(Context context) {

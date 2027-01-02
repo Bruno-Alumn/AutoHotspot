@@ -16,7 +16,8 @@ public final class BootReceiver extends BroadcastReceiver {
         if (intent == null) return;
         String action = intent.getAction();
         if (!shouldRestoreTimer(action)) return;
-        HotspotSleepTimer.restoreIfPending(context, PeerSession::onSleepTimerFired);
+        HotspotSleepTimer.restoreIfPending(context, PeerSession::onSleepTimerFired,
+                () -> HotspotSleepTimer.holdBroadcast(goAsync()));
         if (HotspotHostService.shouldListen(context)
                 && HotspotHostService.hasBluetoothConnect(context)) {
             try {
