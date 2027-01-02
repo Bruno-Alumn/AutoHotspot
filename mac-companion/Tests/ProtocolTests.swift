@@ -274,6 +274,10 @@ func wordingTests() {
         expectEqual(OffTimer.activeShort(remainingMs: 0), "<1m")
         expectEqual(OffTimer.activeShort(remainingMs: 30_000), "<1m")
         expectEqual(OffTimer.activeShort(remainingMs: 90_000), "2m")
+        expectEqual([0, 59_999, 60_000, 24 * 60_000, 60 * 60_000, 61 * 60_000, 125 * 60_000]
+                        .map { OffTimer.spoken(remainingMs: $0) },
+                    ["less than a minute", "less than a minute", "1 minute", "24 minutes",
+                     "1 hour", "1 hour 1 minute", "2 hours 5 minutes"])
     }
 
     test("a timer missed by five minutes or more is dropped after a relaunch") {

@@ -890,7 +890,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             spoken.append(best.reason)
         }
         if let next {
-            spoken.append("hotspot turns off in " + OffTimer.activeShort(remainingMs: next))
+            spoken.append("hotspot turns off in " + OffTimer.spoken(remainingMs: next))
         }
         button.setAccessibilityLabel(spoken.joined(separator: ", "))
         if let best {
@@ -992,6 +992,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             row.timer.title = remaining.map {
                 "Turns Off in " + OffTimer.activeShort(remainingMs: $0)
             } ?? "Turn Off In"
+            row.timer.setAccessibilityLabel(remaining.map {
+                "Turns off in " + OffTimer.spoken(remainingMs: $0)
+            })
             row.cancelTimer.isEnabled = remaining != nil
             let link = store.link(for: phone.address)
             let linkSummary = store.areKeysUnavailable && !link.isUsable
@@ -1066,7 +1069,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         }
         if state.status != nil, state.isChecking { parts.append("checking") }
         if let timerMs {
-            parts.append("hotspot turns off in " + OffTimer.activeShort(remainingMs: timerMs))
+            parts.append("hotspot turns off in " + OffTimer.spoken(remainingMs: timerMs))
         }
         if let note = state.note { parts.append(note) }
         return parts.joined(separator: ", ")

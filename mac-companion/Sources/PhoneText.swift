@@ -256,4 +256,15 @@ enum OffTimer {
     static func activeShort(remainingMs: Int64) -> String {
         remainingMs < 60_000 ? "<1m" : short(remainingMs: remainingMs)
     }
+
+    /// `activeShort` in words for VoiceOver, which can't tell minutes from metres in "24m".
+    static func spoken(remainingMs: Int64) -> String {
+        if remainingMs < 60_000 { return "less than a minute" }
+        let total = (remainingMs + 30_000) / 60_000
+        let hours = total / 60
+        let minutes = total % 60
+        return [hours > 0 ? "\(hours) hour" + (hours == 1 ? "" : "s") : nil,
+                minutes > 0 ? "\(minutes) minute" + (minutes == 1 ? "" : "s") : nil]
+            .compactMap { $0 }.joined(separator: " ")
+    }
 }
