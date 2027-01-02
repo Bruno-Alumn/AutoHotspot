@@ -40,9 +40,9 @@ final class DailyBurnChartView extends View {
         labelSizePx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, LABEL_SP,
                 getResources().getDisplayMetrics());
         todayColor = context.getColor(R.color.primary);
-        // primary_container alone barely shows against the card, so mix in some primary.
+        // primary_container alone barely shows against the card, so mix in enough primary for >=3:1.
         dayColor = ColorUtils.blendARGB(
-                context.getColor(R.color.primary_container), todayColor, 0.45f);
+                context.getColor(R.color.primary_container), todayColor, 0.62f);
         overColor = context.getColor(R.color.warning);
         zeroColor = context.getColor(R.color.surface_subtle);
         labelColor = context.getColor(R.color.on_surface_variant);

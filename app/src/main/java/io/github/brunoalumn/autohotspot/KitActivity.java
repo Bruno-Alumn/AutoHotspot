@@ -441,7 +441,10 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         try {
             HotspotHostService.start(this);
         } catch (RuntimeException e) {
-            showFeedback("Android didn't let Remote wake start. Turn it off and on again.", true);
+            showFeedback(HotspotPeerStore.isHostEnabled(this)
+                    ? "Android didn't let Remote wake start. Turn it off and on again."
+                    : "Android didn't let AutoHotspot listen in the background. Reopen the app to retry.",
+                    true);
         }
     }
 

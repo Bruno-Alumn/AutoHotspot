@@ -88,4 +88,28 @@ public final class DataPlanTrackerTest {
         assertEquals(0.0, status.totalGb, 0.0);
         assertTrue(HotspotProtocol.formatStatusResponse(status).startsWith("STATUS:{"));
     }
+
+    @Test
+    public void sanitizesNonFinitePlanInputsAndClampsBackwardClockJumps() {
+        FakeContext ctx = new FakeContext();
+        long now = 1_700_000_000_000L;
+        DataPlanTracker.saveConfig(ctx, Double.NaN, Double.POSITIVE_INFINITY, 10, 28, now);
+        DataPlanTracker.PlanConfig cfg = DataPlanTracker.loadConfig(ctx);
+        assertTrue(Double.isFinite(cfg.totalGb) && cfg.totalGb >= 0.1);
+        assertEquals(0.0, cfg.anchorRemainingGb, 0.0);
+
+        DataPlanTracker.updateKeepingRenewal(ctx, Double.POSITIVE_INFINITY, Double.NaN, 28, now);
+        cfg = DataPlanTracker.loadConfig(ctx);
+        assertTrue(Double.isFinite(cfg.totalGb) && cfg.totalGb >= 0.1);
+        assertEquals(0.0, cfg.anchorRemainingGb, 0.0);
+
+        // Clock jumps backward before cycleStartMs: daysLeft never exceeds cycleDays and anchor
+        // timestamp is never in the future.
+        DataPlanTracker.PlanConfig futureCycle = new DataPlanTracker.PlanConfig(
+                true, 100.0, 28, now + 50 * DataPlanTracker.DAY_MS, 80.0,
+                now + 55 * DataPlanTracker.DAY_MS);
+        DataPlanTracker.CycleSnapshot snap = DataPlanTracker.computeCycle(futureCycle, now);
+        assertTrue("daysLeft=" + snap.daysLeft, snap.daysLeft >= 0 && snap.daysLeft <= 28);
+        assertTrue(snap.effectiveAnchorTimeMs <= now);
+    }
 }

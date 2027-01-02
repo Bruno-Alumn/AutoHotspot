@@ -372,6 +372,10 @@ public final class HotspotPickerActivity extends Activity
             message = "Best phone · " + activePickReason;
             error = false;
         }
+        if (!blocked && pickingBest && smartPickButton == null) {
+            message = "Finding best phone…";
+            error = false;
+        }
         if (message.isEmpty() && !kit.compact && !models.isEmpty()) {
             message = wakeActive ? "Wake sent. Open Wi-Fi if it doesn't join by itself."
                     : "Choose a phone to wake its hotspot";
@@ -403,7 +407,9 @@ public final class HotspotPickerActivity extends Activity
     private void onBlockerAction() {
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
                 != PackageManager.PERMISSION_GRANTED) {
-            openApp();
+            startActivity(new Intent(this, MainActivity.class)
+                    .putExtra(MainActivity.EXTRA_REQUEST_PERMISSIONS, true));
+            finish();
             return;
         }
         try {
@@ -429,6 +435,9 @@ public final class HotspotPickerActivity extends Activity
         if (started) {
             pickingBest = true;
             render();
+        } else if (statusLine != null) {
+            UiKit.setTextOrGone(statusLine, "Already finding the best phone…");
+            statusLine.setTextColor(kit.c(R.color.on_surface_variant));
         }
     }
 
@@ -596,8 +605,12 @@ public final class HotspotPickerActivity extends Activity
                     if (dismiss) {
                         dismissSheet();
                     } else if (moved > 0f) {
-                        sheet.animate().translationY(0f).setDuration(260)
-                                .setInterpolator(new OvershootInterpolator(0.8f)).start();
+                        if (ValueAnimator.areAnimatorsEnabled()) {
+                            sheet.animate().translationY(0f).setDuration(260)
+                                    .setInterpolator(new OvershootInterpolator(0.8f)).start();
+                        } else {
+                            sheet.setTranslationY(0f);
+                        }
                     }
                     return true;
                 default:

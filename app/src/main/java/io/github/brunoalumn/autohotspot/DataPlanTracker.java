@@ -46,12 +46,16 @@ final class DataPlanTracker {
         PlanConfig(boolean enabled, double totalGb, int cycleDays,
                    long cycleStartMs, double anchorRemainingGb, long anchorTimeMs) {
             this.enabled = enabled;
-            this.totalGb = Math.max(0.0, totalGb);
+            this.totalGb = finiteNonNegative(totalGb);
             this.cycleDays = Math.max(1, cycleDays);
             this.cycleStartMs = cycleStartMs;
-            this.anchorRemainingGb = Math.max(0.0, anchorRemainingGb);
+            this.anchorRemainingGb = finiteNonNegative(anchorRemainingGb);
             this.anchorTimeMs = anchorTimeMs;
         }
+    }
+
+    private static double finiteNonNegative(double value) {
+        return Double.isFinite(value) ? Math.max(0.0, value) : 0.0;
     }
 
     static final class CycleSnapshot {
@@ -88,8 +92,8 @@ final class DataPlanTracker {
                            int daysUntilRenewal, int cycleDays, long nowMs) {
         int safeCycle = Math.max(1, Math.min(365, cycleDays));
         int safeDaysLeft = Math.max(1, Math.min(safeCycle, daysUntilRenewal));
-        double safeTotal = Math.max(0.1, totalGb);
-        double safeRemaining = Math.max(0.0, remainingNowGb);
+        double safeTotal = Math.max(0.1, finiteNonNegative(totalGb));
+        double safeRemaining = finiteNonNegative(remainingNowGb);
 
         long nextRenewalMs = nowMs + (long) safeDaysLeft * DAY_MS;
         long cycleStartMs = nextRenewalMs - (long) safeCycle * DAY_MS;
@@ -129,11 +133,12 @@ final class DataPlanTracker {
         int safeCycle = Math.max(1, Math.min(365, cycleDays));
         long cycleStartMs = Math.min(nowMs, nextRenewalMs - (long) safeCycle * DAY_MS);
         prefs(context).edit()
-                .putLong(KEY_TOTAL_GB, Double.doubleToRawLongBits(Math.max(0.1, totalGb)))
+                .putLong(KEY_TOTAL_GB,
+                        Double.doubleToRawLongBits(Math.max(0.1, finiteNonNegative(totalGb))))
                 .putInt(KEY_CYCLE_DAYS, safeCycle)
                 .putLong(KEY_CYCLE_START_MS, cycleStartMs)
                 .putLong(KEY_ANCHOR_REMAINING_GB,
-                        Double.doubleToRawLongBits(Math.max(0.0, remainingNowGb)))
+                        Double.doubleToRawLongBits(finiteNonNegative(remainingNowGb)))
                 .putLong(KEY_ANCHOR_TIME_MS, nowMs)
                 .apply();
     }
@@ -163,7 +168,7 @@ final class DataPlanTracker {
     static CycleSnapshot computeCycle(PlanConfig cfg, long nowMs) {
         long cycleLenMs = (long) cfg.cycleDays * DAY_MS;
         long start = cfg.cycleStartMs;
-        if (start <= 0L) start = nowMs;
+        if (start <= 0L || nowMs < start) start = nowMs;
 
         boolean rolledOver = false;
         if (nowMs >= start + cycleLenMs) {
@@ -172,10 +177,11 @@ final class DataPlanTracker {
             rolledOver = true;
         }
         long nextRenewal = start + cycleLenMs;
-        long remainingMs = Math.max(0L, nextRenewal - nowMs);
-        int daysLeft = (int) Math.ceil(remainingMs / (double) DAY_MS);
+        long remainingMs = Math.max(0L, Math.min(cycleLenMs, nextRenewal - nowMs));
+        int daysLeft = Math.min(cfg.cycleDays, (int) Math.ceil(remainingMs / (double) DAY_MS));
 
-        long effectiveAnchorTime = rolledOver || cfg.anchorTimeMs < start ? start : cfg.anchorTimeMs;
+        long effectiveAnchorTime = rolledOver || cfg.anchorTimeMs < start
+                ? start : Math.min(cfg.anchorTimeMs, nowMs);
         double effectiveAnchorGb = rolledOver || cfg.anchorTimeMs < start ? cfg.totalGb : cfg.anchorRemainingGb;
 
         return new CycleSnapshot(effectiveAnchorTime, effectiveAnchorGb, nextRenewal, daysLeft, rolledOver);

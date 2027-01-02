@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import Foundation
+
+/// In-memory Bluetooth session mock for deterministic queue & PhoneCourier tests.
+private final class MockBluetoothSession: BluetoothSession {
+    let address: String
+    let line: String
+    private var completion: ((any BluetoothSession, LinkResult) -> Void)?
+    private(set) var started = false
+    private(set) var cancelled = false
+
+    init(address: String, line: String,
+         completion: @escaping (any BluetoothSession, LinkResult) -> Void) {
+        self.address = address
+        self.line = line
+        self.completion = completion
+    }
+
+    func start() { started = true }
+
+    func cancel() {
+        cancelled = true
+        completion = nil
+    }
+
+    func complete(_ result: LinkResult) {
+        guard let cb = completion else { return }
+        completion = nil
+        DispatchQueue.main.async { cb(self, result) }
+    }
+}
+
+/// Pumps the main RunLoop until `predicate` becomes true or `timeout` elapses.
+private func waitOnMain(timeout: TimeInterval = 2.0, _ predicate: () -> Bool) -> Bool {
+    let deadline = Date(timeIntervalSinceNow: timeout)
+    while !predicate(), Date() < deadline {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.005))
+    }
+    return predicate()
+}
+
+func courierTests() {
+    suite("BluetoothLink, PhoneCourier & MenuStyle")
+
+    let addrA = "aa-bb-cc-dd-ee-01"
+    let addrB = "aa-bb-cc-dd-ee-02"
+    let now: Int64 = 1_780_000_000_000
+
+    test("BluetoothLink.promote preempts a background poll to another phone and runs next") {
+        var sessions: [MockBluetoothSession] = []
+        let bt = BluetoothLink { address, line, completion in
+            let s = MockBluetoothSession(address: address, line: line, completion: completion)
+            sessions.append(s)
+            return s
+        }
+
+        var gotA: LinkResult?
+        var gotB: LinkResult?
+        _ = bt.send("STATUS", to: addrA, priority: .background) { gotA = $0 }
+        let ticketB = bt.send("STATUS", to: addrB, priority: .background) { gotB = $0 }
+
+        expectEqual(sessions.count, 1)
+        expectEqual(sessions[0].address, addrA)
+        expect(sessions[0].started)
+
+        bt.promote(ticketB)
+        expect(sessions[0].cancelled, "background session for phone A must be preempted")
+        expect(waitOnMain { sessions.count == 2 }, "promoted phone B must start after close hop")
+        expectEqual(sessions[1].address, addrB)
+
+        sessions[1].complete(.success("STATUS:{}"))
+        expect(waitOnMain { gotB != nil && sessions.count == 3 }, "phone A re-runs after B")
+        expectEqual(sessions[2].address, addrA)
+
+        sessions[2].complete(.success("STATUS:{}"))
+        expect(waitOnMain { gotA != nil })
+    }
+
+    test("PhoneCourier settles HOTSPOT_ON immediately on Wi-Fi and cancels Bluetooth") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+
+            var btSessions: [MockBluetoothSession] = []
+            let bt = BluetoothLink { address, line, completion in
+                let s = MockBluetoothSession(address: address, line: line, completion: completion)
+                btSessions.append(s)
+                return s
+            }
+            var wifiCancelled = false
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: bt,
+                headStart: 0.02, nearGrace: 0.4, longestHold: 1.0,
+                isPairedCheck: { _ in true },
+                wifiRunner: { _, _, _, _, _, _, completion in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                        completion(WifiTransport.Reply(payload: "OK:HOTSPOT_ON",
+                                                       remoteIp: "192.168.1.30"))
+                    }
+                    return { wifiCancelled = true }
+                })
+            courier.bluetoothChanged(isOn: true)
+
+            var result: DeliveryResult?
+            let started = courier.send("HOTSPOT_ON", to: addrA, priority: .user) { result = $0 }
+            expect(started)
+            // Duplicate while in flight is rejected.
+            expect(!courier.send("HOTSPOT_ON", to: addrA, priority: .user) { _ in })
+
+            let t0 = Date()
+            expect(waitOnMain(timeout: 0.25) { result != nil },
+                   "state-changing HOTSPOT_ON must not wait for nearGrace")
+            let elapsed = Date().timeIntervalSince(t0)
+            expect(elapsed < 0.25, "expected immediate settle, took \(elapsed)s")
+            if case .success(let delivery)? = result {
+                expectEqual(delivery.reply, "OK:HOTSPOT_ON")
+                expectEqual(delivery.route, .lan)
+            } else {
+                expect(false, "expected success delivery")
+            }
+            expect(btSessions.first?.cancelled == true, "pending Bluetooth must be cancelled")
+            expect(wifiCancelled == false)
+        }
+    }
+
+    test("PhoneCourier holds Wi-Fi STATUS for nearGrace so Bluetooth proximity wins") {
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+
+            var btSessions: [MockBluetoothSession] = []
+            let bt = BluetoothLink { address, line, completion in
+                let s = MockBluetoothSession(address: address, line: line, completion: completion)
+                btSessions.append(s)
+                return s
+            }
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: bt,
+                headStart: 0.01, nearGrace: 0.25, longestHold: 0.5,
+                isPairedCheck: { _ in true },
+                wifiRunner: { _, _, _, _, _, _, completion in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
+                        completion(WifiTransport.Reply(payload: "STATUS:{}",
+                                                       remoteIp: "192.168.1.30"))
+                    }
+                    return {}
+                })
+            courier.bluetoothChanged(isOn: true)
+
+            var result: DeliveryResult?
+            courier.send("STATUS", to: addrA, priority: .background) { result = $0 }
+            // Wait past Wi-Fi reply (0.02s) but before nearGrace (0.25s).
+            _ = waitOnMain(timeout: 0.06) { false }
+            expectNil(result, "STATUS over Wi-Fi should be held while Bluetooth is still trying")
+
+            // Bluetooth answers within nearGrace -> wins with .bluetooth route.
+            btSessions.first?.complete(.success("STATUS:{}"))
+            expect(waitOnMain(timeout: 0.5) { result != nil })
+            if case .success(let delivery)? = result {
+                expectEqual(delivery.route, .bluetooth)
+            } else {
+                expect(false, "expected bluetooth delivery")
+            }
+        }
+    }
+
+    test("PhoneCourier routes to Wi-Fi when Bluetooth is off and fails .bluetoothOff when unsynced") {
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            store.pin(Phone(address: addrA, name: "Synced"))
+            store.pin(Phone(address: addrB, name: "Unsynced"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.tailscaleIp = "100.101.1.2"
+                $0.syncedAtMs = now
+            }
+
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: BluetoothLink(),
+                isPairedCheck: { _ in true },
+                wifiRunner: { _, _, _, payload, _, _, completion in
+                    DispatchQueue.main.async {
+                        completion(WifiTransport.Reply(payload: "OK:" + payload,
+                                                       remoteIp: "100.101.1.2"))
+                    }
+                    return {}
+                })
+            courier.bluetoothChanged(isOn: false)
+
+            var resA: DeliveryResult?
+            var resB: DeliveryResult?
+            courier.send("HOTSPOT_ON", to: addrA, priority: .user) { resA = $0 }
+            courier.send("HOTSPOT_ON", to: addrB, priority: .user) { resB = $0 }
+
+            expect(waitOnMain { resA != nil && resB != nil })
+            if case .success(let d)? = resA {
+                expectEqual(d.route, .tailscale)
+            } else {
+                expect(false, "synced phone should succeed over Tailscale with Bluetooth off")
+            }
+            if case .failure(let err)? = resB {
+                expectEqual(err, .bluetoothOff)
+            } else {
+                expect(false, "unsynced phone should fail .bluetoothOff")
+            }
+        }
+    }
+
+    test("PhoneCourier willSleep cancels active user commands and locked keychain skips auto-sync") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            secrets.keys = [addrA: WifiCrypto.encodeKey(WifiCrypto.newKey())]
+            secrets.unavailable = true
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: addrA, name: "S24"))
+            // Trigger initial keychain read so areKeysUnavailable becomes true.
+            _ = store.link(for: addrA)
+            expect(store.areKeysUnavailable)
+
+            var btSessions: [MockBluetoothSession] = []
+            let bt = BluetoothLink { address, line, completion in
+                let s = MockBluetoothSession(address: address, line: line, completion: completion)
+                btSessions.append(s)
+                return s
+            }
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: bt,
+                isPairedCheck: { _ in true })
+            courier.bluetoothChanged(isOn: true)
+
+            // Bluetooth STATUS finishes while keychain is locked: must NOT trigger auto WIFI_SYNC.
+            var statusDone = false
+            courier.send("STATUS", to: addrA, priority: .background) { _ in statusDone = true }
+            btSessions.first?.complete(.success("STATUS:{}"))
+            expect(waitOnMain { statusDone })
+            _ = waitOnMain(timeout: 0.05) { false }
+            expectEqual(btSessions.count, 1, "locked keychain must not start auto WIFI_SYNC")
+
+            // Active user command is cancelled cleanly by willSleep().
+            var wakeCalled = false
+            courier.send("HOTSPOT_ON", to: addrA, priority: .user) { _ in wakeCalled = true }
+            expectEqual(btSessions.count, 2)
+            courier.willSleep()
+            expect(btSessions[1].cancelled, "willSleep must cancel active user commands too")
+            btSessions[1].complete(.success("OK:HOTSPOT_ON"))
+            _ = waitOnMain(timeout: 0.05) { false }
+            expect(!wakeCalled, "cancelled pre-sleep command must not call back after sleep")
+        }
+    }
+
+    test("MenuStyle.wrap wraps long notes cleanly while keeping paragraphs and long tokens intact") {
+        expectEqual(MenuStyle.wrap("Short note", limit: 46), "Short note")
+        let long = "Bluetooth is off. Only phones linked over Wi-Fi or Tailscale answer."
+        let wrapped = MenuStyle.wrap(long, limit: 46)
+        let lines = wrapped.components(separatedBy: "\n")
+        expectEqual(lines.count, 2)
+        expect(lines.allSatisfy { $0.count <= 46 }, wrapped)
+        let host = "galaxy-s24-ultra-extra-long-hostname.tail12345.ts.net"
+        expectEqual(MenuStyle.wrap(host, limit: 46), host)
+        expectEqual(MenuStyle.wrap("First line\n\nSecond line", limit: 46),
+                    "First line\n\nSecond line")
+    }
+}

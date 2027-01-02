@@ -41,6 +41,8 @@ final class AppUpdater {
     private static final String PREFS = "autohotspot_updater";
     private static final String KEY_LAST_CHECK_MS = "last_check_ms";
     private static final long AUTO_CHECK_COOLDOWN_MS = 2L * 60L * 60L * 1000L; // 2 hours
+    static final int MAX_JSON_BYTES = 1024 * 1024;
+    static final long MAX_APK_BYTES = 50L * 1024 * 1024;
 
     private static final ExecutorService NET = Executors.newSingleThreadExecutor();
     private static volatile Handler mainHandler;
@@ -161,6 +163,9 @@ final class AppUpdater {
                     throw new IOException("HTTP " + code);
                 }
                 long total = conn.getContentLengthLong();
+                if (total > MAX_APK_BYTES) {
+                    throw new IOException("APK exceeds maximum allowed size");
+                }
                 long downloaded = 0L;
                 int lastPct = -1;
                 byte[] buf = new byte[16384];
@@ -168,8 +173,11 @@ final class AppUpdater {
                      FileOutputStream out = new FileOutputStream(target)) {
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
                         downloaded += n;
+                        if (downloaded > MAX_APK_BYTES) {
+                            throw new IOException("APK exceeds maximum allowed size");
+                        }
+                        out.write(buf, 0, n);
                         if (total > 0) {
                             int pct = (int) Math.min(100, (downloaded * 100L) / total);
                             if (pct != lastPct) {
@@ -294,6 +302,26 @@ final class AppUpdater {
         return out;
     }
 
+    /** True only for HTTPS GitHub / GitHub CDN hosts used by release API & asset redirects. */
+    static boolean isTrustedDownloadHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (uri.getUserInfo() != null) return false;
+            int port = uri.getPort();
+            if (port != -1 && port != 443) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return lower.equals("github.com")
+                    || lower.endsWith(".github.com")
+                    || lower.endsWith(".githubusercontent.com");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private static String fetchText(String url) throws IOException {
         HttpURLConnection conn = openFollowingRedirects(url, "application/vnd.github+json");
         try {
@@ -305,7 +333,12 @@ final class AppUpdater {
                  ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[8192];
                 int n;
+                int total = 0;
                 while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_JSON_BYTES) {
+                        throw new IOException("Release metadata exceeds size limit");
+                    }
                     out.write(buf, 0, n);
                 }
                 return out.toString(StandardCharsets.UTF_8.name());
@@ -318,6 +351,9 @@ final class AppUpdater {
     private static HttpURLConnection openFollowingRedirects(String startUrl, String accept) throws IOException {
         String current = startUrl;
         for (int hop = 0; hop < 5; hop++) {
+            if (!isTrustedDownloadHost(current)) {
+                throw new IOException("Untrusted update host");
+            }
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(8000);
@@ -335,8 +371,8 @@ final class AppUpdater {
                     throw new IOException("Redirect without Location");
                 }
                 String resolved = new URL(new URL(current), loc).toString();
-                if (!resolved.startsWith("https://")) {
-                    throw new IOException("Non-HTTPS redirect");
+                if (!isTrustedDownloadHost(resolved)) {
+                    throw new IOException("Untrusted redirect host");
                 }
                 current = resolved;
                 continue;

@@ -46,7 +46,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
 
     /** Smallest heights, in dp, that fit the slots with telemetry, and those plus the header. */
     private static final float TELEMETRY_HEIGHT_DP = 110f;
-    private static final float HEADER_HEIGHT_DP = 150f;
+    private static final float HEADER_HEIGHT_DP = 158f;
     private static final float MIN_WIDTH_DP = 180f;
 
     private static final int REQUEST_OPEN = 200;
@@ -295,20 +295,23 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
 
         String label = peer.btAddress.equals(busyAddress)
                 ? PeerUiModel.busyLabel(HotspotProtocol.CMD_ON) : failed ? "Retry" : "Connect";
-        views.setTextViewText(connectId, label);
-        views.setContentDescription(connectId, label + ", " + name);
         PendingIntent connectIntent =
                 broadcast(context, requestCode, ACTION_WIDGET_CONNECT, peer.btAddress);
-        views.setOnClickPendingIntent(connectId, connectIntent);
-        // At compact heights, tapping anywhere on the slot card connects instead of falling through.
-        if (!telemetry) {
+        // At compact 4x1 heights, hide the nested Connect button so the full slot is a single
+        // non-clipping tap target without duplicate TalkBack announcements.
+        views.setViewVisibility(connectId, telemetry ? View.VISIBLE : View.GONE);
+        if (telemetry) {
+            views.setTextViewText(connectId, label);
+            views.setContentDescription(connectId, label + ", " + name);
+            views.setOnClickPendingIntent(connectId, connectIntent);
+        } else {
             views.setOnClickPendingIntent(slotId, connectIntent);
             views.setContentDescription(slotId, label + ", " + name);
         }
     }
 
     /** Clock times rather than ages: nothing redraws the widget as minutes pass. */
-    private static String statusText(Context context, List<HotspotPeerStore.Peer> peers, long now) {
+    static String statusText(Context context, List<HotspotPeerStore.Peer> peers, long now) {
         if (peers.isEmpty()) return "";
         if (busyAddress != null) {
             HotspotPeerStore.Peer busy = findPeer(context, busyAddress);
@@ -364,7 +367,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     }
 
     /** Keeps the problem and drops the advice after the dash, which can't fit in the header. */
-    private static String shortMessage(String text) {
+    static String shortMessage(String text) {
         if (text == null) return "Couldn't connect";
         int dash = text.indexOf(" — ");
         return dash > 0 ? text.substring(0, dash) : text;
@@ -396,7 +399,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
-    private static boolean hasSyncedWifiPeer(Context context, List<HotspotPeerStore.Peer> peers) {
+    static boolean hasSyncedWifiPeer(Context context, List<HotspotPeerStore.Peer> peers) {
         for (HotspotPeerStore.Peer peer : peers) {
             WifiPeerStore.Link link = WifiPeerStore.find(context, peer.btAddress);
             if (link != null && link.isSynced() && !link.hosts().isEmpty()) return true;

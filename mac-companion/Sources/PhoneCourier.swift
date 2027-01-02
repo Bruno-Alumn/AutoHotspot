@@ -16,11 +16,11 @@ typealias DeliveryResult = Result<Delivery, LinkError>
 /// PeerRelayClient.java. Main thread only.
 final class PhoneCourier {
     /// Bluetooth gets this long before Wi-Fi joins in.
-    private static let headStart: TimeInterval = 2
+    private let headStart: TimeInterval
     /// A Wi-Fi answer waits this long for Bluetooth, which alone shows that the phone is near.
-    private static let nearGrace: TimeInterval = 3.2
+    private let nearGrace: TimeInterval
     /// Bluetooth talks to one phone at a time, so its turn can come late. No answer waits longer.
-    private static let longestHold: TimeInterval = 10
+    private let longestHold: TimeInterval
     private static let wifiConnectTimeout: TimeInterval = 3
     private static let wifiReadTimeout: TimeInterval = 20
     /// A test asks for one PING, which a phone answers at once or not at all.
@@ -31,15 +31,21 @@ final class PhoneCourier {
     private static let syncRetryAfter: TimeInterval = 30 * 60
     private static let keyLostRetryAfter: TimeInterval = 60
 
+    typealias WifiRunner = (
+        _ targets: [WifiTransport.Target], _ peer: WifiTransport.Peer, _ localName: String,
+        _ payload: String, _ connectTimeout: TimeInterval, _ readTimeout: TimeInterval,
+        _ completion: @escaping (WifiTransport.Reply?) -> Void
+    ) -> () -> Void
+
     private final class Exchange {
         let address: String
         let line: String
-        let startedAt = Date()
+        let startedUptime = ProcessInfo.processInfo.systemUptime
         var completion: ((DeliveryResult) -> Void)?
         var ticket: BluetoothLink.Ticket?
-        var wifi: WifiExchange?
+        var cancelWifi: (() -> Void)?
         var bluetoothOpen = false
-        var bluetoothStartedAt: Date?
+        var bluetoothStartedUptime: TimeInterval?
         var bluetoothError: LinkError?
         var wifiOpen = false
         var wifiStarted = false
@@ -60,23 +66,43 @@ final class PhoneCourier {
 
     private let store: PhoneStore
     private let localName: String
-    private let bluetooth = BluetoothLink()
+    private let bluetooth: BluetoothLink
+    private let isPairedCheck: (String) -> Bool
+    private let wifiRunner: WifiRunner
     private let browser = LanBrowser()
     private var exchanges: [Exchange] = []
     private var testExchanges: [String: WifiExchange] = [:]
     private var syncTickets: [String: BluetoothLink.Ticket] = [:]
     private var syncCompletions: [String: [(Bool) -> Void]] = [:]
-    private var lastSyncTry: [String: Date] = [:]
+    private var lastSyncTry: [String: TimeInterval] = [:]
     private var unpaired = UnpairWatch()
     private var recheckQueued: Set<String> = []
-    private var probed: [NWEndpoint: Date] = [:]
+    private var probed: [NWEndpoint: TimeInterval] = [:]
     private var isProbing = false
     private var probeExchange: WifiExchange?
     private var probeGeneration = 0
 
-    init(store: PhoneStore, localName: String) {
+    init(store: PhoneStore, localName: String, bluetooth: BluetoothLink = BluetoothLink(),
+         headStart: TimeInterval = 2, nearGrace: TimeInterval = 3.2,
+         longestHold: TimeInterval = 10,
+         isPairedCheck: ((String) -> Bool)? = nil,
+         wifiRunner: WifiRunner? = nil) {
         self.store = store
         self.localName = localName
+        self.bluetooth = bluetooth
+        self.headStart = headStart
+        self.nearGrace = nearGrace
+        self.longestHold = longestHold
+        self.isPairedCheck = isPairedCheck ?? {
+            IOBluetoothDevice(addressString: $0)?.isPaired() == true
+        }
+        self.wifiRunner = wifiRunner ?? { targets, peer, localName, payload, connectTimeout,
+                                          readTimeout, completion in
+            let active = WifiExchange.start(
+                targets: targets, peer: peer, localName: localName, payload: payload,
+                connectTimeout: connectTimeout, readTimeout: readTimeout, completion: completion)
+            return { active.cancel() }
+        }
         browser.onChange = { [weak self] in self?.probeNext() }
     }
 
@@ -118,13 +144,13 @@ final class PhoneCourier {
             exchange.ticket = bluetooth.send(line, to: address, priority: priority, started: {
                 [weak self, weak exchange] in
                 guard let self, let exchange else { return }
-                exchange.bluetoothStartedAt = Date()
+                exchange.bluetoothStartedUptime = ProcessInfo.processInfo.systemUptime
                 if exchange.held != nil { self.deliverHeldAnswerInTime(exchange) }
             }, completion: { [weak self, weak exchange] result in
                 guard let self, let exchange else { return }
                 self.bluetoothFinished(exchange, result)
             })
-            after(Self.headStart, exchange) { [weak self] in self?.startWifi(exchange) }
+            after(headStart, exchange) { [weak self] in self?.startWifi(exchange) }
         } else if exchange.wifiOpen {
             startWifi(exchange)
         } else {
@@ -133,10 +159,19 @@ final class PhoneCourier {
         return true
     }
 
+    /// Promotes an already-queued STATUS check for a nearby phone so Smart Pick isn't starved
+    /// behind an out-of-range background poll.
+    func promoteStatus(for address: String) {
+        guard let exchange = exchanges.first(where: {
+            $0.address == address && $0.line == HotspotCommand.status.rawValue
+        }), let ticket = exchange.ticket else { return }
+        bluetooth.promote(ticket)
+    }
+
     /// Unpairing a phone, say a lost one, also ends its access over Wi-Fi. Nothing goes to a
     /// phone that looks unpaired, but its key stays until a second look agrees.
     private func isPaired(_ address: String) -> Bool {
-        if IOBluetoothDevice(addressString: address)?.isPaired() == true {
+        if isPairedCheck(address) {
             unpaired.paired(address)
             return true
         }
@@ -185,10 +220,9 @@ final class PhoneCourier {
             }
             return
         }
-        exchange.wifi = WifiExchange.start(
-            targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
-            localName: localName, payload: exchange.line,
-            connectTimeout: Self.wifiConnectTimeout, readTimeout: Self.wifiReadTimeout
+        exchange.cancelWifi = wifiRunner(
+            link.hosts.map { .host($0, port: link.port) }, peer, localName, exchange.line,
+            Self.wifiConnectTimeout, Self.wifiReadTimeout
         ) { [weak self, weak exchange] reply in
             guard let self, let exchange else { return }
             self.wifiFinished(exchange, reply)
@@ -196,7 +230,8 @@ final class PhoneCourier {
     }
 
     private func wifiFinished(_ exchange: Exchange, _ reply: WifiTransport.Reply?) {
-        exchange.wifi = nil
+        guard exchange.completion != nil else { return }
+        exchange.cancelWifi = nil
         exchange.wifiOpen = false
         guard let reply else {
             if !exchange.bluetoothOpen {
@@ -221,10 +256,11 @@ final class PhoneCourier {
 
     /// Gives Bluetooth its moment to show that the phone is near, then settles for Wi-Fi.
     private func deliverHeldAnswerInTime(_ exchange: Exchange) {
-        let latest = exchange.startedAt.addingTimeInterval(Self.longestHold)
+        let now = ProcessInfo.processInfo.systemUptime
+        let latest = exchange.startedUptime + longestHold
         // Until Bluetooth gets its turn there is no telling how long it will need.
-        let graceEnd = exchange.bluetoothStartedAt?.addingTimeInterval(Self.nearGrace) ?? latest
-        after(max(0, min(graceEnd, latest).timeIntervalSinceNow), exchange) { [weak self] in
+        let graceEnd = exchange.bluetoothStartedUptime.map { $0 + nearGrace } ?? latest
+        after(max(0, min(graceEnd, latest) - now), exchange) { [weak self] in
             if let held = exchange.held { self?.finish(exchange, .success(held)) }
         }
     }
@@ -236,8 +272,8 @@ final class PhoneCourier {
         exchange.timers.removeAll()
         if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
         exchange.ticket = nil
-        exchange.wifi?.cancel()
-        exchange.wifi = nil
+        exchange.cancelWifi?()
+        exchange.cancelWifi = nil
         exchanges.removeAll { $0 === exchange }
         let address = exchange.address
         DispatchQueue.main.async { [weak self] in
@@ -272,10 +308,14 @@ final class PhoneCourier {
     /// After any Bluetooth contact, so the Wi-Fi link sets itself up and stays current.
     private func syncIfNeeded(_ address: String, afterReply reply: String) {
         guard store.isPinned(address) else { return }
+        store.reloadKeysIfUnavailable()
+        // Never mint an ephemeral replacement key while the Keychain is locked.
+        guard !store.areKeysUnavailable else { return }
         // After AutoHotspot was reinstalled on the phone, only the Mac still thinks they are synced.
         let keyLost = HostStatus(response: reply)?.needsKey ?? false
         let retryAfter = keyLost ? Self.keyLostRetryAfter : Self.syncRetryAfter
-        if let tried = lastSyncTry[address], Date().timeIntervalSince(tried) < retryAfter { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let tried = lastSyncTry[address], now - tried < retryAfter { return }
         let link = store.link(for: address)
         if !keyLost, link.isSynced, abs(Clock.nowMs() - link.syncedAtMs) < Self.resyncAfterMs {
             return
@@ -291,8 +331,8 @@ final class PhoneCourier {
             exchange.timers.removeAll()
             if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
             exchange.ticket = nil
-            exchange.wifi?.cancel()
-            exchange.wifi = nil
+            exchange.cancelWifi?()
+            exchange.cancelWifi = nil
         }
         exchanges.removeAll { $0.address == address }
         testExchanges.removeValue(forKey: address)?.cancel()
@@ -303,19 +343,25 @@ final class PhoneCourier {
         lastSyncTry[address] = nil
     }
 
-    /// Cancels stale in-flight background polls and discovery before the Mac goes to sleep so
-    /// sockets never linger across sleep/wake.
+    /// Cancels all in-flight exchanges, syncs, link tests, and discovery before the Mac sleeps so
+    /// stale RFCOMM channels and TCP sockets never linger across sleep/wake.
     func willSleep() {
-        for exchange in exchanges where exchange.line == HotspotCommand.status.rawValue {
+        for exchange in exchanges {
             exchange.completion = nil
             exchange.timers.forEach { $0.cancel() }
             exchange.timers.removeAll()
             if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
             exchange.ticket = nil
-            exchange.wifi?.cancel()
-            exchange.wifi = nil
+            exchange.cancelWifi?()
+            exchange.cancelWifi = nil
         }
-        exchanges.removeAll { $0.line == HotspotCommand.status.rawValue }
+        exchanges.removeAll()
+        for (address, ticket) in syncTickets {
+            bluetooth.cancel(ticket)
+            lastSyncTry[address] = nil
+        }
+        syncTickets.removeAll()
+        syncCompletions.removeAll()
         testExchanges.values.forEach { $0.cancel() }
         testExchanges.removeAll()
         browser.stop()
@@ -334,13 +380,17 @@ final class PhoneCourier {
     /// when the phone couldn't be reached or runs a version that can't sync.
     func sync(_ address: String, priority: BluetoothLink.Priority = .background,
               completion: ((Bool) -> Void)? = nil) {
+        store.reloadKeysIfUnavailable()
         guard bluetoothIsOn, isPaired(address) else {
             DispatchQueue.main.async { completion?(false) }
             return
         }
         if let completion { syncCompletions[address, default: []].append(completion) }
-        guard syncTickets[address] == nil else { return }
-        lastSyncTry[address] = Date()
+        if let existing = syncTickets[address] {
+            if priority == .user { bluetooth.promote(existing) }
+            return
+        }
+        lastSyncTry[address] = ProcessInfo.processInfo.systemUptime
         var line = ""
         store.updateLink(address) {
             line = WifiSync.begin(&$0, phoneAddress: address, localName: localName)
@@ -388,11 +438,10 @@ final class PhoneCourier {
             targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
             localName: localName, connectTimeout: Self.wifiConnectTimeout,
             readTimeout: Self.linkTestReadTimeout) { [weak self] probe in
-            if let self, let active, self.testExchanges[address] === active {
-                self.testExchanges[address] = nil
-            }
+            guard let self, let active, self.testExchanges[address] === active else { return }
+            self.testExchanges[address] = nil
             // Where it answered from is where the next request can go.
-            if probe.outcome == .answered { self?.noteAddress(address, probe.remoteIp) }
+            if probe.outcome == .answered { self.noteAddress(address, probe.remoteIp) }
             let found = PhoneText.linkTest(probe)
             completion(found.ok, found.text)
         }
@@ -425,10 +474,10 @@ final class PhoneCourier {
     /// question, and its answer proves who it is.
     private func probeNext() {
         guard !isProbing else { return }
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         probed = probed.filter { browser.services.contains($0.key) }
         guard let service = browser.services.first(where: {
-            now.timeIntervalSince(probed[$0] ?? .distantPast) > Self.probeAgainAfter
+            probed[$0].map { now - $0 > Self.probeAgainAfter } ?? true
         }) else { return }
         probed[service] = now
         isProbing = true

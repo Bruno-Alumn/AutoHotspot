@@ -76,4 +76,8 @@ func readoutTests() {
         // A timer that has just run out leaves nothing behind.
         expectEqual(BarReadout.title(readout: "", countdown: OffTimer.short(remainingMs: 0)), "")
     }
+
+    test("drops future-dated readings after a backward clock jump") {
+        expectEqual(BarReadout.text(phone(at: now + 60_000), nowMs: now), "")
+    }
 }

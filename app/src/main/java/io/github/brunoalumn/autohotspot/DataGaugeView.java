@@ -35,6 +35,11 @@ final class DataGaugeView extends View {
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
     }
 
+    void setTrackColor(int color) {
+        track.setColor(color);
+        invalidate();
+    }
+
     void setData(double fraction, int fillColor, String description) {
         fill.setColor(fillColor);
         setContentDescription(description);

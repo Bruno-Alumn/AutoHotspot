@@ -11,12 +11,14 @@ cd "$(dirname "$0")"
 OUT=build/tests
 mkdir -p "$OUT"
 
-# Everything that doesn't need a menu bar or a Bluetooth radio.
+# Everything that doesn't need a menu bar or a live Bluetooth radio.
 swiftc -swift-version 5 -warnings-as-errors -module-name AutoHotspotTests \
     -target "$(uname -m)-apple-macos12.0" \
     Sources/HotspotProtocol.swift Sources/PhoneText.swift Sources/SmartPick.swift \
     Sources/WifiCrypto.swift Sources/WifiLink.swift Sources/WifiTransport.swift \
-    Sources/PhoneStore.swift Sources/UpdateChecker.swift Tests/*.swift \
+    Sources/PhoneStore.swift Sources/UpdateChecker.swift \
+    Sources/BluetoothLink.swift Sources/PhoneCourier.swift Sources/MenuStyle.swift \
+    Tests/*.swift \
     -o "$OUT/AutoHotspotTests"
 
 first() { for f in "$@"; do [ -e "$f" ] && { echo "$f"; return; }; done; echo ""; }

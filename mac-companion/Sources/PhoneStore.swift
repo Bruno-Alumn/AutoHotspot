@@ -86,6 +86,10 @@ final class PhoneStore {
 
     // MARK: Wi-Fi and Tailscale links
 
+    /// True when the secret store could not be read on launch (e.g. locked login keychain) and
+    /// has not been loaded yet.
+    var areKeysUnavailable: Bool { cachedKeys == nil && keysUnavailable }
+
     /// Retries loading from the secret store if an earlier launch read found it unavailable
     /// (for example while the login keychain was still locked). Merges any pending in-memory
     /// changes on success. Returns true if keys were newly loaded.

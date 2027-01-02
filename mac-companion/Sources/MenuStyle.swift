@@ -14,7 +14,7 @@ enum MenuStyle {
     /// Digits of equal width, so numbers don't shift as they change with the menu open.
     static let detailFont = NSFont.monospacedDigitSystemFont(
         ofSize: NSFont.smallSystemFontSize, weight: .regular)
-    private static let badgeFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+    private static let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
     private static let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 
     // MARK: A phone's header
@@ -147,14 +147,23 @@ enum MenuStyle {
     /// shown, so it follows the menu between light and dark.
     private static func badge(_ label: String) -> NSAttributedString {
         let textSize = (label as NSString).size(withAttributes: [.font: badgeFont])
-        let size = NSSize(width: ceil(textSize.width) + 10, height: 14)
+        let size = NSSize(width: ceil(textSize.width) + 10, height: 15)
         let image = NSImage(size: size, flipped: false) { rect in
-            NSColor.labelColor.withAlphaComponent(0.09).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            NSColor.labelColor.withAlphaComponent(highContrast ? 0.14 : 0.09).setFill()
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                                    xRadius: 4, yRadius: 4)
+            path.fill()
+            if highContrast {
+                NSColor.tertiaryLabelColor.setStroke()
+                path.lineWidth = 1
+                path.stroke()
+            }
             let origin = NSPoint(x: (rect.width - textSize.width) / 2,
                                  y: (rect.height - textSize.height) / 2 + 0.5)
             (label as NSString).draw(at: origin, withAttributes: [
-                .font: badgeFont, .foregroundColor: NSColor.secondaryLabelColor,
+                .font: badgeFont,
+                .foregroundColor: highContrast ? NSColor.labelColor : NSColor.secondaryLabelColor,
             ])
             return true
         }

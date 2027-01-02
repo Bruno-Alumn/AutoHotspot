@@ -379,15 +379,22 @@ final class SmsRelayManager {
         String tag = hostMac + "|" + num;
         int id = notificationId(hostMac, num);
 
-        NotificationCompat.MessagingStyle style = null;
+        NotificationCompat.MessagingStyle existing = null;
         for (StatusBarNotification shown : nm.getActiveNotifications()) {
             if (shown.getId() == id && tag.equals(shown.getTag())) {
-                style = NotificationCompat.MessagingStyle
+                existing = NotificationCompat.MessagingStyle
                         .extractMessagingStyleFromNotification(shown.getNotification());
             }
         }
-        if (style == null) {
-            style = new NotificationCompat.MessagingStyle(new Person.Builder().setName("You").build());
+        NotificationCompat.MessagingStyle style =
+                new NotificationCompat.MessagingStyle(new Person.Builder().setName("You").build());
+        if (existing != null) {
+            java.util.List<NotificationCompat.MessagingStyle.Message> prev = existing.getMessages();
+            int maxKeep = message != null ? 14 : 15;
+            int start = Math.max(0, prev.size() - maxKeep);
+            for (int i = start; i < prev.size(); i++) {
+                style.addMessage(prev.get(i));
+            }
         }
         if (message != null) style.addMessage(message);
         if (style.getMessages().isEmpty()) return;
@@ -412,6 +419,7 @@ final class SmsRelayManager {
                     .addRemoteInput(new RemoteInput.Builder(SmsReplyReceiver.KEY_REPLY)
                             .setLabel("Reply via " + host).build())
                     .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                    .setAuthenticationRequired(true)
                     .build());
         }
         nm.notify(tag, id, b.build());

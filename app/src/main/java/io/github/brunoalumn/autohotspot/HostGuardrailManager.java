@@ -170,6 +170,8 @@ final class HostGuardrailManager {
                     && status.batteryPct < Math.max(HEALTHY_BATTERY_PCT, minBat)) continue;
             // Above the limit also means more than the active phone when that one is low on data.
             if (isDataLow(status, minGb)) continue;
+            // Even with Data Guard off, never suggest switching onto an exhausted SIM.
+            if (status.hasLivePlanData() && status.remainingGb <= 0.0) continue;
             if (dataLow && !status.hasLivePlanData()) continue;
             if (best == null || isBetter(status, bestStatus)) {
                 best = peer;

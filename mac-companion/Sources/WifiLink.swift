@@ -118,9 +118,9 @@ enum NetAddress {
         return parts.count == 4 && parts.allSatisfy { $0 <= 255 } ? parts : nil
     }
 
-    /// True when the whole string matches.
+    /// True when the whole string matches (including rejecting trailing newlines).
     private static func matches(_ text: String, _ pattern: String) -> Bool {
-        text.range(of: "^(?:\(pattern))$", options: .regularExpression) != nil
+        text.range(of: "\\A(?:\(pattern))\\z", options: .regularExpression) != nil
     }
 }
 

@@ -278,6 +278,9 @@ func wordingTests() {
         expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 60_000, nowMs: now), 0)
         expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 299_999, nowMs: now), 0)
         expectNil(OffTimer.restoreDelayMs(fireAtMs: now - 300_000, nowMs: now))
+        // A timer accepted at 4m58s overdue and delayed 5s to let radios settle is not dropped at 5m03s.
+        expectEqual(OffTimer.restoreDelayMs(fireAtMs: now - 303_000, nowMs: now, graceMs: 10_000), 0)
+        expectNil(OffTimer.restoreDelayMs(fireAtMs: now - 310_000, nowMs: now, graceMs: 10_000))
     }
 
     // The cases of the Android app's WifiLinkTestTest.java.

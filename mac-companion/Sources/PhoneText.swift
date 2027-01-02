@@ -188,9 +188,9 @@ enum BarReadout {
     /// show. With digits of equal width, it only changes width when a number gains or loses a
     /// digit.
     static func text(_ status: HostStatus?, nowMs: Int64) -> String {
-        guard let status, status.updatedAtMs > 0, nowMs - status.updatedAtMs < maxAgeMs else {
-            return ""
-        }
+        guard let status, status.updatedAtMs > 0 else { return "" }
+        let age = nowMs - status.updatedAtMs
+        guard age >= 0, age < maxAgeMs else { return "" }
         var parts: [String] = []
         if status.batteryPct >= 0 { parts.append("\(min(100, status.batteryPct))%") }
         // A number the phone only got from a manual sync isn't worth a place in the menu bar.
@@ -215,8 +215,11 @@ enum OffTimer {
     static func remainingMs(fireAtMs: Int64, nowMs: Int64) -> Int64 { max(0, fireAtMs - nowMs) }
 
     /// Delay for a timer found after a relaunch: 0 when slightly overdue, nil when too late.
-    static func restoreDelayMs(fireAtMs: Int64, nowMs: Int64) -> Int64? {
-        nowMs - fireAtMs >= staleAfterMs ? nil : remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
+    /// `graceMs` extends the staleness cutoff when a timer was deliberately held to let radios
+    /// settle after wake or launch.
+    static func restoreDelayMs(fireAtMs: Int64, nowMs: Int64, graceMs: Int64 = 0) -> Int64? {
+        let limit = staleAfterMs + max(0, graceMs)
+        return nowMs - fireAtMs >= limit ? nil : remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
     }
 
     /// "24m" or "1h 5m", rounded to the nearest minute so a fresh 30-minute timer reads 30m.

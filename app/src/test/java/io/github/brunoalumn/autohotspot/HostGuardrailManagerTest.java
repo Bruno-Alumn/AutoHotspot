@@ -143,6 +143,15 @@ public final class HostGuardrailManagerTest {
         assertNull(suggest(plan(50, 5, false), null, null));
     }
 
+    @Test
+    public void neverSuggestsAnExhaustedSimEvenWhenDataGuardIsOff() {
+        Map<String, HotspotProtocol.HostStatus> statuses = new HashMap<>();
+        statuses.put(FLIP.btAddress, plan(50, 12, false));
+        statuses.put(ULTRA.btAddress, plan(0.0, 90, false));
+        assertNull(HostGuardrailManager.evaluateSwitchSuggestion(
+                FLIP, statuses.get(FLIP.btAddress), PEERS, statuses, 15, 0.0));
+    }
+
     // ── Fixtures ──
 
     private static HostGuardrailManager.SwitchSuggestion suggest(

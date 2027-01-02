@@ -124,10 +124,13 @@ public final class VodafoneSmsReceiver extends BroadcastReceiver {
             case RENEWED: {
                 double totalGb = parsed.hasGb() ? parsed.gbValue : cfg.totalGb;
                 if (totalGb <= 0.0) return;
+                int cycleDays = parsed.hasCycleDays
+                        ? parsed.cycleDays
+                        : (cfg.cycleDays > 0 ? cfg.cycleDays : VodafoneSmsParser.DEFAULT_CYCLE_DAYS);
                 DataPlanTracker.saveConfig(context, totalGb, totalGb,
-                        parsed.cycleDays, parsed.cycleDays, now);
-                record(context, "Auto-renewed " + formatGb(totalGb) + " for " + parsed.cycleDays
-                        + (parsed.cycleDays == 1 ? " day" : " days") + " from Vodafone SMS", now);
+                        cycleDays, cycleDays, now);
+                record(context, "Auto-renewed " + formatGb(totalGb) + " for " + cycleDays
+                        + (cycleDays == 1 ? " day" : " days") + " from Vodafone SMS", now);
                 return;
             }
             case REMAINING_GB:

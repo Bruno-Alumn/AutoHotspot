@@ -391,6 +391,48 @@ public final class WifiPeerTransportTest {
                 WifiPeerTransport.probe(LOOPBACK, 65_536, samsung, "Find N5", 100, 100).outcome);
     }
 
+    @Test
+    public void blackholedHostDoesNotStarveFallbackHost() throws Exception {
+        java.net.InetAddress v4 = java.net.InetAddress.getByName("127.0.0.1");
+        java.net.InetAddress v6 = java.net.InetAddress.getByName("::1");
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        try (ServerSocket blackhole = new ServerSocket(0, 5, v4);
+             ServerSocket healthy = new ServerSocket(blackhole.getLocalPort(), 5, v6)) {
+            Thread t1 = new Thread(() -> {
+                try (Socket s = blackhole.accept()) {
+                    release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (Exception ignored) {}
+            });
+            Thread t2 = new Thread(() -> {
+                try (Socket s = healthy.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 3_000L));
+                    if (in != null) {
+                        s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope(
+                                "re:" + in.id, System.currentTimeMillis(), SAMSUNG, "S24",
+                                "PONG:S24")) + "\n").getBytes(StandardCharsets.UTF_8));
+                        s.getOutputStream().flush();
+                    }
+                } catch (Exception ignored) {}
+            });
+            t1.start();
+            t2.start();
+            long start = System.nanoTime();
+            Reply reply = WifiPeerTransport.exchange(
+                    java.util.Arrays.asList("127.0.0.1", "::1"), blackhole.getLocalPort(), samsung,
+                    "Find N5", "PING", 1_000, 5_000, null, null, 250L);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - start);
+            release.countDown();
+            t1.join(2_000L);
+            t2.join(2_000L);
+            assertNotNull("fallback host must answer even when first host blackholes", reply);
+            assertEquals("PONG:S24", reply.payload);
+            assertTrue("should finish well before full 5s readTimeout, took " + elapsedMs + "ms",
+                    elapsedMs < 2_500L);
+        }
+    }
+
     private static ByteArrayInputStream stream(String s) {
         return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }

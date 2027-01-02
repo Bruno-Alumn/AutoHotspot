@@ -280,6 +280,14 @@ final class WifiPeerTransport {
     static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
                           String payload, int connectTimeoutMs, int readTimeoutMs,
                           AtomicBoolean cancelled, AtomicReference<Closeable> active) {
+        return exchange(hosts, port, peer, localName, payload, connectTimeoutMs, readTimeoutMs,
+                cancelled, active, PER_HOST_READ_CAP_MS);
+    }
+
+    static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
+                          String payload, int connectTimeoutMs, int readTimeoutMs,
+                          AtomicBoolean cancelled, AtomicReference<Closeable> active,
+                          long perHostReadCapMs) {
         if (hosts == null || hosts.isEmpty() || port <= 0 || port > 65535
                 || peer == null || peer.key == null) return null;
         if (cancelled != null && cancelled.get()) return null;
@@ -296,15 +304,24 @@ final class WifiPeerTransport {
                 return null;
             }
         }
+        long readDeadline = 0L;
         try {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
                     currentSocket.set(open);
                     if (cancelled != null && cancelled.get()) return null;
+                    if (readDeadline == 0L) {
+                        readDeadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
+                    }
+                    long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
+                    if (leftMs <= 0L) return null;
+                    int perHostTimeout = (int) Math.min(Integer.MAX_VALUE,
+                            dial.hasMore() ? Math.min(leftMs, perHostReadCapMs) : leftMs);
                     String id = WifiCrypto.newId();
                     WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
-                            payload, System.currentTimeMillis()), readTimeoutMs);
+                            payload, System.currentTimeMillis()), perHostTimeout);
                     if (cancelled != null && cancelled.get()) return null;
                     if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
@@ -319,6 +336,8 @@ final class WifiPeerTransport {
             dial.close();
         }
     }
+
+    static final long PER_HOST_READ_CAP_MS = 4_500L;
 
     /**
      * Tests the link with one encrypted PING, over these addresses and nothing else, and says how
@@ -339,17 +358,27 @@ final class WifiPeerTransport {
         }
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         String connected = null;
+        long readDeadline = 0L;
+        long probeCapMs = Math.min(PER_HOST_READ_CAP_MS, Math.max(1_000L, readTimeoutMs / 2L));
         try {
             Socket s;
             while ((s = dial.next()) != null) {
                 try (Socket open = s) {
                     String ip = ip(open.getInetAddress());
                     if (connected == null) connected = ip;
+                    if (readDeadline == 0L) {
+                        readDeadline = System.nanoTime()
+                                + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
+                    }
+                    long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
+                    if (leftMs <= 0L) break;
+                    int perHostTimeout = (int) Math.min(Integer.MAX_VALUE,
+                            dial.hasMore() ? Math.min(leftMs, probeCapMs) : leftMs);
                     String id = TEST_ID_PREFIX + WifiCrypto.newId();
                     byte[] request = request(peer, id, localName, HotspotProtocol.CMD_PING,
                             clock.getAsLong());
                     long sent = System.nanoTime();
-                    WifiCrypto.Envelope out = ask(open, peer, id, request, readTimeoutMs);
+                    WifiCrypto.Envelope out = ask(open, peer, id, request, perHostTimeout);
                     if (out == null) continue;
                     long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent);
                     return new Probe(ERR_CLOCK_SKEW.equals(out.payload) ? Probe.Outcome.CLOCK_SKEW
@@ -425,6 +454,12 @@ final class WifiPeerTransport {
             connecting.remove(raw);
             if (closed) closeQuietly(s);
             else opened.add(s);
+        }
+
+        boolean hasMore() {
+            synchronized (this) {
+                return !closed && left > 0;
+            }
         }
 
         /** Null once every host failed, the dial was closed, or the time is up. */

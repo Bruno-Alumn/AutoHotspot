@@ -26,14 +26,22 @@ final class VodafoneSmsParser {
         final double gbValue;
         /** Set for RENEWED only. */
         final int cycleDays;
+        /** True when the renewal SMS explicitly named a cycle duration. */
+        final boolean hasCycleDays;
         /** Set for PERCENT_USED only. */
         final int percentUsed;
 
         ParsedSms(EventType type, double gbValue, int cycleDays, int percentUsed) {
+            this(type, gbValue, cycleDays, percentUsed, false);
+        }
+
+        ParsedSms(EventType type, double gbValue, int cycleDays, int percentUsed,
+                  boolean hasCycleDays) {
             this.type = type;
             this.gbValue = gbValue;
             this.cycleDays = cycleDays;
             this.percentUsed = percentUsed;
+            this.hasCycleDays = hasCycleDays;
         }
 
         boolean hasGb() {
@@ -53,6 +61,11 @@ final class VodafoneSmsParser {
     private static final String VOLUME = "(\\d+(?:[.,]\\d+)*)\\s*(gb|gigas?|mb|megas?)\\b";
     private static final Pattern ANY_VOLUME = Pattern.compile("(?<![\\d.,])" + VOLUME);
     private static final Pattern DAYS = Pattern.compile("\\b(\\d{1,3})\\s*(?:dias?|days?)\\b");
+    private static final Pattern DURATION_DAYS = Pattern.compile(
+            "\\b(?:durante|por|para(?: los proximos| las proximas)?|cada|for|every|proximos|valid[oa]? (?:por|durante))"
+                    + "\\s+(\\d{1,3})\\s*(?:dias?|days?)\\b");
+    private static final Pattern PAST_DAYS = Pattern.compile(
+            "\\bhace\\s+\\d{1,3}\\s*(?:dias?|days?)\\b|\\b\\d{1,3}\\s*(?:dias?|days?)\\s+ago\\b");
 
     private static final Pattern RENEWED = Pattern.compile(
             "\\brenovado (?:automaticamente |correctamente )?(?:tu|la) (?:tarifa|cuota|plan)\\b"
@@ -107,7 +120,9 @@ final class VodafoneSmsParser {
         // A renewal resets everything, and an exact figure beats a rounded percentage.
         for (String s : sentences) {
             if (isRenewal(s)) {
-                return new ParsedSms(EventType.RENEWED, allowance(sentences), cycleDays(text), 0);
+                int explicitDays = findCycleDays(sentences);
+                return new ParsedSms(EventType.RENEWED, allowance(sentences),
+                        explicitDays > 0 ? explicitDays : DEFAULT_CYCLE_DAYS, 0, explicitDays > 0);
             }
         }
         for (String s : sentences) {
@@ -145,13 +160,27 @@ final class VodafoneSmsParser {
         return Double.NaN;
     }
 
-    private static int cycleDays(String text) {
-        Matcher m = DAYS.matcher(text);
-        while (m.find()) {
-            int days = Integer.parseInt(m.group(1));
-            if (days >= 1 && days <= 365) return days;
+    private static int findCycleDays(String[] sentences) {
+        // First pass: prefer explicit cycle duration phrases in non-roaming/non-past sentences.
+        for (String s : sentences) {
+            if (OTHER_ALLOWANCE.matcher(s).find() || PAST_USAGE.matcher(s).find()) continue;
+            Matcher m = DURATION_DAYS.matcher(s);
+            while (m.find()) {
+                int days = Integer.parseInt(m.group(1));
+                if (days >= 1 && days <= 365) return days;
+            }
         }
-        return DEFAULT_CYCLE_DAYS;
+        // Second pass: any non-past-tense day count in non-roaming/non-past sentences.
+        for (String s : sentences) {
+            if (OTHER_ALLOWANCE.matcher(s).find() || PAST_USAGE.matcher(s).find()) continue;
+            String cleaned = PAST_DAYS.matcher(s).replaceAll(" ");
+            Matcher m = DAYS.matcher(cleaned);
+            while (m.find()) {
+                int days = Integer.parseInt(m.group(1));
+                if (days >= 1 && days <= 365) return days;
+            }
+        }
+        return 0;
     }
 
     private static double remainingGb(String s) {

@@ -105,4 +105,23 @@ public final class AppUpdaterTest {
                 + "\"browser_download_url\":\"https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.2.0/AutoHotspot-v2.2.0.apk\"}]}";
         assertNull(AppUpdater.parseLatestRelease(nullTag));
     }
+
+    @Test
+    public void redirectHostAllowlistAcceptsOnlyGithubHttpsHosts() {
+        for (String ok : new String[] {
+                "https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.1.1/app.apk",
+                "https://api.github.com/repos/Bruno-Alumn/AutoHotspot/releases/latest",
+                "https://objects.githubusercontent.com/github-production-release-asset-123/app.apk",
+                "https://release-assets.githubusercontent.com/foo.apk"}) {
+            assertTrue(ok, AppUpdater.isTrustedDownloadHost(ok));
+        }
+        for (String bad : new String[] {
+                null, "", "http://github.com/a", "https://evil.example/app.apk",
+                "https://github.com.evil.example/app.apk",
+                "https://evilgithubusercontent.com/app.apk",
+                "https://user:pass@github.com/app.apk",
+                "https://github.com:8443/app.apk"}) {
+            assertFalse(String.valueOf(bad), AppUpdater.isTrustedDownloadHost(bad));
+        }
+    }
 }

@@ -35,6 +35,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -277,8 +280,10 @@ final class CallRelayManager {
     private static Runnable ringWithoutNumber;
     /** True while waiting up to NUMBER_WAIT_MS for Android's second RINGING broadcast. */
     private static boolean pendingRing;
-    /** Highest CallLog _ID seen when the current ring started, or -1 if unread. */
-    private static volatile long ringBaselineCallLogId = -1L;
+    /** Highest CallLog _ID seen when the current ring started, resolved asynchronously. */
+    private static CompletableFuture<Long> ringBaselineFuture;
+    private static final long BASELINE_WAIT_MS = 500L;
+    private static final int MIN_SUFFIX_MATCH_DIGITS = 7;
     private static boolean speakerForced;
     private static long rangAtMs;
 
@@ -303,8 +308,9 @@ final class CallRelayManager {
         if (TelephonyManager.EXTRA_STATE_RINGING.equals(state)) {
             if (!TRACKER.isRinging() && !pendingRing) {
                 rangAtMs = System.currentTimeMillis();
-                ringBaselineCallLogId = -1L;
-                PeerRelayClient.execute(() -> ringBaselineCallLogId = latestCallLogId(app));
+                CompletableFuture<Long> baseline = new CompletableFuture<>();
+                ringBaselineFuture = baseline;
+                PeerRelayClient.execute(() -> baseline.complete(latestCallLogId(app)));
             }
             boolean numberFollows = number == null
                     && granted(app, Manifest.permission.READ_CALL_LOG);
@@ -337,12 +343,13 @@ final class CallRelayManager {
         }
         boolean unsure = TRACKER.isUnsure();
         long since = rangAtMs - LOG_MARGIN_MS;
-        long baselineId = ringBaselineCallLogId;
+        CompletableFuture<Long> baselineFuture = ringBaselineFuture;
         // Looking at the log comes on top of the budget that broadcast() keeps to.
         Runnable done = PeerRelayClient.once(onDone);
         if (onDone != null) main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
         PeerRelayClient.execute(() -> {
             try {
+                long baselineId = unsure ? awaitBaseline(baselineFuture, BASELINE_WAIT_MS) : -1L;
                 CallLogVerdict verdict = unsure
                         ? resolveCallLog(app, since, baselineId, end.num, end.missed)
                         : new CallLogVerdict(end.missed, end.num);
@@ -354,6 +361,19 @@ final class CallRelayManager {
                 throw e;
             }
         });
+    }
+
+    static long awaitBaseline(Future<Long> future, long timeoutMs) {
+        if (future == null) return -1L;
+        try {
+            Long id = future.get(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+            return id != null ? id : -1L;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
     }
 
     private static final class CallLogVerdict {
@@ -382,6 +402,24 @@ final class CallRelayManager {
         String trimmed = raw.trim();
         // Android / Samsung sometimes write "-1", "-2", "-3" for unknown/private/payphone.
         return trimmed.isEmpty() || trimmed.startsWith("-") ? "" : trimmed;
+    }
+
+    /**
+     * Matches a dialable target number against a CallLog row only when caller-ID presentation was
+     * allowed, and requires at least 7 digits for suffix matching so sentinels or short codes
+     * cannot collide with full subscriber numbers.
+     */
+    static boolean callLogNumbersMatch(String wantedDialable, String rowRaw, int presentation) {
+        if (wantedDialable == null || wantedDialable.isEmpty()) return false;
+        String allowed = allowedCallLogNumber(rowRaw, presentation);
+        if (allowed.isEmpty()) return false;
+        String rowNum = SmsRelayManager.dialable(allowed);
+        if (rowNum.isEmpty()) return false;
+        if (rowNum.equals(wantedDialable)) return true;
+        if (Math.min(rowNum.length(), wantedDialable.length()) < MIN_SUFFIX_MATCH_DIGITS) {
+            return false;
+        }
+        return rowNum.endsWith(wantedDialable) || wantedDialable.endsWith(rowNum);
     }
 
     /**
@@ -416,11 +454,7 @@ final class CallRelayManager {
                 String fallbackNum = allowedCallLogNumber(c.getString(1), c.getInt(2));
                 if (!wantedNum.isEmpty()) {
                     do {
-                        String rawNum = c.getString(1);
-                        String rowNum = SmsRelayManager.dialable(rawNum);
-                        if (!rowNum.isEmpty()
-                                && (rowNum.equals(wantedNum) || rowNum.endsWith(wantedNum)
-                                        || wantedNum.endsWith(rowNum))) {
+                        if (callLogNumbersMatch(wantedNum, c.getString(1), c.getInt(2))) {
                             return new CallLogVerdict(
                                     c.getInt(0) == CallLog.Calls.MISSED_TYPE, number);
                         }
@@ -765,6 +799,7 @@ final class CallRelayManager {
                     Icon.createWithResource(context, R.drawable.ic_edit), "Reply SMS",
                     action(context, CallActionReceiver.ACTION_DECLINE_SMS, call, true))
                     .addRemoteInput(reply.build())
+                    .setAuthenticationRequired(true)
                     .build());
         }
         nm.notify(call.hostMac, NOTIF_CALL_RING_ID, b.build());
@@ -779,6 +814,12 @@ final class CallRelayManager {
         row.setTextViewText(R.id.call_text, text);
         row.setOnClickPendingIntent(R.id.call_answer, answer);
         row.setOnClickPendingIntent(R.id.call_speaker, speaker);
+        Notification publicVersion = new Notification.Builder(context, CHANNEL_INCOMING)
+                .setSmallIcon(R.drawable.ic_phone)
+                .setContentTitle("Incoming call")
+                .setContentText("Unlock to view caller and answer")
+                .setCategory(Notification.CATEGORY_CALL)
+                .build();
         return new Notification.Builder(context, CHANNEL_INCOMING)
                 .setSmallIcon(R.drawable.ic_phone)
                 .setContentTitle(title)
@@ -788,10 +829,13 @@ final class CallRelayManager {
                 .setCustomBigContentView(row)
                 .setCustomHeadsUpContentView(row)
                 .setCategory(Notification.CATEGORY_CALL)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion)
                 .addAction(new Notification.Action.Builder(
                         Icon.createWithResource(context, R.drawable.ic_close), "Decline",
-                        decline).build());
+                        decline)
+                        .setAuthenticationRequired(true)
+                        .build());
     }
 
     // ── A test ring ──
@@ -878,7 +922,7 @@ final class CallRelayManager {
                         .build());
         incoming.enableVibration(true);
         incoming.setVibrationPattern(new long[] {0L, 900L, 600L, 900L, 600L, 900L});
-        incoming.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        incoming.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         nm.createNotificationChannel(incoming);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL_MISSED,
                 "Missed calls on your other phones", NotificationManager.IMPORTANCE_DEFAULT));

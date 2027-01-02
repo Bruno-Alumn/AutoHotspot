@@ -112,11 +112,15 @@ final class PeerCardView extends LinearLayout {
         batteryText.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         battery.addView(batteryText, kit.wrap(3));
         battery.setScreenReaderFocusable(true);
-        top.addView(battery, kit.wrap(8));
+        if (!kit.largeText) top.addView(battery, kit.wrap(8));
         more = kit.iconButton(R.drawable.ic_more_vert, "More options",
                 v -> actions.onMore(address, v));
         top.addView(more, kit.square(48, 0));
         addView(top, kit.fullWidth(0));
+        if (kit.largeText) {
+            addInset(battery, 0);
+            battery.getLayoutParams().width = LayoutParams.WRAP_CONTENT;
+        }
 
         boolean narrowCard = kit.compact || kit.largeText || kit.widthDp < 380 || kit.wide;
         LinearLayout statusRow = kit.row();
@@ -132,20 +136,27 @@ final class PeerCardView extends LinearLayout {
         if (!kit.largeText) statusRow.addView(routeChip, kit.wrap(8));
         chip = kit.chip("", R.color.warning, R.color.warning_container);
         if (!narrowCard) statusRow.addView(chip, kit.wrap(8));
-        addInset(statusRow, -8); // Closes the slack the 48dp header leaves under the name.
+        addInset(statusRow, kit.largeText ? 2 : -8); // Closes the slack the 48dp header leaves under the name.
         if (narrowCard) {
             addInset(chip, 4);
             chip.getLayoutParams().width = LayoutParams.WRAP_CONTENT;
         }
 
         boolean stackMeta = kit.compact || kit.largeText || kit.wide;
-        dataRow = kit.baselineRow();
-        gb = kit.hero(kit.compact ? 32f : 40f, -0.02f);
-        dataRow.addView(gb, kit.wrap(0));
+        gb = kit.hero(kit.largeText ? 32f : kit.compact ? 32f : 40f, -0.02f);
         gbLabel = kit.text("", kit.compact ? 14f : 16f, R.color.on_surface_variant, UiKit.MEDIUM);
         gbLabel.setMaxLines(2);
+        gbLabel.setEllipsize(TextUtils.TruncateAt.END);
         gbLabel.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
-        dataRow.addView(gbLabel, kit.weighted(1f, 6));
+        if (kit.largeText) {
+            dataRow = kit.column();
+            dataRow.addView(gb, kit.fullWidth(0));
+            dataRow.addView(gbLabel, kit.fullWidth(2));
+        } else {
+            dataRow = kit.baselineRow();
+            dataRow.addView(gb, kit.wrap(0));
+            dataRow.addView(gbLabel, kit.weighted(1f, 6));
+        }
 
         days = kit.number("", 14f, R.color.on_surface_variant, UiKit.MEDIUM);
         addInset(dataRow, 6);
@@ -243,11 +254,11 @@ final class PeerCardView extends LinearLayout {
         int pad = kit.dp(12);
         setPadding(pad, pad, pad, pad);
 
-        LinearLayout top = kit.row();
+        LinearLayout top = kit.largeText ? kit.column() : kit.row();
         top.setScreenReaderFocusable(true);
-        top.addView(identity(16f), kit.weighted(1f, 0));
+        top.addView(identity(16f, false), kit.largeText ? kit.fullWidth(0) : kit.weighted(1f, 0));
         LinearLayout numbers = kit.column();
-        numbers.setGravity(Gravity.END);
+        numbers.setGravity(kit.largeText ? Gravity.START : Gravity.END);
         gb = kit.number("", 22f, R.color.on_surface, UiKit.BOLD);
         gb.setIncludeFontPadding(false);
         numbers.addView(gb, kit.wrap(0));
@@ -255,12 +266,14 @@ final class PeerCardView extends LinearLayout {
         LayoutParams metaLp = kit.wrap(0);
         metaLp.topMargin = kit.dp(2);
         numbers.addView(batteryText, metaLp);
-        top.addView(numbers, kit.wrap(10));
+        top.addView(numbers, kit.largeText ? kit.fullWidth(6) : kit.wrap(10));
         addView(top, kit.fullWidth(0));
 
         headline = kit.text("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
         addView(headline, kit.fullWidth(6));
         gauge = new DataGaugeView(kit.ctx, kit.dp(6));
+        // On surface_high cards, surface_subtle blends in; outline preserves >=3:1 track contrast.
+        gauge.setTrackColor(kit.c(R.color.outline));
         addView(gauge, kit.fullWidth(10));
 
         LinearLayout buttons = kit.row();
@@ -313,9 +326,12 @@ final class PeerCardView extends LinearLayout {
     }
 
     /** Name over "● Live". */
-    private View identity(float nameSp) {
+    private View identity(float nameSp, boolean asHeading) {
         LinearLayout col = kit.column();
-        name = UiKit.singleLine(kit.heading("", nameSp, UiKit.SEMIBOLD));
+        TextView nameView = asHeading
+                ? kit.heading("", nameSp, UiKit.SEMIBOLD)
+                : kit.text("", nameSp, R.color.on_surface, UiKit.SEMIBOLD);
+        name = UiKit.singleLine(nameView);
         col.addView(name, kit.fullWidth(0));
         LinearLayout line = kit.row();
         dot = new LiveDotView(kit.ctx);
@@ -390,7 +406,7 @@ final class PeerCardView extends LinearLayout {
         boolean hasSignal = hasBars || !m.netType.isEmpty();
         boolean hasBattery = !m.batteryText.isEmpty();
         battery.setVisibility(hasSignal || hasBattery ? VISIBLE : GONE);
-        UiKit.setTextOrGone(netType, (kit.compact || kit.wide) ? "" : m.netType);
+        UiKit.setTextOrGone(netType, (kit.compact || kit.wide || kit.largeText) ? "" : m.netType);
         signalBars.setVisibility(hasBars ? VISIBLE : GONE);
         signalBars.setBars(m.signalBars);
         batteryIcon.setVisibility(hasBattery ? VISIBLE : GONE);
@@ -439,6 +455,10 @@ final class PeerCardView extends LinearLayout {
                     : s.heavyUse ? R.color.warning : R.color.on_surface));
             if (!TextUtils.equals(liveText.getText(), s.lineText)) liveText.setText(s.lineText);
             liveText.setContentDescription(session ? s.lineDescription : null);
+        } else {
+            // Clear stale text so retrying and hitting the same error re-triggers TalkBack.
+            liveText.setText("");
+            liveText.setContentDescription(null);
         }
         timer.setVisibility(s.timerLabel.isEmpty() ? GONE : VISIBLE);
         timerPill.setBackground(kit.shape(s.timerActive

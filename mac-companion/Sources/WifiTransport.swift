@@ -99,6 +99,14 @@ final class WifiExchange {
     /// The first address that took a connection, whatever it answered.
     private var connectedIp: String?
     private var finished = false
+    private let cancelLock = NSLock()
+    private var cancelled = false
+
+    private var isCancelled: Bool {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        return cancelled
+    }
 
     /// `completion` gets nil when no target answered with this phone's key, or when the phone
     /// only said that its clock is too far off. It runs exactly once on `callbackQueue`, unless
@@ -152,6 +160,9 @@ final class WifiExchange {
 
     /// Drops the exchange without reporting a result.
     func cancel() {
+        cancelLock.lock()
+        cancelled = true
+        cancelLock.unlock()
         queue.async {
             self.completion = nil
             self.finish(nil)
@@ -324,7 +335,10 @@ final class WifiExchange {
         self.completion = nil
         let probe = answer ?? WifiTransport.Probe(
             outcome: connectedIp == nil ? .unreachable : .noAnswer, remoteIp: connectedIp ?? "")
-        callbackQueue.async { completion(probe) }
+        callbackQueue.async {
+            guard !self.isCancelled else { return }
+            completion(probe)
+        }
     }
 
     // MARK: Connections
@@ -386,6 +400,10 @@ final class LanBrowser {
     private(set) var services: [NWEndpoint] = []
     private var browser: NWBrowser?
 
+    deinit {
+        stop()
+    }
+
     /// Safe to call again: restarts a search that failed, and is a no-op while one is running.
     func start() {
         guard browser == nil else { return }
@@ -397,12 +415,17 @@ final class LanBrowser {
             self.onChange?()
         }
         browser.stateUpdateHandler = { [weak self, weak browser] state in
-            guard case .failed = state, let self, self.browser === browser else { return }
-            browser?.browseResultsChangedHandler = nil
-            browser?.stateUpdateHandler = nil
-            browser?.cancel()
-            self.browser = nil
-            self.services = []
+            switch state {
+            case .failed, .cancelled:
+                guard let self, self.browser === browser else { return }
+                browser?.browseResultsChangedHandler = nil
+                browser?.stateUpdateHandler = nil
+                browser?.cancel()
+                self.browser = nil
+                self.services = []
+            default:
+                break
+            }
         }
         browser.start(queue: .main)
         self.browser = browser

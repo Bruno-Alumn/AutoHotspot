@@ -56,6 +56,9 @@ public final class MainActivity extends KitActivity
         implements PeerSession.Listener, PeerCardView.Actions {
     /** Opens the add-phone sheet right away. */
     static final String EXTRA_ADD_PHONE = "io.github.brunoalumn.autohotspot.extra.ADD_PHONE";
+    /** Prompts for missing permissions right away (e.g. from the Quick Settings picker). */
+    static final String EXTRA_REQUEST_PERMISSIONS =
+            "io.github.brunoalumn.autohotspot.extra.REQUEST_PERMISSIONS";
 
     private static final long TICK_MS = 30_000L;
     /** The new default network isn't readable the moment its callback runs. */
@@ -151,7 +154,9 @@ public final class MainActivity extends KitActivity
         mount();
         if (state != null) {
             addPending = state.getBoolean(STATE_ADD_PENDING);
+            handleRequestPermissions(getIntent());
         } else if (!handleAddPhone(getIntent())
+                && !handleRequestPermissions(getIntent())
                 && !HotspotPeerStore.ROLE_UNSET.equals(role()) && !missingPermissions().isEmpty()) {
             requestMissingPermissions();
         }
@@ -162,7 +167,16 @@ public final class MainActivity extends KitActivity
     protected void onNewIntent(@NonNull Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleAddPhone(intent);
+        if (!handleAddPhone(intent)) handleRequestPermissions(intent);
+    }
+
+    private boolean handleRequestPermissions(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_REQUEST_PERMISSIONS, false)) {
+            return false;
+        }
+        intent.removeExtra(EXTRA_REQUEST_PERMISSIONS);
+        if (!missingPermissions().isEmpty()) handler.post(this::requestMissingPermissions);
+        return true;
     }
 
     private boolean handleAddPhone(Intent intent) {
@@ -297,10 +311,11 @@ public final class MainActivity extends KitActivity
             return;
         }
 
-        // Before the bar, which holds the button on wide screens.
+        // Before the bar, which holds the button on wide screens unless large text needs full width.
+        boolean bestInTopBar = kit.wide && !kit.largeText;
         MaterialButton dockButton = null;
         if (isReceiver()) {
-            if (kit.wide || isShortWindow()) {
+            if (bestInTopBar || kit.wide || isShortWindow()) {
                 bestButton = kit.button("Connect best phone", UiKit.Style.FILLED, v -> connectBest());
             } else {
                 bestButton = kit.dockButton("Connect best phone", v -> connectBest());
@@ -310,8 +325,8 @@ public final class MainActivity extends KitActivity
             bestButton.setIconResource(R.drawable.ic_bolt);
             if (!bestDocked) bestButton.setVisibility(View.GONE);
         }
-        View bar = buildTopBar(role);
-        if (bestButton != null && !bestDocked && !kit.wide) {
+        View bar = buildTopBar(role, bestInTopBar);
+        if (bestButton != null && !bestDocked && !bestInTopBar) {
             LinearLayout.LayoutParams lp = kit.fullWidth(0);
             lp.bottomMargin = kit.dp(12);
             body.addView(bestButton, lp);
@@ -344,12 +359,12 @@ public final class MainActivity extends KitActivity
         return kit.heading(text, 17f, UiKit.SEMIBOLD);
     }
 
-    private View buildTopBar(String role) {
+    private View buildTopBar(String role, boolean bestInTopBar) {
         LinearLayout bar = topBar(false, true);
         bar.addView(barTitle(HotspotPeerStore.ROLE_CLIENT.equals(role) ? "Your phones"
                 : HotspotPeerStore.ROLE_HOST.equals(role) ? "This phone" : "AutoHotspot"),
                 kit.weighted(1f, 0));
-        if (bestButton != null && kit.wide) bar.addView(bestButton, kit.wrap(12));
+        if (bestButton != null && bestInTopBar) bar.addView(bestButton, kit.wrap(12));
         if (isReceiver()) {
             bar.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
                 if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
@@ -640,6 +655,8 @@ public final class MainActivity extends KitActivity
         if (started) {
             pickingBest = true;
             refreshPeers();
+        } else {
+            showFeedback("Already finding the best phone…", false);
         }
     }
 
@@ -1051,6 +1068,7 @@ public final class MainActivity extends KitActivity
                 kit.weighted(1f, 4));
         copy.addView(title, kit.fullWidth(0));
         hostStatus = kit.body("", R.color.on_surface_variant);
+        hostStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         copy.addView(hostStatus, kit.fullWidth(2));
         row.addView(copy, kit.weighted(1f, 0));
 
@@ -1107,7 +1125,10 @@ public final class MainActivity extends KitActivity
         hostStatus.setTextColor(kit.c(fault ? R.color.warning : R.color.on_surface_variant));
         // In Both mode the slot at the top of the screen already offers the same fix.
         hostFix.setVisibility(fault && !isReceiver() ? View.VISIBLE : View.GONE);
-        hostFix.setContentDescription("Fix: " + text);
+        String fixLabel = state == HostState.BLUETOOTH_OFF ? "Turn on Bluetooth"
+                : promptBlocked() ? "Open settings" : "Allow";
+        hostFix.setText(fixLabel);
+        hostFix.setContentDescription(fixLabel + ": " + text);
     }
 
     // ── Mobile data ──
@@ -1169,13 +1190,19 @@ public final class MainActivity extends KitActivity
         planCard.addView(header, kit.fullWidth(0));
 
         LinearLayout numbers = kit.column();
-        LinearLayout heroRow = kit.baselineRow();
-        TextView hero = kit.hero(kit.compact ? 42f : 56f, -0.03f);
-        heroRow.addView(hero, kit.wrap(0));
+        TextView hero = kit.hero(kit.largeText ? 38f : kit.compact ? 42f : 56f, -0.03f);
         TextView of = kit.number("", kit.compact ? 14f : 16f, R.color.on_surface_variant, UiKit.MEDIUM);
         of.setMaxLines(2);
-        heroRow.addView(of, kit.weighted(1f, 8));
-        numbers.addView(heroRow, kit.fullWidth(0));
+        of.setEllipsize(TextUtils.TruncateAt.END);
+        if (kit.largeText) {
+            numbers.addView(hero, kit.fullWidth(0));
+            numbers.addView(of, kit.fullWidth(2));
+        } else {
+            LinearLayout heroRow = kit.baselineRow();
+            heroRow.addView(hero, kit.wrap(0));
+            heroRow.addView(of, kit.weighted(1f, 8));
+            numbers.addView(heroRow, kit.fullWidth(0));
+        }
         DataGaugeView gauge = new DataGaugeView(this, kit.dp(12));
         numbers.addView(gauge, kit.fullWidth(12));
 
@@ -1196,8 +1223,9 @@ public final class MainActivity extends KitActivity
         TextView caption = kit.number("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
         burn.addView(caption, kit.fullWidth(6));
 
-        // In Both mode a wide screen gives this card only half its width.
-        boolean split = kit.widthDp >= PLAN_SPLIT_WIDTH_DP && !(isReceiver() && kit.wide);
+        // In Both mode a wide screen gives this card only half its width; avoid splitting at 2x text.
+        boolean split = kit.widthDp >= PLAN_SPLIT_WIDTH_DP && !(isReceiver() && kit.wide)
+                && !kit.largeText;
         if (split) {
             LinearLayout columns = kit.row();
             columns.setBaselineAligned(false);

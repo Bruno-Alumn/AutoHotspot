@@ -48,6 +48,7 @@ public final class SmsReplyReceiver extends BroadcastReceiver {
                 .addRemoteInput(new RemoteInput.Builder(KEY_REPLY)
                         .setLabel("Reply via " + host).build())
                 .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                .setAuthenticationRequired(true)
                 .build();
     }
 

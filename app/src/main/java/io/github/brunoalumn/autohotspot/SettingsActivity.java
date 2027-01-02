@@ -1128,36 +1128,47 @@ public final class SettingsActivity extends KitActivity {
         boolean allAllowed = ordered.isEmpty();
         for (Access a : all) if (a.allowed) ordered.add(a);
 
-        StringBuilder key = new StringBuilder(accessOpen ? "open" : "closed");
+        StringBuilder key = new StringBuilder(allAllowed ? "all" : "some");
         for (Access a : ordered) key.append('|').append(a.title).append(a.allowed);
         if (key.toString().equals(accessKey)) return;
         accessKey = key.toString();
 
         accessSlot.removeAllViews();
+        LinearLayout target = accessSlot;
         if (allAllowed) {
-            UiKit.Row row = kit.actionRow("All access allowed", null, R.drawable.ic_chevron_down, () -> {
+            LinearLayout details = kit.column();
+            details.setVisibility(accessOpen ? View.VISIBLE : View.GONE);
+            UiKit.Row row = kit.actionRow("All access allowed", null, R.drawable.ic_chevron_down,
+                    () -> {});
+            row.root.setOnClickListener(v -> {
+                UiKit.tick(v);
                 accessOpen = !accessOpen;
-                refreshAccess();
+                details.setVisibility(accessOpen ? View.VISIBLE : View.GONE);
+                row.root.setStateDescription(accessOpen ? "Expanded" : "Collapsed");
+                row.root.getChildAt(1).setRotation(accessOpen ? 180f : 0f);
             });
             row.root.setStateDescription(accessOpen ? "Expanded" : "Collapsed");
             row.root.getChildAt(1).setRotation(accessOpen ? 180f : 0f);
             accessSlot.addView(row.root, kit.fullWidth(0));
-            if (!accessOpen) return;
+            accessSlot.addView(details, kit.fullWidth(0));
+            target = details;
         }
         for (Access a : ordered) {
-            addAccessRow(kit.statusRow(a.title, a.allowed ? null : a.reason, a.allowed, "Allowed",
-                    "Allow", UiKit.Style.WARNING, a.fix).root);
+            addAccessRow(target, kit.statusRow(a.title, a.allowed ? null : a.reason, a.allowed,
+                    "Allowed", "Allow", UiKit.Style.WARNING, a.fix).root);
         }
         if (restrictable) {
-            addAccessRow(kit.actionRow("Switch greyed out? Allow restricted settings",
+            addAccessRow(target, kit.actionRow("Switch greyed out? Allow restricted settings",
                     "In App info, tap ⋮ → Allow restricted settings, then try again",
                     R.drawable.ic_chevron_right, this::openAppInfo).root);
         }
     }
 
-    private void addAccessRow(View row) {
-        if (accessSlot.getChildCount() > 0) accessSlot.addView(kit.hairline(), kit.insetHairlineLp());
-        accessSlot.addView(row, kit.fullWidth(0));
+    private void addAccessRow(LinearLayout container, View row) {
+        if (container != accessSlot || container.getChildCount() > 0) {
+            container.addView(kit.hairline(), kit.insetHairlineLp());
+        }
+        container.addView(row, kit.fullWidth(0));
     }
 
     // ── About ──
@@ -1261,7 +1272,12 @@ public final class SettingsActivity extends KitActivity {
         androidx.core.widget.NestedScrollView target = scroll;
         target.post(() -> {
             if (target.getChildCount() > 0) {
-                target.smoothScrollTo(0, target.getChildAt(0).getHeight());
+                int y = target.getChildAt(0).getHeight();
+                if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                    target.smoothScrollTo(0, y);
+                } else {
+                    target.scrollTo(0, y);
+                }
             }
         });
     }
@@ -1286,7 +1302,8 @@ public final class SettingsActivity extends KitActivity {
         row.setBaselineAligned(false);
         TextView badge = kit.number(String.valueOf(number), 13f, R.color.on_surface, UiKit.SEMIBOLD);
         badge.setGravity(Gravity.CENTER);
-        badge.setBackground(kit.shape(R.color.surface_high, 12));
+        badge.setBackground(kit.shape(R.color.surface_high, 16));
+        badge.setPadding(kit.dp(6), kit.dp(2), kit.dp(6), kit.dp(2));
         badge.setMinHeight(kit.dp(24));
         badge.setMinWidth(kit.dp(24));
         row.addView(badge, kit.wrap(0));

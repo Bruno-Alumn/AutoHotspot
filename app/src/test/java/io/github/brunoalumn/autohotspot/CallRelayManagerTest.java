@@ -320,4 +320,46 @@ public final class CallRelayManagerTest {
         assertEquals("", CallRelayManager.allowedCallLogNumber(
                 null, android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
     }
+
+    @Test
+    public void callLogMatchingRejectsSentinelsRestrictedAndShortSuffixCollisions() {
+        int allowed = android.provider.CallLog.Calls.PRESENTATION_ALLOWED;
+        int restricted = android.provider.CallLog.Calls.PRESENTATION_RESTRICTED;
+        // Sentinels "-1", "-2", "-3" must never match numbers ending in 1, 2, or 3.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111221", "-1", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111222", "-2", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111223", "-3", allowed));
+        // Restricted presentation must never match even when digits are present.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111222", "+34600111222", restricted));
+        // Short service codes must not suffix-match full subscriber numbers.
+        assertFalse(CallRelayManager.callLogNumbersMatch("+34600111112", "112", allowed));
+        assertFalse(CallRelayManager.callLogNumbersMatch("112", "+34600111112", allowed));
+        // Exact short-code match and >=7-digit local/international suffix matches still work.
+        assertTrue(CallRelayManager.callLogNumbersMatch("112", "112", allowed));
+        assertTrue(CallRelayManager.callLogNumbersMatch("+34600111222", "600 111 222", allowed));
+        assertTrue(CallRelayManager.callLogNumbersMatch("600111222", "+34 600-111-222", allowed));
+    }
+
+    @Test
+    public void awaitBaselineHandlesCompletedLateTimedOutAndFailedFutures() {
+        assertEquals(-1L, CallRelayManager.awaitBaseline(null, 50L));
+        assertEquals(42L, CallRelayManager.awaitBaseline(
+                java.util.concurrent.CompletableFuture.completedFuture(42L), 50L));
+
+        java.util.concurrent.CompletableFuture<Long> late = new java.util.concurrent.CompletableFuture<>();
+        new Thread(() -> {
+            try {
+                Thread.sleep(40L);
+            } catch (InterruptedException ignored) {}
+            late.complete(99L);
+        }).start();
+        assertEquals(99L, CallRelayManager.awaitBaseline(late, 500L));
+
+        java.util.concurrent.CompletableFuture<Long> stalled = new java.util.concurrent.CompletableFuture<>();
+        assertEquals(-1L, CallRelayManager.awaitBaseline(stalled, 30L));
+
+        java.util.concurrent.CompletableFuture<Long> failed = new java.util.concurrent.CompletableFuture<>();
+        failed.completeExceptionally(new RuntimeException("boom"));
+        assertEquals(-1L, CallRelayManager.awaitBaseline(failed, 50L));
+    }
 }

@@ -65,10 +65,33 @@ public final class EventDedupeTest {
     }
 
     @Test
-    public void aCrashIsAnError() {
+    public void aCrashIsAnErrorAndIsEvictedForRetry() {
         assertEquals("ERR:FAILED", events.run("A|X|1", NOW, () -> {
             throw new IllegalStateException();
         }));
+        assertEquals("OK:1", run("A|X|1", NOW + 100L));
+        assertEquals(1, runs.get());
+    }
+
+    @Test
+    public void boundedWaitUnblocksWhenFirstAttemptStalls() throws Exception {
+        EventDedupe shortWait = new EventDedupe(120L);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread slow = new Thread(() -> shortWait.run("A|STALL|1", NOW, () -> {
+            started.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {}
+            return "OK:LATE";
+        }));
+        slow.start();
+        assertTrue(started.await(2, TimeUnit.SECONDS));
+        assertEquals("ERR:FAILED", shortWait.run("A|STALL|1", NOW, () -> "OK:RETRY"));
+        release.countDown();
+        slow.join(2_000L);
+        // After timeout eviction, a fresh retry can execute cleanly.
+        assertEquals("OK:AFTER", shortWait.run("A|STALL|1", NOW, () -> "OK:AFTER"));
     }
 
     @Test

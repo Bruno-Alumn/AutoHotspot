@@ -7,8 +7,12 @@ import android.net.wifi.WifiNetworkSuggestion;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -30,7 +34,10 @@ final class HotspotClient {
         t.setDaemon(true);
         return t;
     });
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /** Created on first use, so the pure helpers here still run in plain JVM tests. */
+    private static final class Main {
+        static final Handler HANDLER = new Handler(Looper.getMainLooper());
+    }
 
     interface Callback {
         void onComplete(boolean ok, String message);
@@ -89,7 +96,7 @@ final class HotspotClient {
     }
 
     private static void deliverStatus(StatusCallback cb, HotspotProtocol.HostStatus status, boolean live) {
-        if (cb != null) MAIN.post(() -> cb.onStatus(status, live));
+        if (cb != null) Main.HANDLER.post(() -> cb.onStatus(status, live));
     }
 
     static void sendCommand(Context context, HotspotPeerStore.Peer peer, String command, Callback callback) {
@@ -101,9 +108,7 @@ final class HotspotClient {
                 return;
             }
             if (!HotspotProtocol.isSuccessResponse(command, r.reply)) {
-                String blocked = HostGuardrailManager.describeBlockedReply(peer.name, r.reply);
-                deliver(callback, false, blocked != null ? blocked
-                        : peer.name + " didn't respond as expected.");
+                deliver(callback, false, describeReplyError(peer.name, r.reply));
                 return;
             }
 
@@ -128,7 +133,20 @@ final class HotspotClient {
         });
     }
 
-    private static String describe(HotspotPeerStore.Peer peer, PeerRelayClient.Problem problem) {
+    static String describeReplyError(String peerName, String reply) {
+        String name = peerName == null || peerName.trim().isEmpty() ? "That phone" : peerName.trim();
+        String blocked = HostGuardrailManager.describeBlockedReply(name, reply);
+        if (blocked != null) return blocked;
+        if ((HotspotProtocol.RESP_ERR_PREFIX + "HOST_DISABLED").equals(reply)) {
+            return "Remote wake is off on " + name + ". Turn it on there.";
+        }
+        if ((HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND").equals(reply)) {
+            return "Update AutoHotspot on " + name + " to use this.";
+        }
+        return name + " didn't respond as expected.";
+    }
+
+    static String describe(HotspotPeerStore.Peer peer, PeerRelayClient.Problem problem) {
         switch (problem) {
             case PERMISSION:
                 return "Bluetooth permission required";
@@ -150,19 +168,30 @@ final class HotspotClient {
             WifiManager wm = app.getSystemService(WifiManager.class);
             if (wm == null) return;
             if (!peer.ssid.isEmpty()) {
-                WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder()
-                        .setSsid(peer.ssid)
-                        .setIsAppInteractionRequired(false);
-                if (!peer.password.isEmpty()) {
-                    b.setWpa2Passphrase(peer.password);
+                WifiNetworkSuggestion suggestion = buildSuggestion(peer);
+                int status = wm.addNetworkSuggestions(Collections.singletonList(suggestion));
+                if (status == WifiManager.STATUS_NETWORK_SUGGESTIONS_ERROR_ADD_DUPLICATE) {
+                    // Credentials may have changed; refresh all saved peer suggestions cleanly.
+                    wm.removeNetworkSuggestions(Collections.emptyList());
+                    List<WifiNetworkSuggestion> refreshed = new ArrayList<>();
+                    Set<String> seenSsids = new HashSet<>();
+                    refreshed.add(suggestion);
+                    seenSsids.add(peer.ssid);
+                    for (HotspotPeerStore.Peer other : HotspotPeerStore.loadPeers(app)) {
+                        if (!other.ssid.isEmpty() && seenSsids.add(other.ssid)) {
+                            refreshed.add(buildSuggestion(other));
+                        }
+                    }
+                    wm.addNetworkSuggestions(refreshed);
+                } else if (status != WifiManager.STATUS_NETWORK_SUGGESTIONS_SUCCESS) {
+                    Log.w(TAG, "Wi-Fi suggestion status: " + status);
                 }
-                wm.addNetworkSuggestions(Collections.singletonList(b.build()));
             }
             // Trigger immediate scans after 2s and 5s so Android auto-joins the newly raised AP.
-            MAIN.postDelayed(() -> {
+            Main.HANDLER.postDelayed(() -> {
                 try { wm.startScan(); } catch (Throwable ignored) {}
             }, 2200L);
-            MAIN.postDelayed(() -> {
+            Main.HANDLER.postDelayed(() -> {
                 try { wm.startScan(); } catch (Throwable ignored) {}
             }, 5200L);
         } catch (Throwable t) {
@@ -170,7 +199,18 @@ final class HotspotClient {
         }
     }
 
+    private static WifiNetworkSuggestion buildSuggestion(HotspotPeerStore.Peer peer) {
+        WifiNetworkSuggestion.Builder b = new WifiNetworkSuggestion.Builder()
+                .setSsid(peer.ssid)
+                .setIsMetered(true)
+                .setIsAppInteractionRequired(false);
+        if (!peer.password.isEmpty()) {
+            b.setWpa2Passphrase(peer.password);
+        }
+        return b.build();
+    }
+
     private static void deliver(Callback cb, boolean ok, String msg) {
-        if (cb != null) MAIN.post(() -> cb.onComplete(ok, msg));
+        if (cb != null) Main.HANDLER.post(() -> cb.onComplete(ok, msg));
     }
 }

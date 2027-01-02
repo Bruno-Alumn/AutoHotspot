@@ -34,6 +34,8 @@ import androidx.core.content.ContextCompat;
 import androidx.core.content.IntentCompat;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -73,6 +75,27 @@ public final class HotspotHostService extends Service {
 
     /** Process-wide, so restarting the service doesn't forget what was already handled. */
     private static final EventDedupe EVENTS = new EventDedupe();
+    /** Short window so a simultaneous Bluetooth + Wi-Fi command never triggers twice. */
+    static final long COMMAND_DEDUPE_MS = 4_500L;
+    static final class CommandDedupe {
+        private final Map<String, Long> recent = new HashMap<>();
+
+        synchronized boolean shouldSkip(String mac, String cmd, long nowMs) {
+            if (cmd == null) return false;
+            if (!HotspotProtocol.CMD_ON.equals(cmd)
+                    && !HotspotProtocol.CMD_OFF.equals(cmd)
+                    && !PhoneRinger.CMD_RING.equals(cmd)) {
+                return false;
+            }
+            recent.values().removeIf(ts -> nowMs < ts || nowMs - ts > COMMAND_DEDUPE_MS);
+            String key = WifiPeerStore.normalizeMac(mac) + "|" + cmd;
+            Long prev = recent.get(key);
+            if (prev != null && nowMs - prev <= COMMAND_DEDUPE_MS) return true;
+            recent.put(key, nowMs);
+            return false;
+        }
+    }
+    private static final CommandDedupe RECENT_COMMANDS = new CommandDedupe();
     private static WifiCrypto.ReplayGuard replays;
     private static final long NETWORK_SETTLE_MS = 2_000L;
     private static final long TRIGGER_TIMEOUT_MS = 3_500L;
@@ -200,10 +223,13 @@ public final class HotspotHostService extends Service {
             // background or when BLUETOOTH_CONNECT was revoked.
             Log.w(TAG, "Not in the foreground: " + e.getClass().getSimpleName());
         }
-        int remainingStarts = PENDING_STARTS.updateAndGet(n -> Math.max(0, n - 1));
-        if (!inForeground && intent != null) {
-            // An explicit startForegroundService() that failed startForeground() cannot stay
-            // START_STICKY without risking repeated ForegroundServiceDidNotStartInTime crashes.
+        // Only explicit startForegroundService() calls increment PENDING_STARTS; system restarts
+        // deliver intent == null.
+        int remainingStarts = intent != null
+                ? PENDING_STARTS.updateAndGet(n -> Math.max(0, n - 1))
+                : PENDING_STARTS.get();
+        if (!inForeground) {
+            // Without foreground promotion, keeping START_STICKY causes repeated background kills.
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -551,13 +577,15 @@ public final class HotspotHostService extends Service {
                 return HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
             }
         }
-        Handler main = sharedMain();
-        if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
-            main.post(() -> postTriggerNotification(app, cmd, senderName));
-            Log.i(TAG, "Triggered " + cmd + " from a paired phone");
-        } else if (PhoneRinger.CMD_RING.equals(cmd)) {
-            main.post(() -> PhoneRinger.startRinging(app, senderName));
-            Log.i(TAG, "Ringing for a paired phone");
+        if (!RECENT_COMMANDS.shouldSkip(mac, cmd, System.currentTimeMillis())) {
+            Handler main = sharedMain();
+            if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
+                main.post(() -> postTriggerNotification(app, cmd, senderName));
+                Log.i(TAG, "Triggered " + cmd + " from a paired phone");
+            } else if (PhoneRinger.CMD_RING.equals(cmd)) {
+                main.post(() -> PhoneRinger.startRinging(app, senderName));
+                Log.i(TAG, "Ringing for a paired phone");
+            }
         }
         return HotspotProtocol.responseFor(cmd, hostName);
     }
@@ -621,6 +649,7 @@ public final class HotspotHostService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        PENDING_STARTS.set(0);
         closeServerSocket();
         wakeAcceptLoop();
         if (acceptThread != null) acceptThread.interrupt();

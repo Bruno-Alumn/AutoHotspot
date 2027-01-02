@@ -439,4 +439,36 @@ func transportTests() {
         for _ in 0..<20 where weakCancelled != nil { Thread.sleep(forTimeInterval: 0.05) }
         expectNil(weakCancelled, "cancelled exchange must not stay retained for readTimeout")
     }
+
+    test("cancel suppresses an already-queued callback on callbackQueue") {
+        let phone = PretendPhone(key: key)
+        defer { phone.server.stop() }
+        let cbQueue = DispatchQueue(label: "test.cancel.race")
+        let gate = DispatchSemaphore(value: 0)
+        let blocked = DispatchSemaphore(value: 0)
+        cbQueue.async {
+            blocked.signal()
+            _ = gate.wait(timeout: .now() + 5)
+        }
+        expect(blocked.wait(timeout: .now() + 2) == .success)
+
+        var called = false
+        let ex = WifiExchange.start(
+            targets: [phone.target], peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 2, readTimeout: 2, callbackQueue: cbQueue) { _ in
+            called = true
+        }
+        // Wait until the pretend phone has processed and answered the request (so finish() has
+        // already enqueued onto cbQueue while cbQueue is blocked).
+        for _ in 0..<40 where phone.handled.isEmpty { Thread.sleep(forTimeInterval: 0.02) }
+        expectEqual(phone.handled.count, 1)
+        Thread.sleep(forTimeInterval: 0.05)
+        ex.cancel()
+        gate.signal()
+
+        let drained = DispatchSemaphore(value: 0)
+        cbQueue.async { drained.signal() }
+        expect(drained.wait(timeout: .now() + 2) == .success)
+        expect(!called, "cancelled exchange must not deliver a stale queued callback")
+    }
 }

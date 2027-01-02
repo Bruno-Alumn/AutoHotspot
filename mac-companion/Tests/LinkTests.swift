@@ -10,7 +10,7 @@ private let phoneAddress = "aa-bb-cc-dd-ee-02"
 private let phoneMac = "AA:BB:CC:DD:EE:02"
 private let macMac = "AA:BB:CC:DD:EE:01"
 
-private final class MemorySecrets: SecretStore {
+final class MemorySecrets: SecretStore {
     var keys: [String: String] = [:]
     var unavailable = false
     var loads = 0
@@ -544,6 +544,24 @@ func linkTests() {
             let loadsAfter = secrets.loads
             expect(!store.reloadKeysIfUnavailable())
             expectEqual(secrets.loads, loadsAfter)
+        }
+    }
+
+    test("areKeysUnavailable tracks locked keychain state and hostError rejects trailing newlines") {
+        expect(NetAddress.hostError("phone.tailnet.ts.net\n") != nil)
+        expect(NetAddress.hostError("100.101.1.2\n") != nil)
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: WifiCrypto.encodeKey(WifiCrypto.newKey())]
+            secrets.unavailable = true
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.updateLink(phoneAddress) { $0.syncedAtMs = now; $0.lanIp = "192.168.1.30" }
+            expect(!store.link(for: phoneAddress).isUsable)
+            expect(store.areKeysUnavailable)
+            secrets.unavailable = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(!store.areKeysUnavailable)
+            expect(store.link(for: phoneAddress).isUsable)
         }
     }
 }
