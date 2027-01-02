@@ -108,6 +108,11 @@ final class HotspotProtocol {
         return "";
     }
 
+    /** Whether a normalized command makes the phone do something, so that a repeat is noticed. */
+    static boolean isAction(String cmd) {
+        return CMD_ON.equals(cmd) || CMD_OFF.equals(cmd) || PhoneRinger.CMD_RING.equals(cmd);
+    }
+
     static String responseFor(String rawCommand, String hostName) {
         String cmd = normalizeCommand(rawCommand);
         String safeHost = (hostName == null || hostName.trim().isEmpty()) ? "Host" : hostName.trim();

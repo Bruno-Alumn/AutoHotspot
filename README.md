@@ -245,7 +245,9 @@ Both links feed one command handler. Over TCP each line is
 `AHW1:<base64(iv | ciphertext | tag)>`, holding a JSON envelope with an id, a
 timestamp and the sender. Frames more than two minutes off or seen before are
 dropped, and events carry their own id so a text sent over both links is
-handled once.
+handled once. Asking again at a phone's other address gets a new envelope id but
+keeps an optional request id, so a lost reply doesn't ring or wake it twice;
+versions without it ignore it.
 
 </details>
 

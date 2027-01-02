@@ -92,8 +92,12 @@ final class WifiPeerTransport {
     }
 
     interface Handler {
-        /** Returns the reply. Runs on a connection thread and may block. */
-        String handle(PeerKey peer, String fromName, String payload, String remoteIp);
+        /**
+         * Returns the reply. Runs on a connection thread and may block. {@code requestId} is the
+         * same when the sender asks again at another address, and empty from older versions.
+         */
+        String handle(PeerKey peer, String fromName, String payload, String remoteIp,
+                      String requestId);
     }
 
     static final class Reply {
@@ -248,7 +252,8 @@ final class WifiPeerTransport {
                 String reply;
                 String frameKey = peer.mac + "|" + in.id;
                 if (guard.accept(frameKey, in.ts, now)) {
-                    reply = handler.handle(peer, in.fromName, in.payload, ip(remote));
+                    reply = handler.handle(peer, in.fromName, in.payload, ip(remote),
+                            in.requestId);
                 } else if (in.id.startsWith(TEST_ID_PREFIX) && !WifiCrypto.isFresh(in.ts, now)
                         && clockSkewSeen.putIfAbsent(frameKey, Boolean.TRUE) == null) {
                     // A phone whose clock is off gets no answer to anything, and no hint why. A
@@ -316,6 +321,8 @@ final class WifiPeerTransport {
         }
         boolean deadlineSet = false;
         long readDeadline = 0L;
+        // Lets the phone tell a question asked again at its next address from a new one.
+        String requestId = WifiCrypto.newId();
         try {
             Socket s;
             while ((s = dial.next()) != null) {
@@ -331,8 +338,8 @@ final class WifiPeerTransport {
                     if (leftMs <= 0L) return null;
                     String id = WifiCrypto.newId();
                     WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
-                            payload, System.currentTimeMillis()), perHostReadCapMs, leftMs,
-                            dial::hasMore);
+                            payload, System.currentTimeMillis(), requestId), perHostReadCapMs,
+                            leftMs, dial::hasMore);
                     if (cancelled != null && cancelled.get()) return null;
                     if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
@@ -388,7 +395,7 @@ final class WifiPeerTransport {
                     if (leftMs <= 0L) break;
                     String id = TEST_ID_PREFIX + WifiCrypto.newId();
                     byte[] request = request(peer, id, localName, HotspotProtocol.CMD_PING,
-                            clock.getAsLong());
+                            clock.getAsLong(), "");
                     long sent = System.nanoTime();
                     WifiCrypto.Envelope out = ask(open, peer, id, request, probeCapMs, leftMs,
                             dial::hasMore);
@@ -408,9 +415,10 @@ final class WifiPeerTransport {
     }
 
     private static byte[] request(PeerKey peer, String id, String localName, String payload,
-                                  long nowMs) throws GeneralSecurityException {
+                                  long nowMs, String requestId)
+            throws GeneralSecurityException {
         return (WifiCrypto.seal(peer.key, new WifiCrypto.Envelope(id, nowMs, peer.selfMac,
-                localName, payload)) + "\n").getBytes(StandardCharsets.UTF_8);
+                localName, payload, requestId)) + "\n").getBytes(StandardCharsets.UTF_8);
     }
 
     /** Null unless what comes back answers this very request and is from that phone. */

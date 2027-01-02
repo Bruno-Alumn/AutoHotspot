@@ -484,9 +484,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     @objc private func startOffTimer(_ sender: NSMenuItem) {
         guard let phone = phone(for: sender) else { return }
-        let fireAtMs = Clock.nowMs() + Int64(sender.tag) * 60_000
-        store.setOffTimer(fireAtMs, for: phone.address)
-        armOffTimer(for: phone.address, fireAtMs: fireAtMs)
+        let delayMs = Int64(sender.tag) * 60_000
+        store.startOffTimer(afterMs: delayMs, for: phone.address)
+        armOffTimer(for: phone.address, delayMs: delayMs)
         render()
     }
 
@@ -498,11 +498,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     /// Picks saved timers up again after a relaunch or a sleep, unless they are long overdue.
     private func restoreOffTimers(minDelay: TimeInterval = 0) {
-        let nowMs = Clock.nowMs()
-        for (address, fireAtMs) in store.offTimers {
-            if store.isPinned(address),
-               OffTimer.restoreDelayMs(fireAtMs: fireAtMs, nowMs: nowMs) != nil {
-                armOffTimer(for: address, fireAtMs: fireAtMs, minDelay: minDelay)
+        for address in store.offTimers.keys {
+            if store.isPinned(address), let delayMs = store.resumeOffTimer(address) {
+                armOffTimer(for: address, delayMs: delayMs, minDelay: minDelay)
             } else {
                 cancelOffTimer(for: address)
             }
@@ -559,10 +557,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleAfterWake, execute: work)
     }
 
-    private func armOffTimer(for address: String, fireAtMs: Int64, minDelay: TimeInterval = 0) {
+    private func armOffTimer(for address: String, delayMs: Int64, minDelay: TimeInterval = 0) {
         offTimers[address]?.invalidate()
-        let remaining = Double(OffTimer.remainingMs(fireAtMs: fireAtMs, nowMs: Clock.nowMs())) / 1000
-        let timer = Timer(timeInterval: max(minDelay, remaining), repeats: false) {
+        let timer = Timer(timeInterval: max(minDelay, Double(delayMs) / 1000), repeats: false) {
             [weak self] _ in self?.offTimerFired(address)
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -584,24 +581,18 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     }
 
     private func offTimerFired(_ address: String) {
-        let fireAtMs = store.offTimers[address]
-        cancelOffTimer(for: address)
         let settleGraceMs = Int64(Self.settleAfterWake * 1000) + 5_000
-        if let fireAtMs,
-           OffTimer.restoreDelayMs(fireAtMs: fireAtMs, nowMs: Clock.nowMs(),
-                                   graceMs: settleGraceMs) == nil {
-            render()
-            return
-        }
-        if let phone = store.pinned.first(where: { $0.address == address }) {
+        let isDue = store.offTimerDelayMs(address, graceMs: settleGraceMs) != nil
+        cancelOffTimer(for: address)
+        if isDue, let phone = store.pinned.first(where: { $0.address == address }) {
             send(.off, to: phone, because: "Timer")
         }
         render()
     }
 
-    private func offTimerRemainingMs(_ address: String, nowMs: Int64) -> Int64? {
-        guard offTimers[address] != nil, let fireAtMs = store.offTimers[address] else { return nil }
-        return OffTimer.remainingMs(fireAtMs: fireAtMs, nowMs: nowMs)
+    private func offTimerRemainingMs(_ address: String) -> Int64? {
+        guard offTimers[address] != nil else { return nil }
+        return store.offTimerLeftMs(address).map { max(0, $0) }
     }
 
     // MARK: Wi-Fi and Tailscale
@@ -875,7 +866,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         let unreachable = !phones.isEmpty && !phones.contains { courier.canReach($0.address) }
         button.appearsDisabled = unreachable
         let best = likelyBest(phones, now: now)
-        let next = phones.compactMap { offTimerRemainingMs($0.address, nowMs: nowMs) }.min()
+        let next = phones.compactMap { offTimerRemainingMs($0.address) }.min()
         let title = BarReadout.title(
             readout: showsReadout ? BarReadout.text(best?.candidate.status, nowMs: nowMs) : "",
             countdown: next.map { OffTimer.short(remainingMs: $0) } ?? "")
@@ -983,7 +974,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         for phone in phones {
             guard let row = items[phone.address] else { continue }
             let state = states[phone.address] ?? PhoneState()
-            let remaining = offTimerRemainingMs(phone.address, nowMs: nowMs)
+            let remaining = offTimerRemainingMs(phone.address)
             let asOf = staleTimestamp(for: state)
             row.header.attributedTitle = header(phone, state, timerMs: remaining, asOf: asOf,
                                                 nowMs: nowMs)

@@ -206,6 +206,25 @@ enum BarReadout {
     }
 }
 
+/// The Mac's clocks, which only a test replaces.
+struct TimerClock {
+    var wallMs: () -> Int64
+    /// Since some moment before the Mac started, sleep included. Nobody can set it.
+    var elapsedMs: () -> Int64
+    /// Changes with every restart of the Mac; empty when unknown.
+    var bootId: () -> String
+
+    static let system = TimerClock(
+        wallMs: Clock.nowMs,
+        elapsedMs: { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000) },
+        bootId: {
+            var buffer = [CChar](repeating: 0, count: 64)
+            var size = buffer.count
+            guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else { return "" }
+            return String(cString: buffer)
+        })
+}
+
 /// A local countdown that turns one phone's hotspot off, following HotspotSleepTimer.java.
 enum OffTimer {
     static let presetMinutes = [30, 60]

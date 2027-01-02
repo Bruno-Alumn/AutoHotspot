@@ -579,6 +579,30 @@ func transportTests() {
         expectEqual(phone.handled, ["Mac|PING"])
     }
 
+    test("asking the next address is the same request, and a second click is another") {
+        let lock = NSLock()
+        var frames: [WifiCrypto.Envelope] = []
+        let phone = PretendPhone(key: key)
+        // The first answer of every exchange gets lost on the way back.
+        let answer: (String) -> String? = { line in
+            lock.lock()
+            defer { lock.unlock() }
+            if let frame = WifiCrypto.open(key: key, frame: line) { frames.append(frame) }
+            return frames.count % 2 == 1 ? nil : phone.answer(line)
+        }
+        let addresses = [LineServer(answer), LineServer(answer)]
+        defer { ([phone.server] + addresses).forEach { $0.stop() } }
+        let targets = addresses.map { WifiTransport.Target.host("127.0.0.1", port: $0.port) }
+        for _ in 1...2 { expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING") }
+        expectEqual(frames.count, 4)
+        guard frames.count == 4 else { return }
+        expectEqual(Set(frames.map(\.id)).count, 4, "a phone drops a frame id it has seen")
+        expect(!frames[0].requestId.isEmpty)
+        expectEqual(frames[1].requestId, frames[0].requestId)
+        expectEqual(frames[3].requestId, frames[2].requestId)
+        expect(frames[2].requestId != frames[0].requestId)
+    }
+
     test("PathChangeFilter triggers only on transitions to a new satisfied interface set") {
         var filter = PathChangeFilter()
         expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "initial snapshot ignored")

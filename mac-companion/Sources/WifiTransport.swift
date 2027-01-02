@@ -108,7 +108,10 @@ final class WifiExchange {
     private var readDeadline: DispatchTime?
     /// Keeps the exchange alive until `finish` even when callers discard the return value.
     private var activeSelf: WifiExchange?
-    private var requestId = ""
+    /// The id of the frame that is waiting for its answer.
+    private var frameId = ""
+    /// Lets the phone tell a question asked again at its next address from a new one.
+    private let requestId = WifiCrypto.newId()
     private var sentAt = DispatchTime.now()
     private var received = Data()
     /// The first address that took a connection, whatever it answered.
@@ -309,14 +312,15 @@ final class WifiExchange {
         let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
         let id = (isTest ? WifiTransport.testIdPrefix : "") + WifiCrypto.newId()
         let envelope = WifiCrypto.Envelope(id: id, ts: Clock.nowMs(), fromMac: peer.selfMac,
-                                           fromName: localName, payload: payload)
+                                           fromName: localName, payload: payload,
+                                           requestId: isTest ? "" : requestId)
         guard let frame = try? WifiCrypto.seal(key: peer.key, envelope: envelope) else {
             Self.drop(connection)
             finish(nil)
             return
         }
         asking = connection
-        requestId = id
+        frameId = id
         sentAt = now
         received = Data()
         connection.send(content: Data((frame + "\n").utf8),
@@ -372,7 +376,7 @@ final class WifiExchange {
 
     private func answered(_ connection: NWConnection, line: Data) {
         let frame = String(decoding: line, as: UTF8.self)
-        guard let reply = WifiTransport.answer(in: frame, toRequest: requestId, from: peer) else {
+        guard let reply = WifiTransport.answer(in: frame, toRequest: frameId, from: peer) else {
             // Something else answers at that address.
             gaveNoAnswer(connection)
             return

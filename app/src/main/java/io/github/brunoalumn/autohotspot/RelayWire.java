@@ -40,6 +40,18 @@ final class RelayWire {
         return id.isEmpty() ? "" : name + "|" + id;
     }
 
+    /**
+     * As {@link #eventKey(String)}, and for a command that does something but carries no id of its
+     * own, the command and the id of the request it came in. That one is empty over Bluetooth and
+     * from older versions.
+     */
+    static String eventKey(String line, String requestId) {
+        String event = eventKey(line);
+        if (!event.isEmpty() || requestId == null || requestId.isEmpty()) return event;
+        String cmd = HotspotProtocol.normalizeCommand(line);
+        return HotspotProtocol.isAction(cmd) ? cmd + "|" + requestId : "";
+    }
+
     /** One visible line: names and numbers come from outside and end up in notifications. */
     static String clean(String raw, int max) {
         if (raw == null) return "";

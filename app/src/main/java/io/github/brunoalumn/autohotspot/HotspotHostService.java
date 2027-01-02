@@ -41,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * Lightweight listener for Host Mode (e.g. Z Flip5 / S24 Ultra) and for calls, texts and codes
@@ -75,18 +76,16 @@ public final class HotspotHostService extends Service {
 
     /** Process-wide, so restarting the service doesn't forget what was already handled. */
     private static final EventDedupe EVENTS = new EventDedupe();
-    /** Short window so a simultaneous Bluetooth + Wi-Fi command never triggers twice. */
+    /**
+     * Short window so a simultaneous Bluetooth + Wi-Fi command never triggers twice. Kept short,
+     * since a second tap after it is meant. A repeat over Wi-Fi is told by its request id.
+     */
     static final long COMMAND_DEDUPE_MS = 4_500L;
     static final class CommandDedupe {
         private final Map<String, Long> recent = new HashMap<>();
 
         synchronized boolean shouldSkip(String mac, String cmd, long nowMs) {
-            if (cmd == null) return false;
-            if (!HotspotProtocol.CMD_ON.equals(cmd)
-                    && !HotspotProtocol.CMD_OFF.equals(cmd)
-                    && !PhoneRinger.CMD_RING.equals(cmd)) {
-                return false;
-            }
+            if (!HotspotProtocol.isAction(cmd)) return false;
             recent.values().removeIf(ts -> nowMs < ts || nowMs - ts > COMMAND_DEDUPE_MS);
             String key = WifiPeerStore.normalizeMac(mac) + "|" + cmd;
             Long prev = recent.get(key);
@@ -258,10 +257,10 @@ public final class HotspotHostService extends Service {
         Context app = getApplicationContext();
         wifiServer = new WifiPeerTransport.Server(WifiPeerTransport.PORT,
                 () -> WifiPeerStore.peerKeys(app), () -> PeerRelayClient.localName(app), replays(app),
-                (peer, fromName, payload, remoteIp) -> {
+                (peer, fromName, payload, remoteIp, requestId) -> {
                     PeerRelayClient.noteWifi(app, peer.mac, remoteIp);
                     return dispatch(app, payload, peer.mac, fromName,
-                            PeerRelayClient.Route.ofRemoteIp(remoteIp));
+                            PeerRelayClient.Route.ofRemoteIp(remoteIp), requestId);
                 });
         wifiServer.start();
         discovery = new LanDiscovery(app);
@@ -484,7 +483,7 @@ public final class HotspotHostService extends Service {
                     WifiPeerTransport.MAX_LINE_BYTES, PeerRelayClient.COMMAND_BUDGET_MS);
             PeerRelayClient.noteBluetooth(remote.getAddress());
             String resp = dispatch(getApplicationContext(), line, remote.getAddress(), senderName,
-                    PeerRelayClient.Route.BLUETOOTH);
+                    PeerRelayClient.Route.BLUETOOTH, "");
             if (line != null && line.startsWith(WifiPeerStore.CMD_WIFI_SYNC_PREFIX)) {
                 // The first key makes this phone worth finding on the Wi-Fi.
                 LanDiscovery.refreshActive();
@@ -507,12 +506,21 @@ public final class HotspotHostService extends Service {
      * {@code route} is the link the line came over.
      */
     private static String dispatch(Context app, String line, String mac, String senderName,
-                                   PeerRelayClient.Route route) {
+                                   PeerRelayClient.Route route, String requestId) {
         if (line == null) return HotspotProtocol.RESP_ERR_PREFIX + "UNKNOWN_COMMAND";
-        String event = RelayWire.eventKey(line);
-        if (event.isEmpty()) return handleNoted(app, line, mac, senderName, route);
-        return EVENTS.run(WifiPeerStore.normalizeMac(mac) + "|" + event, System.currentTimeMillis(),
+        return once(EVENTS, mac, line, requestId, System.currentTimeMillis(),
                 () -> handleNoted(app, line, mac, senderName, route));
+    }
+
+    /**
+     * A call, a text or a command that arrives again, over the other link or at another address of
+     * this phone, gets the first answer and isn't carried out a second time.
+     */
+    static String once(EventDedupe events, String mac, String line, String requestId, long nowMs,
+                       Supplier<String> work) {
+        String event = RelayWire.eventKey(line, requestId);
+        return event.isEmpty() ? work.get()
+                : events.run(WifiPeerStore.normalizeMac(mac) + "|" + event, nowMs, work);
     }
 
     /** Handles the line and notes a call, a text or a code in the list of recent activity. */

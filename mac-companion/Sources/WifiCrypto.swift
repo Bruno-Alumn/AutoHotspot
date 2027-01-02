@@ -22,6 +22,9 @@ enum WifiCrypto {
         var fromMac: String
         var fromName: String
         var payload: String
+        /// The same in every frame that asks one thing, while each frame has its own `id`. Empty
+        /// in answers, and from versions that don't send it; those ignore it, too.
+        var requestId = ""
     }
 
     enum SealError: Error {
@@ -67,7 +70,8 @@ enum WifiCrypto {
               ts.isFinite, abs(ts) < 9e15,
               let payload = json.exactString("payload") else { return nil }
         return Envelope(id: id, ts: Int64(ts), fromMac: json.string("fromMac") ?? "",
-                        fromName: json.string("fromName") ?? "", payload: payload)
+                        fromName: json.string("fromName") ?? "", payload: payload,
+                        requestId: json.string("req") ?? "")
     }
 
     static func isFresh(ts: Int64, nowMs: Int64) -> Bool {
@@ -78,10 +82,11 @@ enum WifiCrypto {
 
     /// The same keys in the same order as Android writes them.
     private static func encode(_ envelope: Envelope) throws -> Data {
-        let fields: [(String, Any)] = [("id", envelope.id), ("ts", NSNumber(value: envelope.ts)),
+        var fields: [(String, Any)] = [("id", envelope.id), ("ts", NSNumber(value: envelope.ts)),
                                        ("fromMac", envelope.fromMac),
                                        ("fromName", envelope.fromName),
                                        ("payload", envelope.payload)]
+        if !envelope.requestId.isEmpty { fields.append(("req", envelope.requestId)) }
         var json = Data("{".utf8)
         for (index, field) in fields.enumerated() {
             guard let value = try? JSONSerialization.data(withJSONObject: field.1,

@@ -34,6 +34,7 @@ final class PhoneStore {
 
     private let defaults: UserDefaults
     private let secrets: SecretStore
+    private let clock: TimerClock
     /// Read once on success, so the keychain is asked at most once per launch.
     private var cachedKeys: [String: String]?
     private var keysUnavailable = false
@@ -48,9 +49,11 @@ final class PhoneStore {
     private static let hiddenKey = "hiddenPhones"
     private static let linksKey = "wifiLinks"
     private static let timersKey = "offTimers"
+    private static let timerEndsKey = "offTimerEnds"
 
-    init(defaults: UserDefaults = .standard, secrets: SecretStore) {
+    init(defaults: UserDefaults = .standard, secrets: SecretStore, clock: TimerClock = .system) {
         self.defaults = defaults
+        self.clock = clock
         self.secrets = secrets
     }
 
@@ -249,7 +252,8 @@ final class PhoneStore {
 
     // MARK: Turn-off timers
 
-    /// When each phone's hotspot is due to be turned off, in milliseconds since 1970.
+    /// When each phone's hotspot is due to be turned off, in milliseconds since 1970. After a
+    /// restart of the Mac this is all there is to go by.
     var offTimers: [String: Int64] {
         let saved = defaults.dictionary(forKey: Self.timersKey) as? [String: NSNumber] ?? [:]
         return saved.mapValues(\.int64Value)
@@ -259,5 +263,53 @@ final class PhoneStore {
         var saved = defaults.dictionary(forKey: Self.timersKey) as? [String: NSNumber] ?? [:]
         saved[address] = fireAtMs.map { NSNumber(value: $0) }
         defaults.set(saved, forKey: Self.timersKey)
+        var ends = timerEnds
+        if ends.removeValue(forKey: address) != nil { defaults.set(ends, forKey: Self.timerEndsKey) }
+    }
+
+    func startOffTimer(afterMs delayMs: Int64, for address: String) {
+        let fireAtMs = clock.wallMs() + delayMs
+        setOffTimer(fireAtMs, for: address)
+        let boot = clock.bootId()
+        guard !boot.isEmpty else { return }
+        var ends = timerEnds
+        ends[address] = ["boot": boot, "end": NSNumber(value: clock.elapsedMs() + delayMs),
+                         "fireAt": NSNumber(value: fireAtMs)]
+        defaults.set(ends, forKey: Self.timerEndsKey)
+    }
+
+    /// Time until the phone's hotspot is turned off, negative once that has passed. Until the Mac
+    /// restarts this doesn't go by the clock: setting that forward would drop the timer as one
+    /// that was missed, and setting it back would keep the hotspot on for longer.
+    func offTimerLeftMs(_ address: String) -> Int64? {
+        guard let fireAtMs = offTimers[address] else { return nil }
+        // An older version only writes `offTimers`, so an end that doesn't match is a former one.
+        if let end = timerEnds[address], (end["fireAt"] as? NSNumber)?.int64Value == fireAtMs,
+           let boot = end["boot"] as? String, boot == clock.bootId(),
+           let endMs = (end["end"] as? NSNumber)?.int64Value {
+            return endMs - clock.elapsedMs()
+        }
+        return fireAtMs - clock.wallMs()
+    }
+
+    /// Delay until the turn-off: 0 when slightly overdue, nil when too late or without a timer.
+    func offTimerDelayMs(_ address: String, graceMs: Int64 = 0) -> Int64? {
+        offTimerLeftMs(address).flatMap {
+            OffTimer.restoreDelayMs(fireAtMs: $0, nowMs: 0, graceMs: graceMs)
+        }
+    }
+
+    /// `offTimerDelayMs` for a timer picked up after a relaunch or a sleep. Saves its end anew,
+    /// since the clock may have been changed, or the Mac restarted, in the meantime.
+    func resumeOffTimer(_ address: String) -> Int64? {
+        guard let leftMs = offTimerLeftMs(address),
+              let delayMs = offTimerDelayMs(address) else { return nil }
+        startOffTimer(afterMs: leftMs, for: address)
+        return delayMs
+    }
+
+    /// The end of each timer by `TimerClock.elapsedMs`, and the run of the Mac in which it holds.
+    private var timerEnds: [String: [String: Any]] {
+        defaults.dictionary(forKey: Self.timerEndsKey) as? [String: [String: Any]] ?? [:]
     }
 }

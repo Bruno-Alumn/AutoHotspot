@@ -146,6 +146,27 @@ func interopTests() {
         expectEqual(ask([target], peer, "SELF_DESTRUCT")?.payload, "ERR:UNKNOWN_COMMAND")
     }
 
+    test("Android does a command once when its first answer was lost, and again on a second click") {
+        let before = phone.command("handled") ?? ""
+        let lock = NSLock()
+        var questions = 0
+        let path: (String) -> String? = { line in
+            let answer = LineServer.send(line, toPort: phone.port)
+            lock.lock()
+            defer { lock.unlock() }
+            questions += 1
+            return questions % 2 == 1 ? nil : answer
+        }
+        let addresses = [LineServer(path), LineServer(path)]
+        defer { addresses.forEach { $0.stop() } }
+        let targets = addresses.map { WifiTransport.Target.host("127.0.0.1", port: $0.port) }
+        expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING")
+        expectEqual(questions, 2)
+        expectEqual(phone.command("handled"), before + "\tMac Tests|RING")
+        expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING")
+        expectEqual(phone.command("handled"), before + "\tMac Tests|RING\tMac Tests|RING")
+    }
+
     test("long texts survive both ways") {
         let body = "ECHO:" + String(repeating: "ñ📱 \"quoted\" </tag> \\ ", count: 1_500)
         expectEqual(ask([target], peer, body)?.payload, body)

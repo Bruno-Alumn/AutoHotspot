@@ -94,6 +94,28 @@ private func phoneAnswer(to line: String, phoneKey: String = "", tailscaleIp: St
             agreed)
 }
 
+/// A Mac whose clocks a test moves.
+private final class FakeMac {
+    var wall: Int64 = now
+    private var elapsed: Int64 = 5_000_000
+    private var boot = 1
+
+    var clock: TimerClock {
+        TimerClock(wallMs: { self.wall }, elapsedMs: { self.elapsed }, bootId: { "boot-\(self.boot)" })
+    }
+
+    func pass(_ ms: Int64) {
+        wall += ms
+        elapsed += ms
+    }
+
+    func restart(afterMs ms: Int64) {
+        wall += ms
+        elapsed = 1_000
+        boot += 1
+    }
+}
+
 func linkTests() {
     suite("Wi-Fi and Tailscale links")
 
@@ -498,6 +520,91 @@ func linkTests() {
             store.setOffTimer(nil, for: "a")
             expectEqual(store.offTimers, ["b": now + 60 * 60_000])
         }
+    }
+
+    test("changing the Mac's clock neither drops nor delays a turn-off timer") {
+        for change in [-3 * 60, -10, 6, 3 * 60] as [Int64] {
+            withFreshDefaults { defaults in
+                let mac = FakeMac()
+                let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+                store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+                mac.pass(20 * 60_000)
+                mac.wall += change * 60_000
+                expectEqual(store.offTimerLeftMs("a"), 10 * 60_000, "\(change) min")
+                mac.pass(10 * 60_000)
+                expectEqual(store.offTimerDelayMs("a"), 0, "\(change) min")
+                // Relaunched without a restart of the Mac.
+                let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                            clock: mac.clock)
+                expectEqual(relaunched.resumeOffTimer("a"), 0, "\(change) min")
+            }
+        }
+    }
+
+    test("a turn-off timer counts the time the Mac sleeps") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            // Asleep from the 5th minute to the 25th, with the clock corrected on wake-up.
+            store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+            mac.pass(25 * 60_000)
+            mac.wall += 7 * 60_000
+            expectEqual(store.resumeOffTimer("a"), 5 * 60_000)
+            // Asleep past the end: sent when that is recent, dropped from five minutes on.
+            mac.pass(9 * 60_000)
+            expectEqual(store.resumeOffTimer("a"), 0)
+            expectEqual(store.offTimerLeftMs("a"), -4 * 60_000, "waking up doesn't make it younger")
+            mac.pass(60_000)
+            expectNil(store.resumeOffTimer("a"))
+            expectEqual(store.offTimerDelayMs("a", graceMs: 10_000), 0,
+                        "held for the radios to come back")
+            mac.pass(10_000)
+            expectNil(store.offTimerDelayMs("a", graceMs: 10_000))
+        }
+    }
+
+    test("after a restart of the Mac its clock counts, and then no longer") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.startOffTimer(afterMs: 30 * 60_000, for: "a")
+            store.startOffTimer(afterMs: 5 * 60_000, for: "late")
+            mac.restart(afterMs: 10 * 60_000)
+            let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                        clock: mac.clock)
+            expectEqual(relaunched.resumeOffTimer("a"), 20 * 60_000)
+            expectNil(relaunched.resumeOffTimer("late"))
+            mac.wall += 3 * 60 * 60_000
+            expectEqual(relaunched.offTimerLeftMs("a"), 20 * 60_000)
+        }
+    }
+
+    test("a timer saved by another version goes by the clock until it is picked up") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.startOffTimer(afterMs: 60 * 60_000, for: "a")
+            // An older version, run in between, only writes this one.
+            defaults.set(["a": NSNumber(value: mac.wall + 30 * 60_000)], forKey: "offTimers")
+            expectEqual(store.resumeOffTimer("a"), 30 * 60_000)
+            mac.wall += 60 * 60_000
+            expectEqual(store.offTimerLeftMs("a"), 30 * 60_000)
+            store.setOffTimer(nil, for: "a")
+            expectNil(store.offTimerLeftMs("a"))
+            expectNil(store.resumeOffTimer("a"))
+            expectNil(store.offTimerDelayMs("a"))
+        }
+    }
+
+    test("the Mac's own clocks are usable for a timer") {
+        let clock = TimerClock.system
+        expect(!clock.bootId().isEmpty)
+        expectEqual(clock.bootId(), clock.bootId())
+        let start = clock.elapsedMs()
+        Thread.sleep(forTimeInterval: 0.05)
+        let passed = clock.elapsedMs() - start
+        expect(passed >= 49 && passed < 5_000, "\(passed) ms")
+        expect(abs(clock.wallMs() - Clock.nowMs()) < 5_000)
     }
 
     test("clamps an out-of-range persisted port back to the default") {

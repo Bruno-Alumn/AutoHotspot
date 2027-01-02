@@ -3,8 +3,18 @@ package io.github.brunoalumn.autohotspot;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import io.github.brunoalumn.autohotspot.WifiPeerTransport.PeerKey;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 
 public final class HotspotHostServiceTest {
@@ -81,5 +91,113 @@ public final class HotspotHostServiceTest {
         // STATUS is never deduped.
         assertFalse(dedupe.shouldSkip("AA:BB:CC:DD:EE:01", HotspotProtocol.CMD_STATUS, t));
         assertFalse(dedupe.shouldSkip("AA:BB:CC:DD:EE:01", HotspotProtocol.CMD_STATUS, t + 10L));
+    }
+
+    /**
+     * A phone reached at two addresses, where the command gets through on the first and its answer
+     * doesn't come back. Returns what the phone did, {@code laterMs} passing between the two.
+     */
+    private static List<String> commandWhoseFirstAnswerIsLost(String command, long laterMs)
+            throws Exception {
+        PeerKey phone = new PeerKey("AA:BB:CC:DD:EE:01", "S24", "AA:BB:CC:DD:EE:02",
+                WifiCrypto.newKey());
+        PeerKey asker = new PeerKey(phone.selfMac, "Find N5", phone.mac, phone.key);
+        List<String> done = new CopyOnWriteArrayList<>();
+        AtomicLong now = new AtomicLong(1_700_000_000_000L);
+        HotspotHostService.CommandDedupe filter = new HotspotHostService.CommandDedupe();
+        EventDedupe events = new EventDedupe();
+        try (WifiPeerTransport.Server server = new WifiPeerTransport.Server(0,
+                     () -> List.of(asker), () -> "S24", new WifiCrypto.ReplayGuard(),
+                     (peer, fromName, payload, ip, requestId) -> {
+                         long at = now.get();
+                         return HotspotHostService.once(events, peer.mac, payload, requestId, at,
+                                 () -> {
+                                     if (!filter.shouldSkip(peer.mac, payload, at)) {
+                                         done.add(payload);
+                                     }
+                                     return HotspotProtocol.responseFor(payload, "S24");
+                                 });
+                     });
+             ServerSocket lan = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
+             ServerSocket tailscale = new ServerSocket(lan.getLocalPort(), 5,
+                     InetAddress.getByName("::1"))) {
+            server.start();
+            for (int i = 0; i < 100 && server.boundPort() < 0; i++) Thread.sleep(20L);
+            // Whichever address is asked first loses the answer.
+            AtomicInteger questions = new AtomicInteger();
+            for (ServerSocket address : List.of(lan, tailscale)) {
+                Thread path = new Thread(() -> {
+                    try (Socket in = address.accept();
+                         Socket out = new Socket("127.0.0.1", server.boundPort())) {
+                        String frame = WifiPeerTransport.readLine(in, 100_000, 5_000L);
+                        boolean lost = questions.getAndIncrement() == 0;
+                        out.getOutputStream().write((frame + "\n").getBytes(StandardCharsets.UTF_8));
+                        String answer = WifiPeerTransport.readLine(out, 100_000, 3_000L);
+                        now.addAndGet(laterMs);
+                        if (lost) Thread.sleep(2_000L);
+                        else in.getOutputStream().write((answer + "\n")
+                                .getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored) {}
+                });
+                path.setDaemon(true);
+                path.start();
+            }
+            WifiPeerTransport.Reply reply = WifiPeerTransport.exchange(
+                    List.of("127.0.0.1", "::1"), lan.getLocalPort(), phone, "Find N5", command,
+                    1_000, 5_000, null, null, 500L);
+            assertEquals(2, questions.get());
+            assertNotNull("the second address answers", reply);
+            assertTrue(reply.payload, HotspotProtocol.isSuccessResponse(command, reply.payload));
+        }
+        return done;
+    }
+
+    @Test
+    public void aCommandWhoseAnswerWasLostIsNotRepeatedByTheSecondAddress() throws Exception {
+        for (String command : List.of(PhoneRinger.CMD_RING, HotspotProtocol.CMD_ON,
+                HotspotProtocol.CMD_OFF)) {
+            assertEquals(List.of(command), commandWhoseFirstAnswerIsLost(command,
+                    WifiPeerTransport.PER_HOST_READ_CAP_MS));
+        }
+    }
+
+    @Test
+    public void onlyTheSameRequestCountsAsARepeat() {
+        for (String cmd : List.of(PhoneRinger.CMD_RING, HotspotProtocol.CMD_ON,
+                HotspotProtocol.CMD_OFF)) {
+            assertEquals(cmd + "|tap-1", RelayWire.eventKey(cmd, "tap-1"));
+            // A second tap is a new request.
+            assertEquals(cmd + "|tap-2", RelayWire.eventKey(" " + cmd.toLowerCase() + " ", "tap-2"));
+            // Bluetooth and older versions send no id, which leaves it to the short window.
+            assertEquals("", RelayWire.eventKey(cmd, ""));
+            assertEquals("", RelayWire.eventKey(cmd, null));
+        }
+        // Asking twice is harmless, and the second answer is the fresher one.
+        assertEquals("", RelayWire.eventKey(HotspotProtocol.CMD_STATUS, "tap-1"));
+        assertEquals("", RelayWire.eventKey(HotspotProtocol.CMD_PING, "tap-1"));
+        // A text keeps its own id, which also holds across Bluetooth and Wi-Fi.
+        assertEquals("SMS_SEND|7", RelayWire.eventKey("SMS_SEND:{\"id\":\"7\"}", "tap-1"));
+    }
+
+    @Test
+    public void aSecondTapAfterTheShortWindowStillRuns() {
+        HotspotHostService.CommandDedupe filter = new HotspotHostService.CommandDedupe();
+        EventDedupe events = new EventDedupe();
+        AtomicInteger rings = new AtomicInteger();
+        long t = 1_700_000_000_000L;
+        // The first tap, its repeat at the second address, and a tap made right after that.
+        long[] at = {t, t + 7_500L, t + 7_600L};
+        String[] request = {"tap-1", "tap-1", "tap-2"};
+        for (int i = 0; i < at.length; i++) {
+            long now = at[i];
+            assertEquals(PhoneRinger.RESP_OK_RING, HotspotHostService.once(events,
+                    "AA:BB:CC:DD:EE:01", PhoneRinger.CMD_RING, request[i], now, () -> {
+                        if (!filter.shouldSkip("AA:BB:CC:DD:EE:01", PhoneRinger.CMD_RING, now)) {
+                            rings.incrementAndGet();
+                        }
+                        return PhoneRinger.RESP_OK_RING;
+                    }));
+        }
+        assertEquals(2, rings.get());
     }
 }

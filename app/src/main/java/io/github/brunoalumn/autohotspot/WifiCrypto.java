@@ -37,13 +37,24 @@ final class WifiCrypto {
         final String fromMac;
         final String fromName;
         final String payload;
+        /**
+         * The same in every frame that asks one thing, while each frame has its own {@link #id}.
+         * Empty in answers, and from versions that don't send it; those ignore it, too.
+         */
+        final String requestId;
 
         Envelope(String id, long ts, String fromMac, String fromName, String payload) {
+            this(id, ts, fromMac, fromName, payload, "");
+        }
+
+        Envelope(String id, long ts, String fromMac, String fromName, String payload,
+                 String requestId) {
             this.id = id == null ? "" : id;
             this.ts = ts;
             this.fromMac = fromMac == null ? "" : fromMac;
             this.fromName = fromName == null ? "" : fromName;
             this.payload = payload == null ? "" : payload;
+            this.requestId = requestId == null ? "" : requestId;
         }
     }
 
@@ -81,13 +92,14 @@ final class WifiCrypto {
         }
         byte[] plain;
         try {
-            plain = new JSONObject()
+            JSONObject o = new JSONObject()
                     .put("id", envelope.id)
                     .put("ts", envelope.ts)
                     .put("fromMac", envelope.fromMac)
                     .put("fromName", envelope.fromName)
-                    .put("payload", envelope.payload)
-                    .toString().getBytes(StandardCharsets.UTF_8);
+                    .put("payload", envelope.payload);
+            if (!envelope.requestId.isEmpty()) o.put("req", envelope.requestId);
+            plain = o.toString().getBytes(StandardCharsets.UTF_8);
         } catch (org.json.JSONException e) {
             throw new GeneralSecurityException("Envelope not encodable", e);
         }
@@ -116,7 +128,8 @@ final class WifiCrypto {
             return new Envelope(o.getString("id"), o.getLong("ts"),
                     RelayWire.optString(o, "fromMac"),
                     RelayWire.optString(o, "fromName"),
-                    o.getString("payload"));
+                    o.getString("payload"),
+                    RelayWire.optString(o, "req"));
         } catch (GeneralSecurityException | IllegalArgumentException | org.json.JSONException e) {
             return null;
         }

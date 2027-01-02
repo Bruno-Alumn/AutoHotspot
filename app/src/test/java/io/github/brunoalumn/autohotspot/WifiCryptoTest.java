@@ -35,6 +35,16 @@ public final class WifiCryptoTest {
     }
 
     @Test
+    public void aRequestIdIsOptional() throws Exception {
+        assertEquals("", WifiCrypto.open(KEY, WifiCrypto.seal(KEY, envelope())).requestId);
+        Envelope out = WifiCrypto.open(KEY, WifiCrypto.seal(KEY,
+                new Envelope("frame-1", NOW, "m", "n", "RING", "tap-1")));
+        assertEquals("tap-1", out.requestId);
+        assertEquals("frame-1", out.id);
+        assertEquals("RING", out.payload);
+    }
+
+    @Test
     public void frameIsIvThenCiphertextThenTag() throws Exception {
         String frame = WifiCrypto.seal(KEY, new Envelope("i", 1L, "m", "n", "p"));
         int plain = "{\"id\":\"i\",\"ts\":1,\"fromMac\":\"m\",\"fromName\":\"n\",\"payload\":\"p\"}".length();

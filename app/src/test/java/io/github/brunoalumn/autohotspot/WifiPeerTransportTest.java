@@ -40,7 +40,7 @@ public final class WifiPeerTransportTest {
     @Before
     public void listenOnTheSamsung() throws Exception {
         server = new Server(0, () -> List.of(stranger, oppo), () -> "S24",
-                new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip) -> {
+                new WifiCrypto.ReplayGuard(), (peer, fromName, payload, ip, requestId) -> {
                     handled.add(peer.mac + " " + fromName + " " + ip + " " + payload);
                     return "PONG:S24";
                 });
