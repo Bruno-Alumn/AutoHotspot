@@ -535,4 +535,122 @@ func courierTests() {
             expectEqual(store.offTimerLeftMs(addrA), 30 * 60_000)
         }
     }
+
+    test("a sleep-interrupted turn-off retry skips turning off a hotspot enabled since on the phone") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+            var sent: [(payload: String, reqId: String?)] = []
+            var pending: [(WifiTransport.Reply?) -> Void] = []
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: BluetoothLink(),
+                isPairedCheck: { _ in true },
+                wifiRequestRunner: { _, _, _, payload, reqId, _, _, completion in
+                    sent.append((payload, reqId))
+                    pending.append(completion)
+                    return {}
+                })
+
+            // Timer fires on time: sends HOTSPOT_OFF directly without an extra STATUS.
+            store.startOffTimer(afterMs: 30 * 60_000, for: addrA)
+            mac.pass(30 * 60_000)
+            expect(store.offTimerIsDue(addrA))
+            expect(courier.sendDueTurnOff(to: addrA) { _ in })
+            expectEqual(sent.count, 1)
+            expectEqual(sent[0].payload, "HOTSPOT_OFF")
+            let firstReqId = sent[0].reqId
+            expect(firstReqId != nil && !firstReqId!.isEmpty)
+
+            // Mac sleeps before the phone answers; user turns hotspot on 1 min later; Mac wakes at 2 min.
+            courier.willSleep()
+            mac.pass(2 * 60_000)
+            expectEqual(store.resumeOffTimer(addrA), 0)
+            mac.pass(5_000)
+            expect(store.offTimerIsDue(addrA, graceMs: 10_000))
+            var outcome: TurnOffOutcome?
+            expect(courier.sendDueTurnOff(to: addrA) { outcome = $0 })
+            expectEqual(sent.count, 2)
+            expectEqual(sent[1].payload, "STATUS", "overdue retry checks STATUS first")
+
+            // Phone reports hotspot was turned on 65 s ago (< 125 s overdue): must NOT turn off.
+            pending[1](WifiTransport.Reply(
+                payload: "STATUS:{\"host\":\"S24\",\"bat\":80,\"onAge\":65000}",
+                remoteIp: "192.168.1.30"))
+            expect(waitOnMain { outcome != nil })
+            if case .skippedTurnedOnSince(_, let status)? = outcome {
+                expectEqual(status.hotspotOnAgeMs, 65_000)
+            } else {
+                expect(false, "expected skippedTurnedOnSince")
+            }
+            expectEqual(sent.count, 2, "must not send HOTSPOT_OFF after newer wake")
+            expectNil(store.offTimers[addrA], "skipped timer is settled")
+        }
+    }
+
+    test("a sleep-interrupted turn-off retry still sends HOTSPOT_OFF with the same request id when not turned on since") {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+            var sent: [(payload: String, reqId: String?)] = []
+            var pending: [(WifiTransport.Reply?) -> Void] = []
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: BluetoothLink(),
+                isPairedCheck: { _ in true },
+                wifiRequestRunner: { _, _, _, payload, reqId, _, _, completion in
+                    sent.append((payload, reqId))
+                    pending.append(completion)
+                    return {}
+                })
+
+            store.startOffTimer(afterMs: 30 * 60_000, for: addrA)
+            mac.pass(30 * 60_000)
+            expect(store.offTimerIsDue(addrA))
+            expect(courier.sendDueTurnOff(to: addrA) { _ in })
+            let firstReqId = sent[0].reqId
+
+            courier.willSleep()
+            mac.pass(2 * 60_000)
+            expectEqual(store.resumeOffTimer(addrA), 0)
+            mac.pass(5_000)
+            expect(store.offTimerIsDue(addrA, graceMs: 10_000))
+
+            // Also simulate a concurrent readout STATUS poll already in flight at wake settle.
+            var readoutReply: DeliveryResult?
+            expect(courier.send("STATUS", to: addrA, priority: .background) { readoutReply = $0 })
+            var outcome: TurnOffOutcome?
+            expect(courier.sendDueTurnOff(to: addrA) { outcome = $0 })
+            expectEqual(sent.count, 2, "must coalesce onto in-flight STATUS")
+            expectEqual(sent[1].payload, "STATUS")
+
+            // Phone reports hotspot was turned on 32 min ago (>= 125 s overdue): must turn off.
+            pending[1](WifiTransport.Reply(
+                payload: "STATUS:{\"host\":\"S24\",\"bat\":80,\"onAge\":1920000}",
+                remoteIp: "192.168.1.30"))
+            expect(waitOnMain { sent.count == 3 && readoutReply != nil })
+            expectEqual(sent[2].payload, "HOTSPOT_OFF")
+            expectEqual(sent[2].reqId, firstReqId, "retry reuses timer request id for EventDedupe")
+            pending[2](WifiTransport.Reply(payload: "OK:HOTSPOT_OFF", remoteIp: "192.168.1.30"))
+            expect(waitOnMain { outcome != nil })
+            if case .sent(.success(let d))? = outcome {
+                expectEqual(d.reply, "OK:HOTSPOT_OFF")
+            } else {
+                expect(false, "expected HOTSPOT_OFF success")
+            }
+            expectNil(store.offTimers[addrA])
+        }
+    }
 }

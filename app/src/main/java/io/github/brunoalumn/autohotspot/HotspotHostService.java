@@ -29,6 +29,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.IntentCompat;
@@ -41,6 +42,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -56,6 +58,45 @@ public final class HotspotHostService extends Service {
     private static final String CHANNEL_TRIGGER = "hotspot_trigger";
     private static final int NOTIF_SERVICE_ID = 1001;
     private static final int NOTIF_TRIGGER_ID = 1002;
+    /** System broadcast sent when Mobile Hotspot changes state; value 13 is WIFI_AP_STATE_ENABLED. */
+    static final String ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED";
+    static final String EXTRA_WIFI_AP_STATE = "wifi_state";
+    static final int WIFI_AP_STATE_ENABLED = 13;
+
+    /** Monotonic clock for hotspot-on age, which only a test replaces. */
+    static volatile LongSupplier elapsedClock = SystemClock::elapsedRealtime;
+    private static volatile long lastHotspotOnElapsedMs = -1L;
+
+    static void noteHotspotOn(long elapsedMs) {
+        if (elapsedMs >= 0L) lastHotspotOnElapsedMs = elapsedMs;
+    }
+
+    static void resetHotspotOnForTest() {
+        lastHotspotOnElapsedMs = -1L;
+    }
+
+    /** Milliseconds since the hotspot was last enabled on this phone, or -1 if unknown. */
+    static long hotspotOnAgeMs(long nowElapsedMs) {
+        long onAt = lastHotspotOnElapsedMs;
+        if (onAt < 0L || nowElapsedMs < onAt) {
+            return HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN;
+        }
+        return nowElapsedMs - onAt;
+    }
+
+    /** Records local hotspot toggles from WIFI_AP_STATE_CHANGED, ignoring sticky replays. */
+    static void onWifiApStateBroadcast(Intent intent, boolean initialSticky) {
+        if (intent == null) return;
+        onWifiApState(intent.getAction(), intent.getIntExtra(EXTRA_WIFI_AP_STATE, -1),
+                initialSticky);
+    }
+
+    static void onWifiApState(String action, int wifiApState, boolean initialSticky) {
+        if (initialSticky || !ACTION_WIFI_AP_STATE_CHANGED.equals(action)) return;
+        if (wifiApState == WIFI_AP_STATE_ENABLED) {
+            noteHotspotOn(elapsedClock.getAsLong());
+        }
+    }
 
     private volatile boolean running;
     private volatile BluetoothServerSocket serverSocket;
@@ -269,6 +310,10 @@ public final class HotspotHostService extends Service {
         bondReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                if (intent != null && ACTION_WIFI_AP_STATE_CHANGED.equals(intent.getAction())) {
+                    onWifiApStateBroadcast(intent, isInitialStickyBroadcast());
+                    return;
+                }
                 if (intent != null
                         && BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
                     int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
@@ -290,6 +335,7 @@ public final class HotspotHostService extends Service {
         };
         IntentFilter pairing = new IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
         pairing.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        pairing.addAction(ACTION_WIFI_AP_STATE_CHANGED);
         ContextCompat.registerReceiver(this, bondReceiver, pairing, ContextCompat.RECEIVER_EXPORTED);
         PeerRelayClient.execute(() -> {
             PeerRelayClient.forgetUnpaired(app);
@@ -569,7 +615,9 @@ public final class HotspotHostService extends Service {
         String cmd = HotspotProtocol.normalizeCommand(line);
         String hostName = PeerRelayClient.localName(app);
         if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
-            String status = HotspotProtocol.formatStatusResponse(liveStatus(app, hostName));
+            HotspotProtocol.HostStatus snap = liveStatus(app, hostName)
+                    .withHotspotOnAgeMs(hotspotOnAgeMs(elapsedClock.getAsLong()));
+            String status = HotspotProtocol.formatStatusResponse(snap);
             // After this app was reinstalled only the other phone still thinks the two are synced.
             WifiPeerStore.Link link = WifiPeerStore.find(app, mac);
             return (link == null || !link.isSynced()) && status.endsWith("}")
@@ -583,6 +631,7 @@ public final class HotspotHostService extends Service {
                 Log.i(TAG, "Refused wake: " + guard.reason);
                 return HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
             }
+            noteHotspotOn(elapsedClock.getAsLong());
         }
         if (!RECENT_COMMANDS.shouldSkip(mac, cmd, System.currentTimeMillis())) {
             Handler main = sharedMain();

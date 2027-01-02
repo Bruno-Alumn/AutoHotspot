@@ -131,6 +131,7 @@ func interopTests() {
         expectEqual(status.netType, "5G")
         expectEqual(status.signalBars, 4, "Android clamps 7 bars to 4 before sending")
         expect(!status.needsKey)
+        expectNil(status.hotspotOnAgeMs)
         expectEqual(status.updatedAtMs, 1_000)
         expectEqual(PhoneText.data(status, fresh: true, nowMs: 1_000),
                     "42.4 GB left · 3.5 GB/day · 12 of 30 days left")
@@ -144,6 +145,11 @@ func interopTests() {
             expect(command.isSuccess(reply.payload))
         }
         expectEqual(ask([target], peer, "SELF_DESTRUCT")?.payload, "ERR:UNKNOWN_COMMAND")
+        let afterWake = try unwrap(HostStatus(response: try unwrap(ask([target], peer, "STATUS")).payload,
+                                              nowMs: 2_000))
+        expect(afterWake.hotspotOnAgeMs != nil && afterWake.hotspotOnAgeMs! >= 0
+               && afterWake.hotspotOnAgeMs! < 10_000,
+               "Android STATUS reports onAge after HOTSPOT_ON: \(String(describing: afterWake.hotspotOnAgeMs))")
     }
 
     test("Android does a command once when its first answer was lost, and again on a second click") {
@@ -165,6 +171,27 @@ func interopTests() {
         expectEqual(phone.command("handled"), before + "\tMac Tests|RING")
         expectEqual(ask(targets, peer, "RING")?.payload, "OK:RING")
         expectEqual(phone.command("handled"), before + "\tMac Tests|RING\tMac Tests|RING")
+    }
+
+    test("a retried HOTSPOT_OFF with the same request id is deduplicated by Android") {
+        let before = phone.command("handled") ?? ""
+        let reqId = WifiCrypto.newId()
+        func sendOff() -> WifiTransport.Reply? {
+            let done = DispatchSemaphore(value: 0)
+            var got: WifiTransport.Reply?
+            WifiExchange.start(targets: [target], peer: peer, localName: "Mac Tests",
+                               payload: "HOTSPOT_OFF", connectTimeout: 2, readTimeout: 4,
+                               requestId: reqId, callbackQueue: .global()) {
+                got = $0
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 5)
+            return got
+        }
+        expectEqual(sendOff()?.payload, "OK:HOTSPOT_OFF")
+        expectEqual(sendOff()?.payload, "OK:HOTSPOT_OFF")
+        expectEqual(phone.command("handled"), before + "\tMac Tests|HOTSPOT_OFF",
+                    "same requestId across retries must execute HOTSPOT_OFF once")
     }
 
     test("long texts survive both ways") {

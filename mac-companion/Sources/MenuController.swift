@@ -590,7 +590,40 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         // The courier settles the saved timer once the phone has answered or can't be reached.
         if store.offTimerIsDue(address, graceMs: settleGraceMs),
            let phone = store.pinned.first(where: { $0.address == address }) {
-            send(.off, to: phone, because: "Timer")
+            let busyKey = "cmd:\(address):timer_off"
+            let started = courier.sendDueTurnOff(to: address) { [weak self] outcome in
+                guard let self else { return }
+                self.busyKeys.remove(busyKey)
+                switch outcome {
+                case .sent(let result):
+                    self.commandFinished(.off, phone, result, "Timer")
+                case .skippedTurnedOnSince(let delivery, let status):
+                    guard self.store.isPinned(address) else {
+                        self.clearBusyIfIdle()
+                        return
+                    }
+                    var state = self.states[address] ?? PhoneState()
+                    state.status = status
+                    state.route = delivery.route
+                    state.isStale = false
+                    state.lastAnsweredUptime = ProcessInfo.processInfo.systemUptime
+                    state.note = "Timer skipped — hotspot was turned on since."
+                    state.noteIsError = false
+                    self.states[address] = state
+                    self.clearBusyIfIdle()
+                    self.render()
+                case .cancelled:
+                    if self.states[address]?.note == "Timer: Sending turn-off…" {
+                        self.setNote(nil, for: address)
+                    }
+                    self.clearBusyIfIdle()
+                    self.render()
+                }
+            }
+            if started {
+                setNote("Timer: Sending turn-off…", for: address)
+                beginBusy(busyKey, "Contacting \(phone.name)")
+            }
         }
         render()
     }

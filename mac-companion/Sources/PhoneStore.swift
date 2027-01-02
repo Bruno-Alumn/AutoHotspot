@@ -50,6 +50,7 @@ final class PhoneStore {
     private static let linksKey = "wifiLinks"
     private static let timersKey = "offTimers"
     private static let timerEndsKey = "offTimerEnds"
+    private static let timerRequestIdsKey = "offTimerRequestIds"
 
     init(defaults: UserDefaults = .standard, secrets: SecretStore, clock: TimerClock = .system) {
         self.defaults = defaults
@@ -265,17 +266,34 @@ final class PhoneStore {
         defaults.set(saved, forKey: Self.timersKey)
         var ends = timerEnds
         if ends.removeValue(forKey: address) != nil { defaults.set(ends, forKey: Self.timerEndsKey) }
+        if fireAtMs == nil {
+            var ids = timerRequestIds
+            if ids.removeValue(forKey: address) != nil {
+                defaults.set(ids, forKey: Self.timerRequestIdsKey)
+            }
+        }
     }
 
-    func startOffTimer(afterMs delayMs: Int64, for address: String) {
+    func startOffTimer(afterMs delayMs: Int64, for address: String, requestId: String? = nil) {
         let fireAtMs = clock.wallMs() + delayMs
         setOffTimer(fireAtMs, for: address)
+        let reqId = (requestId?.isEmpty == false ? requestId : nil) ?? WifiCrypto.newId()
+        var ids = timerRequestIds
+        ids[address] = reqId
+        defaults.set(ids, forKey: Self.timerRequestIdsKey)
         let boot = clock.bootId()
         guard !boot.isEmpty else { return }
         var ends = timerEnds
         ends[address] = ["boot": boot, "end": NSNumber(value: clock.elapsedMs() + delayMs),
                          "fireAt": NSNumber(value: fireAtMs)]
         defaults.set(ends, forKey: Self.timerEndsKey)
+    }
+
+    /// Stable request id for this phone's active off timer, reused if sleep interrupts its send.
+    func offTimerRequestId(_ address: String) -> String? {
+        guard offTimers[address] != nil,
+              let id = timerRequestIds[address], !id.isEmpty else { return nil }
+        return id
     }
 
     /// Time until the phone's hotspot is turned off, negative once that has passed. Until the Mac
@@ -318,12 +336,17 @@ final class PhoneStore {
     func resumeOffTimer(_ address: String) -> Int64? {
         guard let leftMs = offTimerLeftMs(address),
               let delayMs = offTimerDelayMs(address) else { return nil }
-        startOffTimer(afterMs: leftMs, for: address)
+        let reqId = offTimerRequestId(address) ?? WifiCrypto.newId()
+        startOffTimer(afterMs: leftMs, for: address, requestId: reqId)
         return delayMs
     }
 
     /// The end of each timer by `TimerClock.elapsedMs`, and the run of the Mac in which it holds.
     private var timerEnds: [String: [String: Any]] {
         defaults.dictionary(forKey: Self.timerEndsKey) as? [String: [String: Any]] ?? [:]
+    }
+
+    private var timerRequestIds: [String: String] {
+        defaults.dictionary(forKey: Self.timerRequestIdsKey) as? [String: String] ?? [:]
     }
 }

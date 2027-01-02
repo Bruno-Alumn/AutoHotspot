@@ -71,12 +71,15 @@ struct HostStatus: Equatable {
     let signalBars: Int
     /// The phone holds no Wi-Fi key for this Mac, so the two have to sync again.
     let needsKey: Bool
+    /// Milliseconds since the phone's hotspot was last turned on, or nil when unknown.
+    let hotspotOnAgeMs: Int64?
     let updatedAtMs: Int64
 
     init(hostName: String = "", planEnabled: Bool, usageAccessGranted: Bool, remainingGb: Double,
          totalGb: Double, daysLeft: Int, batteryPct: Int, charging: Bool,
          cycleDays: Int = HostStatus.defaultCycleDays, netType: String = "",
-         signalBars: Int = HostStatus.unknownBars, needsKey: Bool = false, updatedAtMs: Int64) {
+         signalBars: Int = HostStatus.unknownBars, needsKey: Bool = false,
+         hotspotOnAgeMs: Int64? = nil, updatedAtMs: Int64) {
         self.hostName = hostName
         self.planEnabled = planEnabled
         self.usageAccessGranted = usageAccessGranted
@@ -89,6 +92,7 @@ struct HostStatus: Equatable {
         self.netType = netType.trimmingCharacters(in: .whitespacesAndNewlines)
         self.signalBars = Self.clampBars(signalBars)
         self.needsKey = needsKey
+        self.hotspotOnAgeMs = hotspotOnAgeMs.flatMap { $0 >= 0 ? $0 : nil }
         self.updatedAtMs = updatedAtMs
     }
 
@@ -110,6 +114,7 @@ struct HostStatus: Equatable {
                   netType: json.string("net") ?? "",
                   signalBars: json.int("sig") ?? Self.unknownBars,
                   needsKey: json.bool("nokey") ?? false,
+                  hotspotOnAgeMs: json.int64("onAge"),
                   updatedAtMs: nowMs)
     }
 
@@ -203,5 +208,10 @@ struct JSONFields {
     func int(_ key: String) -> Int? {
         guard let value = double(key), value.isFinite, abs(value) < 9e15 else { return nil }
         return Int(value)
+    }
+
+    func int64(_ key: String) -> Int64? {
+        guard let value = double(key), value.isFinite, abs(value) < 9e15 else { return nil }
+        return Int64(value)
     }
 }

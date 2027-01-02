@@ -84,7 +84,7 @@ Phones that were near at the last check get up to ten seconds to answer; the oth
 
 ### Turn-off timers
 
-The timer runs on this Mac, which sends the turn-off request when it ends, so the Mac has to be able to reach the phone then. Timers survive quitting the app and putting the Mac to sleep: one that ended in the meantime is sent as soon as the app is back, unless that is five minutes late or more, in which case it is dropped rather than sent late. The same goes for a turn-off that the Mac going to sleep cut short, unless you have woken that hotspot from this Mac since. Changing the Mac's clock doesn't move a timer.
+The timer runs on this Mac, which sends the turn-off request when it ends, so the Mac has to be able to reach the phone then. Timers survive quitting the app and putting the Mac to sleep: one that ended in the meantime is sent as soon as the app is back, unless that is five minutes late or more, in which case it is dropped rather than sent late. The same goes for a turn-off that the Mac going to sleep cut short, unless the hotspot has been turned on again since (from this Mac, or on newer Android builds from the phone or another device). Changing the Mac's clock doesn't move a timer.
 
 ## Out of Bluetooth range: Wi-Fi and Tailscale
 
@@ -122,7 +122,7 @@ AutoHotspot keeps a single menu-bar item for as long as it runs, under a fixed n
 ## Good to know
 
 - **Wake Hotspot** asks the phone to turn its hotspot on. The Mac doesn't join the Wi-Fi for you, but macOS can do so if you have saved that network with auto-join on.
-- AutoHotspot for Android 2.1.1 and later recognises this Mac as client-only and skips the calls and texts approval prompt. On older Android versions with **Share calls & texts** or login codes on, answer no when asked: the Mac shows none of them, and the link works either way.
+- Newer builds of AutoHotspot for Android (after 2.1.1) recognise this Mac as client-only and skip the calls and texts approval prompt. On Android 2.1.1 and earlier with **Share calls & texts** or login codes on, answer no when asked: the Mac shows none of them, and the link works either way.
 - The default build is signed ad hoc, so after a rebuild macOS may ask for Bluetooth access again, and for your password before the app can read its keys from the keychain. To avoid both, build with your own certificate: `CODESIGN_IDENTITY="Apple Development: …" ./build.sh`.
 - Nothing leaves your devices: the app talks to your paired phones and, only when you check for updates or have turned on the daily check, to GitHub.
 - The app's icon is drawn by `Tools/MakeIcon.swift` when building, so the repository holds no image files for it.

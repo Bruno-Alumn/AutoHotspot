@@ -15,9 +15,15 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.junit.After;
 import org.junit.Test;
 
 public final class HotspotHostServiceTest {
+    @After
+    public void resetHotspotOnTracker() {
+        HotspotHostService.resetHotspotOnForTest();
+        HotspotHostService.elapsedClock = android.os.SystemClock::elapsedRealtime;
+    }
     @Test
     public void nextBackoffDoublesAndCapsAtThirtySeconds() {
         assertEquals(3_000L, HotspotHostService.nextBackoffMs(0));
@@ -241,5 +247,45 @@ public final class HotspotHostServiceTest {
             assertTrue(line.length() < WifiPeerTransport.MAX_LINE_BYTES);
             assertEquals("", RelayWire.eventKey(line, real));
         }
+    }
+
+    @Test
+    public void tracksHotspotOnAgeFromLocalEnableAndIgnoresStickyOrOtherStates() {
+        AtomicLong elapsed = new AtomicLong(100_000L);
+        HotspotHostService.elapsedClock = elapsed::get;
+        assertEquals(HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN,
+                HotspotHostService.hotspotOnAgeMs(elapsed.get()));
+
+        // Remote HOTSPOT_ON or local enable records monotonic time.
+        HotspotHostService.noteHotspotOn(100_000L);
+        elapsed.set(145_000L);
+        assertEquals(45_000L, HotspotHostService.hotspotOnAgeMs(elapsed.get()));
+
+        // Clock before recorded time returns unknown instead of negative.
+        assertEquals(HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN,
+                HotspotHostService.hotspotOnAgeMs(90_000L));
+
+        // Sticky WIFI_AP_STATE_CHANGED replay must not overwrite the age.
+        HotspotHostService.resetHotspotOnForTest();
+        HotspotHostService.onWifiApStateBroadcast(null, false);
+        HotspotHostService.onWifiApState(HotspotHostService.ACTION_WIFI_AP_STATE_CHANGED,
+                HotspotHostService.WIFI_AP_STATE_ENABLED, true);
+        assertEquals("sticky replay must be ignored",
+                HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN,
+                HotspotHostService.hotspotOnAgeMs(elapsed.get()));
+
+        // Disabled/other states or wrong action do not record a wake.
+        HotspotHostService.onWifiApState(HotspotHostService.ACTION_WIFI_AP_STATE_CHANGED, 11, false);
+        HotspotHostService.onWifiApState("other.action",
+                HotspotHostService.WIFI_AP_STATE_ENABLED, false);
+        assertEquals(HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN,
+                HotspotHostService.hotspotOnAgeMs(elapsed.get()));
+
+        // Non-sticky WIFI_AP_STATE_ENABLED records monotonic elapsed time.
+        elapsed.set(200_000L);
+        HotspotHostService.onWifiApState(HotspotHostService.ACTION_WIFI_AP_STATE_CHANGED,
+                HotspotHostService.WIFI_AP_STATE_ENABLED, false);
+        elapsed.set(230_000L);
+        assertEquals(30_000L, HotspotHostService.hotspotOnAgeMs(elapsed.get()));
     }
 }

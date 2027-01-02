@@ -187,6 +187,13 @@ func protocolTests() {
             .dailyHeadroomGb(nowMs: now))
         expectNil(status("\"bat\":50")?.dailyHeadroomGb(nowMs: now))
     }
+
+    test("hotspotOnAgeMs parses optional onAge and ignores negative or missing values") {
+        expectNil(status("\"bat\":80")?.hotspotOnAgeMs)
+        expectNil(status("\"bat\":80,\"onAge\":-1")?.hotspotOnAgeMs)
+        expectEqual(status("\"bat\":80,\"onAge\":0")?.hotspotOnAgeMs, 0)
+        expectEqual(status("\"bat\":80,\"onAge\":45000")?.hotspotOnAgeMs, 45_000)
+    }
 }
 
 func wordingTests() {

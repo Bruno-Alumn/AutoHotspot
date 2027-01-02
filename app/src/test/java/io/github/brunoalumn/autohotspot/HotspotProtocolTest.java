@@ -57,6 +57,16 @@ public class HotspotProtocolTest {
         assertEquals("", withNulls.hostName);
         assertEquals("", withNulls.netType);
         assertEquals(50, withNulls.batteryPct);
+        assertEquals(HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN, withNulls.hotspotOnAgeMs);
+        assertFalse(wire.contains("\"onAge\""));
+
+        HotspotProtocol.HostStatus withOnAge = sent.withHotspotOnAgeMs(45_000L);
+        String wireWithAge = HotspotProtocol.formatStatusResponse(withOnAge);
+        assertTrue(wireWithAge.contains("\"onAge\":45000"));
+        HotspotProtocol.HostStatus parsedWithAge =
+                HotspotProtocol.parseStatusResponse(wireWithAge, now);
+        assertNotNull(parsedWithAge);
+        assertEquals(45_000L, parsedWithAge.hotspotOnAgeMs);
     }
 
     @Test public void rfcommListenerBackoffScalesExponentiallyAndCaps() {

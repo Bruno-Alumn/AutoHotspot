@@ -11,6 +11,16 @@ struct Delivery {
 
 typealias DeliveryResult = Result<Delivery, LinkError>
 
+/// What happened when a due turn-off timer ran.
+enum TurnOffOutcome {
+    /// HOTSPOT_OFF was sent (or the phone refused or could not be reached).
+    case sent(DeliveryResult)
+    /// The phone reported its hotspot was turned on after this timer ended, so turn-off was skipped.
+    case skippedTurnedOnSince(Delivery, HostStatus)
+    /// The timer was cancelled, settled, or superseded before HOTSPOT_OFF went out.
+    case cancelled
+}
+
 /// Sends one line to one phone and reports its answer, over Bluetooth when the phone is near and
 /// over encrypted Wi-Fi or Tailscale when it isn't. Follows the Android app's
 /// PeerRelayClient.java. Main thread only.
@@ -30,11 +40,19 @@ final class PhoneCourier {
     private static let resyncAfterMs: Int64 = 12 * 60 * 60_000
     private static let syncRetryAfter: TimeInterval = 30 * 60
     private static let keyLostRetryAfter: TimeInterval = 60
+    /// Turn-offs overdue by this much (e.g. after sleep or relaunch) verify STATUS first.
+    static let overdueCheckThresholdMs: Int64 = 2_000
 
     typealias WifiRunner = (
         _ targets: [WifiTransport.Target], _ peer: WifiTransport.Peer, _ localName: String,
         _ payload: String, _ connectTimeout: TimeInterval, _ readTimeout: TimeInterval,
         _ completion: @escaping (WifiTransport.Reply?) -> Void
+    ) -> () -> Void
+
+    typealias WifiRequestRunner = (
+        _ targets: [WifiTransport.Target], _ peer: WifiTransport.Peer, _ localName: String,
+        _ payload: String, _ requestId: String?, _ connectTimeout: TimeInterval,
+        _ readTimeout: TimeInterval, _ completion: @escaping (WifiTransport.Reply?) -> Void
     ) -> () -> Void
 
     typealias ProbeRunner = (
@@ -46,8 +64,10 @@ final class PhoneCourier {
     private final class Exchange {
         let address: String
         let line: String
+        let requestId: String?
         let startedUptime = ProcessInfo.processInfo.systemUptime
         var completion: ((DeliveryResult) -> Void)?
+        var extraCompletions: [(DeliveryResult) -> Void] = []
         var ticket: BluetoothLink.Ticket?
         var cancelWifi: (() -> Void)?
         var bluetoothOpen = false
@@ -59,9 +79,11 @@ final class PhoneCourier {
         var held: Delivery?
         var timers: [DispatchWorkItem] = []
 
-        init(address: String, line: String, completion: @escaping (DeliveryResult) -> Void) {
+        init(address: String, line: String, requestId: String?,
+             completion: @escaping (DeliveryResult) -> Void) {
             self.address = address
             self.line = line
+            self.requestId = requestId
             self.completion = completion
         }
     }
@@ -74,11 +96,12 @@ final class PhoneCourier {
     private let localName: String
     private let bluetooth: BluetoothLink
     private let isPairedCheck: (String) -> Bool
-    private let wifiRunner: WifiRunner
+    private let wifiRunner: WifiRequestRunner
     private let probeRunner: ProbeRunner
     private let uptimeMs: () -> Int64
     private let browser = LanBrowser()
     private var exchanges: [Exchange] = []
+    private var checkingTurnOff: Set<String> = []
     private struct LinkTest {
         let id: UUID
         let cancel: () -> Void
@@ -102,6 +125,7 @@ final class PhoneCourier {
          longestHold: TimeInterval = 10,
          isPairedCheck: ((String) -> Bool)? = nil,
          wifiRunner: WifiRunner? = nil,
+         wifiRequestRunner: WifiRequestRunner? = nil,
          probeRunner: ProbeRunner? = nil,
          uptimeMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) }) {
         self.store = store
@@ -114,12 +138,23 @@ final class PhoneCourier {
         self.isPairedCheck = isPairedCheck ?? {
             IOBluetoothDevice(addressString: $0)?.isPaired() == true
         }
-        self.wifiRunner = wifiRunner ?? { targets, peer, localName, payload, connectTimeout,
-                                          readTimeout, completion in
-            let active = WifiExchange.start(
-                targets: targets, peer: peer, localName: localName, payload: payload,
-                connectTimeout: connectTimeout, readTimeout: readTimeout, completion: completion)
-            return { active.cancel() }
+        if let wifiRequestRunner {
+            self.wifiRunner = wifiRequestRunner
+        } else if let wifiRunner {
+            self.wifiRunner = { targets, peer, localName, payload, _, connectTimeout, readTimeout,
+                                completion in
+                wifiRunner(targets, peer, localName, payload, connectTimeout, readTimeout,
+                           completion)
+            }
+        } else {
+            self.wifiRunner = { targets, peer, localName, payload, requestId, connectTimeout,
+                                readTimeout, completion in
+                let active = WifiExchange.start(
+                    targets: targets, peer: peer, localName: localName, payload: payload,
+                    connectTimeout: connectTimeout, readTimeout: readTimeout, requestId: requestId,
+                    completion: completion)
+                return { active.cancel() }
+            }
         }
         self.probeRunner = probeRunner ?? { targets, peer, localName, connectTimeout, readTimeout,
                                             completion in
@@ -152,13 +187,15 @@ final class PhoneCourier {
     /// line is already on its way to this phone.
     @discardableResult
     func send(_ line: String, to address: String, priority: BluetoothLink.Priority,
+              requestId: String? = nil,
               completion: @escaping (DeliveryResult) -> Void) -> Bool {
         guard !exchanges.contains(where: { $0.address == address && $0.line == line }) else {
             return false
         }
         // A hotspot that is wanted again must not be turned off by a timer that ended before.
         if line == HotspotCommand.on.rawValue { store.settleOffTimer(address) }
-        let exchange = Exchange(address: address, line: line, completion: completion)
+        let exchange = Exchange(address: address, line: line, requestId: requestId,
+                                completion: completion)
         exchanges.append(exchange)
 
         if bluetoothIsOn, !isPaired(address, excluding: exchange) {
@@ -184,6 +221,76 @@ final class PhoneCourier {
             finish(exchange, .failure(.bluetoothOff))
         }
         return true
+    }
+
+    /// Sends a due turn-off timer's HOTSPOT_OFF. When overdue (for example after Mac sleep cut
+    /// short a turn-off or a timer ended during sleep), asks STATUS first so a hotspot turned on
+    /// since from the phone or another device is left on. Reuses the timer's saved request id over
+    /// Wi-Fi so a retry after a lost reply is deduplicated.
+    @discardableResult
+    func sendDueTurnOff(to address: String,
+                        completion: @escaping (TurnOffOutcome) -> Void) -> Bool {
+        guard !checkingTurnOff.contains(address),
+              !exchanges.contains(where: {
+                  $0.address == address && $0.line == HotspotCommand.off.rawValue
+              }),
+              let leftMs = store.offTimerLeftMs(address) else {
+            return false
+        }
+        let overdueMs = max(0, -leftMs)
+        let reqId = store.offTimerRequestId(address)
+        if overdueMs < Self.overdueCheckThresholdMs {
+            return send(HotspotCommand.off.rawValue, to: address, priority: .user,
+                        requestId: reqId) { completion(.sent($0)) }
+        }
+        checkingTurnOff.insert(address)
+        let sleepGen = sleepGeneration
+        let addrGen = addressGeneration[address] ?? 0
+        let onStatus: (DeliveryResult) -> Void = { [weak self] result in
+            guard let self, self.sleepGeneration == sleepGen,
+                  (self.addressGeneration[address] ?? 0) == addrGen else { return }
+            self.checkingTurnOff.remove(address)
+            // Dropped, woken from this Mac, or replaced with a new future timer in the meantime.
+            guard let currentLeftMs = self.store.offTimerLeftMs(address),
+                  currentLeftMs <= 0 else {
+                completion(.cancelled)
+                return
+            }
+            switch result {
+            case .success(let delivery):
+                if let status = HostStatus(response: delivery.reply) {
+                    let dueAgeMs = max(0, -currentLeftMs)
+                    if let onAge = status.hotspotOnAgeMs, onAge < dueAgeMs {
+                        self.store.settleOffTimer(address)
+                        completion(.skippedTurnedOnSince(delivery, status))
+                        return
+                    }
+                } else if HotspotRefusal.describe(delivery.reply, phoneName: "") != nil {
+                    self.store.settleOffTimer(address)
+                    completion(.sent(.success(delivery)))
+                    return
+                }
+                let started = self.send(HotspotCommand.off.rawValue, to: address, priority: .user,
+                                        requestId: self.store.offTimerRequestId(address)) {
+                    completion(.sent($0))
+                }
+                if !started { completion(.cancelled) }
+            case .failure(let error):
+                self.store.settleOffTimer(address)
+                completion(.sent(.failure(error)))
+            }
+        }
+        if let existing = exchanges.first(where: {
+            $0.address == address && $0.line == HotspotCommand.status.rawValue
+        }) {
+            existing.extraCompletions.append(onStatus)
+            if let ticket = existing.ticket { bluetooth.promote(ticket) }
+            return true
+        }
+        let started = send(HotspotCommand.status.rawValue, to: address, priority: .user,
+                           completion: onStatus)
+        if !started { checkingTurnOff.remove(address) }
+        return started
     }
 
     /// Promotes an already-queued STATUS check for a nearby phone so Smart Pick isn't starved
@@ -254,7 +361,7 @@ final class PhoneCourier {
         }
         exchange.cancelWifi = wifiRunner(
             link.hosts.map { .host($0, port: link.port) }, peer, localName, exchange.line,
-            Self.wifiConnectTimeout, Self.wifiReadTimeout
+            exchange.requestId, Self.wifiConnectTimeout, Self.wifiReadTimeout
         ) { [weak self, weak exchange] reply in
             guard let self, let exchange else { return }
             self.wifiFinished(exchange, reply)
@@ -299,7 +406,9 @@ final class PhoneCourier {
 
     private func finish(_ exchange: Exchange, _ result: DeliveryResult) {
         guard let completion = exchange.completion else { return }
+        let extras = exchange.extraCompletions
         exchange.completion = nil
+        exchange.extraCompletions.removeAll()
         exchange.timers.forEach { $0.cancel() }
         exchange.timers.removeAll()
         if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
@@ -319,6 +428,7 @@ final class PhoneCourier {
             // The caller reports a failure, so it isn't tried again behind the user's back.
             if isTurnOff { self.store.settleOffTimer(address) }
             completion(result)
+            extras.forEach { $0(result) }
             // After the caller, which may only now have added this phone to the menu.
             if case .success(let delivery) = result, delivery.route == .bluetooth {
                 self.syncIfNeeded(address, afterReply: delivery.reply)
@@ -367,10 +477,12 @@ final class PhoneCourier {
     /// Drops any in-flight exchanges and syncs for a phone removed from the menu.
     func cancelAll(for address: String) {
         addressGeneration[address, default: 0] &+= 1
+        checkingTurnOff.remove(address)
         recheckWork.removeValue(forKey: address)?.cancel()
         lastSyncTry[address] = nil
         for exchange in exchanges where exchange.address == address {
             exchange.completion = nil
+            exchange.extraCompletions.removeAll()
             exchange.timers.forEach { $0.cancel() }
             exchange.timers.removeAll()
             if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
@@ -407,11 +519,13 @@ final class PhoneCourier {
     /// stale RFCOMM channels and TCP sockets never linger across sleep/wake.
     func willSleep() {
         sleepGeneration &+= 1
+        checkingTurnOff.removeAll()
         recheckWork.values.forEach { $0.cancel() }
         recheckWork.removeAll()
         unpaired.reset()
         for exchange in exchanges {
             exchange.completion = nil
+            exchange.extraCompletions.removeAll()
             exchange.timers.forEach { $0.cancel() }
             exchange.timers.removeAll()
             if let ticket = exchange.ticket { bluetooth.cancel(ticket) }

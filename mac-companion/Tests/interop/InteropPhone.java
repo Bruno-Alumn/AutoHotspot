@@ -26,6 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
  */
 public final class InteropPhone {
     private static final String NAME = "Java Phone";
+    private static volatile long lastOnNanos = -1L;
 
     private InteropPhone() {}
 
@@ -105,10 +106,17 @@ public final class InteropPhone {
     private static String handle(List<String> handled, String fromName, String payload) {
         handled.add(fromName + "|" + payload);
         if (payload.startsWith("ECHO:")) return payload;
-        if (HotspotProtocol.CMD_STATUS.equals(HotspotProtocol.normalizeCommand(payload))) {
+        String cmd = HotspotProtocol.normalizeCommand(payload);
+        if (HotspotProtocol.CMD_ON.equals(cmd)) {
+            lastOnNanos = System.nanoTime();
+        }
+        if (HotspotProtocol.CMD_STATUS.equals(cmd)) {
+            long onAt = lastOnNanos;
+            long onAgeMs = onAt < 0L ? HotspotProtocol.HostStatus.HOTSPOT_ON_AGE_UNKNOWN
+                    : Math.max(0L, (System.nanoTime() - onAt) / 1_000_000L);
             return HotspotProtocol.formatStatusResponse(new HotspotProtocol.HostStatus(
                     NAME, true, true, 42.349, 150.0, 12, 81, true,
-                    System.currentTimeMillis(), 30, " 5G ", 7));
+                    System.currentTimeMillis(), 30, " 5G ", 7, onAgeMs));
         }
         return HotspotProtocol.responseFor(payload, NAME);
     }

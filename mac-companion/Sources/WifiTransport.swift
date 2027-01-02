@@ -111,7 +111,7 @@ final class WifiExchange {
     /// The id of the frame that is waiting for its answer.
     private var frameId = ""
     /// Lets the phone tell a question asked again at its next address from a new one.
-    private let requestId = WifiCrypto.newId()
+    private let requestId: String
     private var sentAt = DispatchTime.now()
     private var received = Data()
     /// The first address that took a connection, whatever it answered.
@@ -133,12 +133,13 @@ final class WifiExchange {
     static func start(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
                       payload: String, connectTimeout: TimeInterval, readTimeout: TimeInterval,
                       perHostReadCap: TimeInterval = defaultPerHostReadCap,
+                      requestId: String? = nil,
                       callbackQueue: DispatchQueue = .main,
                       completion: @escaping (WifiTransport.Reply?) -> Void) -> WifiExchange {
         let exchange = WifiExchange(
             targets: targets, peer: peer, localName: localName, payload: payload, isTest: false,
             connectTimeout: connectTimeout, readTimeout: readTimeout,
-            perHostReadCap: perHostReadCap, callbackQueue: callbackQueue
+            perHostReadCap: perHostReadCap, requestId: requestId, callbackQueue: callbackQueue
         ) { probe in
             completion(probe.outcome == .answered
                 ? WifiTransport.Reply(payload: probe.payload, remoteIp: probe.remoteIp) : nil)
@@ -159,7 +160,7 @@ final class WifiExchange {
         let exchange = WifiExchange(
             targets: targets, peer: peer, localName: localName,
             payload: HotspotCommand.ping.rawValue, isTest: true, connectTimeout: connectTimeout,
-            readTimeout: readTimeout, perHostReadCap: cap,
+            readTimeout: readTimeout, perHostReadCap: cap, requestId: nil,
             callbackQueue: callbackQueue, completion: completion)
         exchange.queue.async { exchange.dial() }
         return exchange
@@ -168,7 +169,7 @@ final class WifiExchange {
     private init(targets: [WifiTransport.Target], peer: WifiTransport.Peer, localName: String,
                  payload: String, isTest: Bool, connectTimeout: TimeInterval,
                  readTimeout: TimeInterval, perHostReadCap: TimeInterval,
-                 callbackQueue: DispatchQueue,
+                 requestId: String?, callbackQueue: DispatchQueue,
                  completion: @escaping (WifiTransport.Probe) -> Void) {
         self.targets = targets
         self.peer = peer
@@ -178,6 +179,7 @@ final class WifiExchange {
         self.connectTimeout = connectTimeout
         self.readTimeout = readTimeout
         self.perHostReadCap = max(0.05, perHostReadCap)
+        self.requestId = (requestId?.isEmpty == false ? requestId : nil) ?? WifiCrypto.newId()
         self.callbackQueue = callbackQueue
         self.completion = completion
     }
