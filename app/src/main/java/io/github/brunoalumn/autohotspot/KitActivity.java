@@ -25,6 +25,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.method.DigitsKeyListener;
 import android.view.Gravity;
@@ -206,10 +207,17 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         return getResources().getConfiguration().screenHeightDp < SHORT_HEIGHT_DP;
     }
 
+    /** At large text a title such as "Hotspot automation" is wider than a phone leaves it. */
+    static int barTitleLines(boolean largeText) {
+        return largeText ? 2 : 1;
+    }
+
     final TextView barTitle(String text) {
         TextView title = kit.heading(text, kit.compact || kit.largeText ? 18f : 24f, UiKit.BOLD);
         title.setLetterSpacing(-0.015f);
-        return UiKit.singleLine(title);
+        title.setMaxLines(barTitleLines(kit.largeText));
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        return title;
     }
 
     /**

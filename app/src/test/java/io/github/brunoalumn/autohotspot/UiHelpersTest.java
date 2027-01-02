@@ -128,4 +128,11 @@ public final class UiHelpersTest {
         assertFalse("a phone that needs an update did not sync", old.ok);
         assertEquals("Update AutoHotspot on S24 Ultra.", old.text);
     }
+
+    @Test
+    public void aBarTitleMayWrapAtLargeTextInsteadOfBeingCutOff() {
+        // "Hotspot automation" is wider than a small phone leaves it at the largest text size.
+        assertEquals(2, KitActivity.barTitleLines(true));
+        assertEquals(1, KitActivity.barTitleLines(false));
+    }
 }
