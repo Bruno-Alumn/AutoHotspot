@@ -76,9 +76,15 @@ final class PhoneCourier {
     private let isPairedCheck: (String) -> Bool
     private let wifiRunner: WifiRunner
     private let probeRunner: ProbeRunner
+    private let uptimeMs: () -> Int64
     private let browser = LanBrowser()
     private var exchanges: [Exchange] = []
-    private var testExchanges: [String: (id: UUID, cancel: () -> Void)] = [:]
+    private struct LinkTest {
+        let id: UUID
+        let cancel: () -> Void
+        let completion: (_ ok: Bool, _ text: String) -> Void
+    }
+    private var testExchanges: [String: LinkTest] = [:]
     private var syncTickets: [String: BluetoothLink.Ticket] = [:]
     private var syncCompletions: [String: [(Bool) -> Void]] = [:]
     private var lastSyncTry: [String: TimeInterval] = [:]
@@ -96,9 +102,11 @@ final class PhoneCourier {
          longestHold: TimeInterval = 10,
          isPairedCheck: ((String) -> Bool)? = nil,
          wifiRunner: WifiRunner? = nil,
-         probeRunner: ProbeRunner? = nil) {
+         probeRunner: ProbeRunner? = nil,
+         uptimeMs: @escaping () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) }) {
         self.store = store
         self.localName = localName
+        self.uptimeMs = uptimeMs
         self.bluetooth = bluetooth
         self.headStart = headStart
         self.nearGrace = nearGrace
@@ -194,9 +202,9 @@ final class PhoneCourier {
             return true
         }
         guard !store.link(for: address).key.isEmpty else { return false }
-        if unpaired.confirm(address, nowMs: Int64(ProcessInfo.processInfo.systemUptime * 1000)) {
+        if unpaired.confirm(address, nowMs: uptimeMs()) {
             recheckWork.removeValue(forKey: address)?.cancel()
-            cancelInFlight(for: address, excluding: current)
+            failInFlight(for: address, excluding: current)
             store.removeLink(address)
             lookAround()
             onLinksChanged?()
@@ -353,12 +361,8 @@ final class PhoneCourier {
     func cancelAll(for address: String) {
         addressGeneration[address, default: 0] &+= 1
         recheckWork.removeValue(forKey: address)?.cancel()
-        cancelInFlight(for: address, excluding: nil)
         lastSyncTry[address] = nil
-    }
-
-    private func cancelInFlight(for address: String, excluding current: Exchange?) {
-        for exchange in exchanges where exchange.address == address && exchange !== current {
+        for exchange in exchanges where exchange.address == address {
             exchange.completion = nil
             exchange.timers.forEach { $0.cancel() }
             exchange.timers.removeAll()
@@ -367,12 +371,29 @@ final class PhoneCourier {
             exchange.cancelWifi?()
             exchange.cancelWifi = nil
         }
-        exchanges.removeAll { $0.address == address && $0 !== current }
+        exchanges.removeAll { $0.address == address }
         testExchanges.removeValue(forKey: address)?.cancel()
         if let ticket = syncTickets.removeValue(forKey: address) {
             bluetooth.cancel(ticket)
         }
         syncCompletions.removeValue(forKey: address)
+    }
+
+    /// Ends everything under way for a phone that turned out to be unpaired. It stays in the menu,
+    /// so unlike `cancelAll` this tells every caller, or the menu would say "Checking…" forever.
+    private func failInFlight(for address: String, excluding current: Exchange?) {
+        for exchange in exchanges where exchange.address == address && exchange !== current {
+            finish(exchange, .failure(.notPaired))
+        }
+        let test = testExchanges.removeValue(forKey: address)
+        test?.cancel()
+        if let ticket = syncTickets.removeValue(forKey: address) { bluetooth.cancel(ticket) }
+        let syncs = syncCompletions.removeValue(forKey: address) ?? []
+        guard test != nil || !syncs.isEmpty else { return }
+        DispatchQueue.main.async {
+            test?.completion(false, LinkError.notPaired.message)
+            syncs.forEach { $0(false) }
+        }
     }
 
     /// Cancels all in-flight exchanges, syncs, link tests, and discovery before the Mac sleeps so
@@ -485,7 +506,7 @@ final class PhoneCourier {
             let found = PhoneText.linkTest(probe)
             completion(found.ok, found.text)
         }
-        testExchanges[address] = (id: runId, cancel: cancel)
+        testExchanges[address] = LinkTest(id: runId, cancel: cancel, completion: completion)
     }
 
     // MARK: Finding phones on this network

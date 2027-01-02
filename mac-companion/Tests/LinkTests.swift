@@ -581,6 +581,16 @@ func linkTests() {
             store.updateLink("aa-bb-cc-dd-ee-05") { $0.key = keyB; $0.syncedAtMs = now }
             expect(store.areKeysUnavailable)
             expectNil(secrets.keys["aa-bb-cc-dd-ee-05"])
+            expectEqual(store.link(for: phoneAddress).key, keyA, "a failed write costs no link")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, keyB)
+
+            // Readable but still not writable: everything keeps working from memory.
+            expect(!store.reloadKeysIfUnavailable())
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, keyB)
+            store.removeLink("aa-bb-cc-dd-ee-05")
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-05").key, "", "a removal holds as well")
+            store.updateLink("aa-bb-cc-dd-ee-05") { $0.key = keyB; $0.syncedAtMs = now }
 
             // Once Keychain accepts writes again, reloadKeysIfUnavailable persists keyB without losing keyA.
             secrets.failSaves = false

@@ -521,6 +521,30 @@ func transportTests() {
         expect(elapsed2 < 1.3, "two blackholes must obey shared readDeadline, took \(elapsed2)s")
     }
 
+    test("the only address that connected isn't cut short by one that failed meanwhile") {
+        let phone = PretendPhone(key: key)
+        let slow = LineServer { line in
+            Thread.sleep(forTimeInterval: 1.8)
+            return phone.answer(line)
+        }
+        defer { [phone.server, slow].forEach { $0.stop() } }
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        // 192.0.2.1 is reserved for documentation: it is still being dialed when the question
+        // goes out, and has timed out by the time the cap is reached.
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: slow.port), .host("192.0.2.1", port: slow.port)],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 0.3, readTimeout: 4, perHostReadCap: 1.2,
+            callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 6) == .success)
+        expectEqual(got?.payload, "PONG:S24")
+    }
+
     test("PathChangeFilter triggers only on transitions to a new satisfied interface set") {
         var filter = PathChangeFilter()
         expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "initial snapshot ignored")

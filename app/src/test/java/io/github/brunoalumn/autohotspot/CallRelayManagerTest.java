@@ -381,4 +381,16 @@ public final class CallRelayManagerTest {
         assertFalse(CallActionReceiver.isStillRingingReply(CallRelayManager.ERR_NOT_RINGING));
         assertTrue(CallActionReceiver.ACTION_BROADCAST_BUDGET_MS > PeerRelayClient.ACTION_BUDGET_MS);
     }
+
+    @Test
+    public void declineWithTextNeverKeepsAFinishedCallRinging() {
+        String over = CallRelayManager.declineSmsProblem(false, CallRelayManager.ERR_NOT_RINGING);
+        assertEquals(CallRelayManager.ERR_NOT_RINGING, over);
+        assertFalse(CallActionReceiver.isStillRingingReply(over));
+        assertEquals(SmsRelayManager.ERR_NO_SMS_PERM,
+                CallRelayManager.declineSmsProblem(false, null));
+        assertEquals(CallRelayManager.ERR_NO_CALL_PERM,
+                CallRelayManager.declineSmsProblem(true, CallRelayManager.ERR_NO_CALL_PERM));
+        assertNull(CallRelayManager.declineSmsProblem(true, null));
+    }
 }

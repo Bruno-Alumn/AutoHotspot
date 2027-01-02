@@ -3,6 +3,7 @@ package io.github.brunoalumn.autohotspot;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
@@ -84,5 +85,45 @@ public final class HotspotSleepTimerTest {
         org.junit.Assert.assertTrue(
                 BootReceiver.shouldRestoreTimer(android.content.Intent.ACTION_MY_PACKAGE_REPLACED));
         org.junit.Assert.assertFalse(BootReceiver.shouldRestoreTimer("other"));
+    }
+
+    @Test
+    public void alarmsNeverEndATimerLaterThanTheSlackAllows() {
+        for (int preset : HotspotSleepTimer.PRESET_MINUTES) {
+            // Worst case: Android holds every alarm back for three quarters of its wait.
+            long total = preset * MINUTE;
+            long now = 0L;
+            int alarms = 0;
+            while (now < total) {
+                long wait = HotspotSleepTimer.alarmDelayMs(total - now);
+                now += wait + wait * 3L / 4L;
+                assertTrue("too many wake-ups for " + preset, ++alarms <= 10);
+            }
+            assertTrue(preset + "m ended late by " + (now - total),
+                    now - total <= HotspotSleepTimer.MAX_ALARM_SLACK_MS);
+
+            // Best case: every alarm is on time. Each one costs a wake-up, so there are few.
+            now = 0L;
+            alarms = 0;
+            while (now < total) {
+                now += HotspotSleepTimer.alarmDelayMs(total - now);
+                alarms++;
+            }
+            assertEquals(total, now);
+            assertTrue(alarms + " wake-ups for " + preset, alarms <= 5);
+        }
+        assertEquals(0L, HotspotSleepTimer.alarmDelayMs(0L));
+        assertEquals(0L, HotspotSleepTimer.alarmDelayMs(-MINUTE));
+    }
+
+    @Test
+    public void aLateAlarmStillTurnsOffButAnOvernightOneDoesNot() {
+        long limit = HotspotSleepTimer.LATE_ALARM_MS;
+        assertEquals(0L, HotspotSleepTimer.delayMs(NOW - 6 * MINUTE, NOW, limit));
+        assertEquals(0L, HotspotSleepTimer.delayMs(NOW - 45 * MINUTE, NOW, limit));
+        assertEquals(HotspotSleepTimer.STALE,
+                HotspotSleepTimer.delayMs(NOW - 8 * 60 * MINUTE, NOW, limit));
+        assertEquals("a restart keeps the short limit", HotspotSleepTimer.STALE,
+                HotspotSleepTimer.restoreDelayMs(NOW - 6 * MINUTE, NOW));
     }
 }

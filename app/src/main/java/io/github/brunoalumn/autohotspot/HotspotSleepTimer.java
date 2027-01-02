@@ -7,6 +7,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -21,7 +23,17 @@ public final class HotspotSleepTimer {
     static final int[] PRESET_MINUTES = new int[] {15, 30, 60, 90};
     /** After a restart, a timer missed by this much or more is dropped instead of sent late. */
     static final long STALE_AFTER_MS = 5L * 60_000L;
+    /**
+     * Android may hold an inexact alarm back for up to an hour. Within one run of the phone, a
+     * turn-off that late is still what the user asked for, and dropping it would leave the
+     * hotspot on.
+     */
+    static final long LATE_ALARM_MS = 60L * 60_000L;
     static final long STALE = -1L;
+    /** How late the last alarm of a timer may be by Android's own rules. */
+    static final long MAX_ALARM_SLACK_MS = 4L * 60_000L;
+    /** Within the 60 s a background broadcast gets, and longer than any one command takes. */
+    private static final long BROADCAST_DEADLINE_MS = 45_000L;
 
     private static final String ACTION_SLEEP_ALARM =
             "io.github.brunoalumn.autohotspot.action.SLEEP_TIMER_ALARM";
@@ -41,6 +53,7 @@ public final class HotspotSleepTimer {
             Context app = context.getApplicationContext();
             PendingResult pending = goAsync();
             Runnable finish = PeerRelayClient.once(pending::finish);
+            new Handler(Looper.getMainLooper()).postDelayed(finish, BROADCAST_DEADLINE_MS);
             PeerRelayClient.execute(() -> {
                 HotspotPeerStore.Peer peer;
                 int armed;
@@ -52,16 +65,15 @@ public final class HotspotSleepTimer {
                         finish.run();
                         return;
                     }
-                    long delayMs = restoreDelayMs(fireAtMs, System.currentTimeMillis());
+                    long delayMs = delayMs(fireAtMs, System.currentTimeMillis(), LATE_ALARM_MS);
                     if (delayMs == STALE) {
                         cancel(app);
                         finish.run();
                         return;
                     }
                     if (delayMs > 0L) {
-                        // Alarm fired slightly early; re-arm and let the exact trigger handle it.
-                        arm(app, new HotspotPeerStore.Peer(p.getString(KEY_NAME, address),
-                                address, "", ""), delayMs, PeerSession::onSleepTimerFired);
+                        // One of the alarms on the way to the end, see alarmDelayMs().
+                        rearm(app, fireAtMs, delayMs, PeerSession::onSleepTimerFired);
                         finish.run();
                         return;
                     }
@@ -127,13 +139,24 @@ public final class HotspotSleepTimer {
         long fireAtMs = prefs.getLong(KEY_FIRE_AT, 0L);
         if (address.isEmpty() || fireAtMs <= 0L) return;
         long nowMs = System.currentTimeMillis();
-        // Even an in-process timer can pause across overnight Doze; drop it if stale.
-        long delayMs = restoreDelayMs(fireAtMs, nowMs);
+        // A timer still armed in this process only waits for a late alarm. Either way one that
+        // slept through the night is dropped.
+        long delayMs = delayMs(fireAtMs, nowMs, pending != null ? LATE_ALARM_MS : STALE_AFTER_MS);
         if (delayMs == STALE) {
             cancel(app);
             return;
         }
+        rearm(app, fireAtMs, delayMs, listener);
+    }
+
+    /** Arms the saved timer again. Class lock held. */
+    private static void rearm(Context app, long fireAtMs, long delayMs, Listener listener) {
+        SharedPreferences prefs = prefs(app);
+        long endMs = System.currentTimeMillis() + delayMs;
+        // The clock was set back: without a new end, every alarm would find the timer not yet due.
+        if (endMs < fireAtMs) prefs.edit().putLong(KEY_FIRE_AT, endMs).apply();
         // Turning off needs only the address and name.
+        String address = prefs.getString(KEY_ADDRESS, "");
         arm(app, new HotspotPeerStore.Peer(prefs.getString(KEY_NAME, address), address, "", ""),
                 delayMs, listener);
     }
@@ -160,7 +183,23 @@ public final class HotspotSleepTimer {
 
     /** Delay for a timer found after a restart: 0 when slightly overdue, STALE when too late. */
     static long restoreDelayMs(long fireAtMs, long nowMs) {
-        return nowMs - fireAtMs >= STALE_AFTER_MS ? STALE : remainingMs(fireAtMs, nowMs);
+        return delayMs(fireAtMs, nowMs, STALE_AFTER_MS);
+    }
+
+    /** Delay until the end, 0 when overdue by less than {@code staleAfterMs}, STALE beyond it. */
+    static long delayMs(long fireAtMs, long nowMs, long staleAfterMs) {
+        return nowMs - fireAtMs >= staleAfterMs ? STALE : remainingMs(fireAtMs, nowMs);
+    }
+
+    /**
+     * When to ask for the next alarm. Android may deliver an inexact one late by three quarters of
+     * the wait, which is 45 minutes for an hour. So a long wait is split: 4/7 of it, plus three
+     * quarters of that, is at most the whole. The wake-up that finds the timer not yet due asks
+     * again, until the rest is short enough for the slack not to matter.
+     */
+    static long alarmDelayMs(long delayMs) {
+        long wait = Math.max(0L, delayMs);
+        return wait * 3L / 4L <= MAX_ALARM_SLACK_MS ? wait : wait * 4L / 7L;
     }
 
     /** Rounded to the nearest minute, so a timer just set to 15 minutes reads 15m and not 14m. */
@@ -200,7 +239,7 @@ public final class HotspotSleepTimer {
             PendingIntent pi = alarmIntent(app, PendingIntent.FLAG_UPDATE_CURRENT);
             if (pi != null) {
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                        SystemClock.elapsedRealtime() + Math.max(0L, delayMs), pi);
+                        SystemClock.elapsedRealtime() + alarmDelayMs(delayMs), pi);
             }
         } catch (RuntimeException ignored) {}
     }
@@ -240,7 +279,8 @@ public final class HotspotSleepTimer {
             }
             long fireAtMs = prefs(app).getLong(KEY_FIRE_AT, 0L);
             cancel(app);
-            if (fireAtMs > 0L && restoreDelayMs(fireAtMs, System.currentTimeMillis()) == STALE) {
+            if (fireAtMs > 0L
+                    && delayMs(fireAtMs, System.currentTimeMillis(), LATE_ALARM_MS) == STALE) {
                 if (onComplete != null) onComplete.run();
                 return;
             }

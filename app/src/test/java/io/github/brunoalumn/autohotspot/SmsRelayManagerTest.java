@@ -189,4 +189,11 @@ public final class SmsRelayManagerTest {
         assertTrue(SmsRelayManager.isTextable("+49 30/123456"));
         assertTrue(SmsRelayManager.isTextable("+34 600\u2011111\u2011222"));
     }
+
+    @Test
+    public void aFailedTextNeverMovesTheRetryToTheOtherNumber() {
+        assertFalse(SmsRelayManager.mayForgetSim(1, java.util.Set.of(1, 2)));
+        assertTrue("taken out", SmsRelayManager.mayForgetSim(3, java.util.Set.of(1, 2)));
+        assertTrue("can't tell", SmsRelayManager.mayForgetSim(1, null));
+    }
 }

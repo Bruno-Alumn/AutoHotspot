@@ -166,10 +166,17 @@ final class SmsRelayManager {
         }
     }
 
-    private static int simFor(Context app, String number) {
-        String key = dialable(number);
+    /**
+     * Whether a failed text is a reason to try another SIM next time. Not while this one is known
+     * to be in the phone: a moment without signal would send the retry from the user's other
+     * number.
+     */
+    static boolean mayForgetSim(int known, Set<Integer> activeSubIds) {
+        return activeSubIds == null || !activeSubIds.contains(known);
+    }
+
+    private static int simFor(String key, Set<Integer> active) {
         Integer known = SIM_OF.get(key);
-        Set<Integer> active = activeSubIds(app);
         if (known != null && active != null && !active.contains(known)) {
             SIM_OF.remove(key, known);
             known = null;
@@ -345,14 +352,16 @@ final class SmsRelayManager {
         if (manager == null) return ERR_SMS_FAILED;
         String key = dialable(sms.to);
         Integer knownSim = SIM_OF.get(key);
-        int sim = simFor(app, sms.to);
-        boolean usedKnownSim = knownSim != null && sim == knownSim;
+        Set<Integer> active = activeSubIds(app);
+        int sim = simFor(key, active);
+        boolean forgetSim = knownSim != null && sim == knownSim
+                && mayForgetSim(knownSim, active);
         ArrayList<String> parts;
         try {
             if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
             parts = manager.divideMessage(sms.body);
         } catch (RuntimeException e) {
-            if (usedKnownSim) SIM_OF.remove(key, knownSim);
+            if (forgetSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         }
@@ -382,7 +391,7 @@ final class SmsRelayManager {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (RuntimeException e) {
-            if (usedKnownSim) SIM_OF.remove(key, knownSim);
+            if (forgetSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         } finally {
@@ -391,7 +400,7 @@ final class SmsRelayManager {
             } catch (IllegalArgumentException ignored) {}
         }
         if (failed.get()) {
-            if (usedKnownSim) SIM_OF.remove(key, knownSim);
+            if (forgetSim) SIM_OF.remove(key, knownSim);
             return ERR_SMS_FAILED;
         }
         return null;

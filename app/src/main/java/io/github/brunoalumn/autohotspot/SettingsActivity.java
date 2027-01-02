@@ -727,14 +727,12 @@ public final class SettingsActivity extends KitActivity {
             sync.setEnabled(false);
             sync.setText(R.string.wifi_syncing);
             result.setTextColor(kit.c(R.color.on_surface_variant));
-            syncPhones(summary -> {
+            syncPhones(report -> {
                 if (!sheet.isShowing()) return;
                 sync.setEnabled(!linkablePhones().isEmpty());
                 sync.setText(R.string.wifi_sync_bluetooth);
-                boolean failed = summary != null && (summary.startsWith("Couldn't")
-                        || summary.startsWith("No phones") || summary.contains("need"));
-                result.setTextColor(kit.c(failed ? R.color.error : R.color.success));
-                UiKit.setTextOrGone(result, summary);
+                result.setTextColor(kit.c(report.ok ? R.color.success : R.color.error));
+                UiKit.setTextOrGone(result, report.text);
                 fillWifiRows(sheet, rows);
             });
         });
@@ -883,10 +881,10 @@ public final class SettingsActivity extends KitActivity {
     }
 
     /** Syncs every phone, then reports in one sentence. {@code onDone} may be null. */
-    private void syncPhones(Consumer<String> onDone) {
+    private void syncPhones(Consumer<SyncReport> onDone) {
         Map<String, String> phones = linkablePhones();
         if (phones.isEmpty()) {
-            if (onDone != null) onDone.accept("No phones to sync.");
+            if (onDone != null) onDone.accept(new SyncReport(false, "No phones to sync."));
             return;
         }
         AtomicInteger left = new AtomicInteger(phones.size());
@@ -904,13 +902,29 @@ public final class SettingsActivity extends KitActivity {
                         handler.post(() -> {
                             if (isDestroyed()) return;
                             refresh();
-                            if (onDone != null) onDone.accept(syncSummary(phones.size(),
+                            if (onDone != null) onDone.accept(syncReport(phones.size(),
                                     unreachable, outdated));
                         });
                     }
                 }
             });
         }
+    }
+
+    static final class SyncReport {
+        /** Every phone synced. */
+        final boolean ok;
+        final String text;
+
+        SyncReport(boolean ok, String text) {
+            this.ok = ok;
+            this.text = text;
+        }
+    }
+
+    static SyncReport syncReport(int total, List<String> unreachable, List<String> outdated) {
+        return new SyncReport(unreachable.isEmpty() && outdated.isEmpty(),
+                syncSummary(total, unreachable, outdated));
     }
 
     static String syncSummary(int total, List<String> unreachable, List<String> outdated) {

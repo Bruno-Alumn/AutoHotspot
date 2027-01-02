@@ -118,4 +118,14 @@ public final class UiHelpersTest {
         assertEquals("Both", KitActivity.roleName(HotspotPeerStore.ROLE_BOTH));
         assertNotNull(KitActivity.roleSummary(HotspotPeerStore.ROLE_UNSET));
     }
+
+    @Test
+    public void onlyACompleteSyncCountsAsSuccess() {
+        assertTrue(SettingsActivity.syncReport(2, List.of(), List.of()).ok);
+        assertFalse(SettingsActivity.syncReport(1, List.of("S24"), List.of()).ok);
+        SettingsActivity.SyncReport old =
+                SettingsActivity.syncReport(1, List.of(), List.of("S24 Ultra"));
+        assertFalse("a phone that needs an update did not sync", old.ok);
+        assertEquals("Update AutoHotspot on S24 Ultra.", old.text);
+    }
 }

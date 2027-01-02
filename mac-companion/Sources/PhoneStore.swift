@@ -40,6 +40,10 @@ final class PhoneStore {
     /// In-memory additions and deletions held while the keychain is unreadable, applied on merge.
     private var pendingKeyChanges: [String: PendingKeyChange] = [:]
 
+    /// The keys as last read, so that a keychain that refuses a write doesn't cost the links that
+    /// already work. Only used while `cachedKeys` is nil.
+    private var lastReadKeys: [String: String] = [:]
+
     private static let pinnedKey = "pinnedPhones"
     private static let hiddenKey = "hiddenPhones"
     private static let linksKey = "wifiLinks"
@@ -116,6 +120,7 @@ final class PhoneStore {
             }
             if merged != original, !secrets.saveKeys(merged) {
                 // Keep pendingKeyChanges intact and stay unavailable so the next reload retries.
+                lastReadKeys = original
                 return false
             }
             pendingKeyChanges.removeAll()
@@ -141,9 +146,12 @@ final class PhoneStore {
     }
 
     private func ephemeralSnapshot() -> [String: String] {
-        var out: [String: String] = [:]
+        var out = lastReadKeys
         for (address, change) in pendingKeyChanges {
-            if case .set(let key) = change { out[address] = key }
+            switch change {
+            case .set(let key): out[address] = key
+            case .remove: out[address] = nil
+            }
         }
         return out
     }
@@ -161,6 +169,7 @@ final class PhoneStore {
                 }
                 merged[address] = key
                 if merged != original, !secrets.saveKeys(merged) {
+                    lastReadKeys = original
                     keysUnavailable = true
                     pendingKeyChanges[address] = key.map { .set($0) } ?? .remove
                     return
@@ -182,6 +191,7 @@ final class PhoneStore {
             cachedKeys = updated
         } else {
             // Keychain locked or write denied mid-session: hold pending change until next reload.
+            lastReadKeys = cachedKeys ?? [:]
             cachedKeys = nil
             keysUnavailable = true
             pendingKeyChanges[address] = key.map { .set($0) } ?? .remove

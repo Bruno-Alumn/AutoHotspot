@@ -365,4 +365,60 @@ func courierTests() {
             expectEqual(openStore.link(for: addrA).lanIp, "192.168.1.44")
         }
     }
+
+    test("a phone found to be unpaired ends its running requests and tells every caller") {
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+            let bt = BluetoothLink { address, line, completion in
+                MockBluetoothSession(address: address, line: line, completion: completion)
+            }
+            var paired = true
+            var uptime: Int64 = 1_000_000
+            var probeCancelled = false
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: bt, headStart: 60,
+                isPairedCheck: { _ in paired },
+                probeRunner: { _, _, _, _, _, _ in { probeCancelled = true } },
+                uptimeMs: { uptime })
+            courier.bluetoothChanged(isOn: true)
+
+            func isNotPaired(_ result: DeliveryResult?) -> Bool {
+                if case .failure(.notPaired)? = result { return true }
+                return false
+            }
+            var status: DeliveryResult?
+            var tested: (ok: Bool, text: String)?
+            var synced: Bool?
+            courier.send("STATUS", to: addrA, priority: .background) { status = $0 }
+            courier.testLink(addrA) { tested = ($0, $1) }
+            courier.sync(addrA, priority: .user) { synced = $0 }
+
+            // The first look that finds it unpaired decides nothing.
+            paired = false
+            var first: DeliveryResult?
+            courier.send("RING", to: addrA, priority: .user) { first = $0 }
+            expect(waitOnMain { first != nil })
+            expect(isNotPaired(first))
+            expect(status == nil && tested == nil && synced == nil)
+            expect(!store.link(for: addrA).key.isEmpty)
+
+            uptime += UnpairWatch.confirmMs + 1
+            var second: DeliveryResult?
+            courier.send("RING", to: addrA, priority: .user) { second = $0 }
+            expect(waitOnMain { second != nil && status != nil && tested != nil && synced != nil })
+            expect(isNotPaired(second) && isNotPaired(status))
+            expectEqual(tested?.ok, false)
+            expectEqual(tested?.text, LinkError.notPaired.message)
+            expectEqual(synced, false)
+            expect(probeCancelled)
+            expect(store.link(for: addrA).key.isEmpty)
+        }
+    }
 }

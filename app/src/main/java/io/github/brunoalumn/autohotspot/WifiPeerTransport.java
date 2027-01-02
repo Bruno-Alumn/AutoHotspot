@@ -9,6 +9,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
@@ -28,6 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -319,11 +321,10 @@ final class WifiPeerTransport {
                     }
                     long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
                     if (leftMs <= 0L) return null;
-                    int perHostTimeout = (int) Math.min(Integer.MAX_VALUE,
-                            dial.hasMore() ? Math.min(leftMs, perHostReadCapMs) : leftMs);
                     String id = WifiCrypto.newId();
                     WifiCrypto.Envelope out = ask(open, peer, id, request(peer, id, localName,
-                            payload, System.currentTimeMillis()), perHostTimeout);
+                            payload, System.currentTimeMillis()), perHostReadCapMs, leftMs,
+                            dial::hasMore);
                     if (cancelled != null && cancelled.get()) return null;
                     if (out != null) return new Reply(out.payload, ip(open.getInetAddress()));
                 } catch (IOException | GeneralSecurityException e) {
@@ -377,13 +378,12 @@ final class WifiPeerTransport {
                     }
                     long leftMs = TimeUnit.NANOSECONDS.toMillis(readDeadline - System.nanoTime());
                     if (leftMs <= 0L) break;
-                    int perHostTimeout = (int) Math.min(Integer.MAX_VALUE,
-                            dial.hasMore() ? Math.min(leftMs, probeCapMs) : leftMs);
                     String id = TEST_ID_PREFIX + WifiCrypto.newId();
                     byte[] request = request(peer, id, localName, HotspotProtocol.CMD_PING,
                             clock.getAsLong());
                     long sent = System.nanoTime();
-                    WifiCrypto.Envelope out = ask(open, peer, id, request, perHostTimeout);
+                    WifiCrypto.Envelope out = ask(open, peer, id, request, probeCapMs, leftMs,
+                            dial::hasMore);
                     if (out == null) continue;
                     long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sent);
                     return new Probe(ERR_CLOCK_SKEW.equals(out.payload) ? Probe.Outcome.CLOCK_SKEW
@@ -407,12 +407,12 @@ final class WifiPeerTransport {
 
     /** Null unless what comes back answers this very request and is from that phone. */
     private static WifiCrypto.Envelope ask(Socket s, PeerKey peer, String id, byte[] request,
-                                           int readTimeoutMs) throws IOException {
-        s.setSoTimeout(readTimeoutMs);
+                                           long capMs, long maxMs, BooleanSupplier hasMore)
+            throws IOException {
         s.getOutputStream().write(request);
         s.getOutputStream().flush();
         WifiCrypto.Envelope out = WifiCrypto.open(peer.key,
-                readLine(s, MAX_LINE_BYTES, readTimeoutMs));
+                readLine(s, MAX_LINE_BYTES, capMs, maxMs, hasMore));
         return out != null && out.id.equals(REPLY_ID_PREFIX + id)
                 && peer.mac.equalsIgnoreCase(out.fromMac) ? out : null;
     }
@@ -512,15 +512,36 @@ final class WifiPeerTransport {
 
     /** Socket-aware readLine that tightens SO_TIMEOUT to the remaining budget on every read. */
     static String readLine(Socket socket, int maxBytes, long maxMs) throws IOException {
-        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxMs);
+        return readLine(socket, maxBytes, maxMs, maxMs, () -> false);
+    }
+
+    /**
+     * Gives up after {@code capMs} if {@code hasMore} says there is another address to turn to, and
+     * after {@code maxMs} otherwise. Asked when the cap is reached, not before: the other addresses
+     * may have failed in the meantime.
+     */
+    static String readLine(Socket socket, int maxBytes, long capMs, long maxMs,
+                           BooleanSupplier hasMore) throws IOException {
+        long start = System.nanoTime();
+        long end = start + TimeUnit.MILLISECONDS.toNanos(maxMs);
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(Math.min(capMs, maxMs));
         InputStream in = socket.getInputStream();
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         byte[] chunk = new byte[4096];
         while (true) {
             long leftMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-            if (leftMs <= 0L) return null;
+            if (leftMs <= 0L) {
+                if (deadline == end || hasMore.getAsBoolean()) return null;
+                deadline = end;
+                continue;
+            }
             socket.setSoTimeout((int) Math.min(Integer.MAX_VALUE, leftMs));
-            int n = in.read(chunk);
+            int n;
+            try {
+                n = in.read(chunk);
+            } catch (SocketTimeoutException e) {
+                continue; // The top of the loop knows whether there is time left.
+            }
             if (n < 0) {
                 return line.size() == 0 ? null
                         : new String(line.toByteArray(), StandardCharsets.UTF_8);
@@ -532,7 +553,7 @@ final class WifiPeerTransport {
                         : new String(line.toByteArray(), StandardCharsets.UTF_8);
             }
             line.write(chunk, 0, n);
-            if (line.size() > maxBytes || System.nanoTime() > deadline) return null;
+            if (line.size() > maxBytes) return null;
         }
     }
 

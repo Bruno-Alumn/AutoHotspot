@@ -465,6 +465,40 @@ public final class WifiPeerTransportTest {
         }
     }
 
+    @Test
+    public void theCapCountsOnlyWhileAnotherAddressIsLeft() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress())) {
+            // Another address was left at first, and failed before the cap was reached.
+            java.util.concurrent.atomic.AtomicBoolean more =
+                    new java.util.concurrent.atomic.AtomicBoolean(true);
+            try (Socket client = new Socket(server.getInetAddress(), server.getLocalPort());
+                 Socket phone = server.accept()) {
+                Thread late = new Thread(() -> {
+                    try {
+                        Thread.sleep(100L);
+                        more.set(false);
+                        Thread.sleep(500L);
+                        phone.getOutputStream().write("late\n".getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored) {}
+                });
+                late.start();
+                assertEquals("late",
+                        WifiPeerTransport.readLine(client, 100, 300L, 5_000L, more::get));
+                late.join(2_000L);
+            }
+            try (Socket client = new Socket(server.getInetAddress(), server.getLocalPort());
+                 Socket silent = server.accept()) {
+                long start = System.nanoTime();
+                assertNull(WifiPeerTransport.readLine(client, 100, 100L, 5_000L, () -> true));
+                assertNull(WifiPeerTransport.readLine(client, 100, 100L, 200L, () -> false));
+                long tookMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                        System.nanoTime() - start);
+                assertTrue("took " + tookMs + "ms", tookMs < 3_000L);
+                assertTrue(silent.isConnected());
+            }
+        }
+    }
+
     private static ByteArrayInputStream stream(String s) {
         return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }

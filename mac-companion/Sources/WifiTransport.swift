@@ -267,8 +267,6 @@ final class WifiExchange {
             return
         }
         let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
-        let hasMore = !opened.isEmpty || !dialing.isEmpty
-        let hostTimeout = hasMore ? min(remaining, perHostReadCap) : remaining
         let id = (isTest ? WifiTransport.testIdPrefix : "") + WifiCrypto.newId()
         let envelope = WifiCrypto.Envelope(id: id, ts: Clock.nowMs(), fromMac: peer.selfMac,
                                            fromName: localName, payload: payload)
@@ -289,10 +287,26 @@ final class WifiExchange {
         readTimer?.cancel()
         let timer = DispatchWorkItem { [weak self, weak connection] in
             guard let self, let connection else { return }
+            self.readCapReached(connection, deadline)
+        }
+        readTimer = timer
+        queue.asyncAfter(deadline: .now() + min(remaining, perHostReadCap), execute: timer)
+    }
+
+    /// Moves on if there is another address to turn to. Decided here and not when the question
+    /// went out, since the other addresses may have failed in the meantime.
+    private func readCapReached(_ connection: NWConnection, _ deadline: DispatchTime) {
+        guard !finished, asking === connection else { return }
+        guard opened.isEmpty, dialing.isEmpty, DispatchTime.now() < deadline else {
+            gaveNoAnswer(connection)
+            return
+        }
+        let timer = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection else { return }
             self.gaveNoAnswer(connection)
         }
         readTimer = timer
-        queue.asyncAfter(deadline: .now() + hostTimeout, execute: timer)
+        queue.asyncAfter(deadline: deadline, execute: timer)
     }
 
     private func receive(on connection: NWConnection) {

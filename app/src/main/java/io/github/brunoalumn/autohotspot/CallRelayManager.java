@@ -535,15 +535,21 @@ final class CallRelayManager {
     static String declineWithSms(Context context, String line) {
         SmsRelayManager.OutgoingSms sms = SmsRelayManager.parseDeclineSms(line);
         if (sms == null) return ERR_BAD_REQUEST;
-        // Check SEND_SMS before hanging up so a missing SMS permission never disconnects the caller.
-        if (!granted(context, Manifest.permission.SEND_SMS)) {
-            return SmsRelayManager.ERR_NO_SMS_PERM;
-        }
-        String error = checkRinging(context, sms.call);
+        String error = declineSmsProblem(granted(context, Manifest.permission.SEND_SMS),
+                checkRinging(context, sms.call));
         if (error != null) return error;
         if (!decline(context)) return ERR_CALL_FAILED;
         String smsError = SmsRelayManager.send(context, sms);
         return smsError == null ? "OK:CALL_DECLINE_SMS" : smsError;
+    }
+
+    /**
+     * Why not to hang up, or null. A missing SMS permission never costs the caller the call, but a
+     * call that is over is said to be over: the other phone would ring on for anything else.
+     */
+    static String declineSmsProblem(boolean maySendSms, String ringingError) {
+        if (maySendSms || ERR_NOT_RINGING.equals(ringingError)) return ringingError;
+        return SmsRelayManager.ERR_NO_SMS_PERM;
     }
 
     /** endCall() would hang up a call that was already answered on this phone. */

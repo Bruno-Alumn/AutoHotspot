@@ -998,7 +998,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             } ?? "Turn Off In"
             row.cancelTimer.isEnabled = remaining != nil
             let link = store.link(for: phone.address)
-            let linkSummary = store.areKeysUnavailable
+            let linkSummary = store.areKeysUnavailable && !link.isUsable
                 ? "Keychain is locked. Unlock it and refresh to restore this link."
                 : PhoneText.link(link, nowMs: nowMs)
             row.linkInfo.attributedTitle = MenuStyle.line(

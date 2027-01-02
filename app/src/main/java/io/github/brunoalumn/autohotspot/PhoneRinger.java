@@ -111,7 +111,10 @@ final class PhoneRinger {
         void stop();
     }
 
-    /** The alarm sound can be set to None or point at a deleted file; then use the ringtone. */
+    /**
+     * The alarm sound can be set to None; then use the ringtone. For one whose file was deleted,
+     * Android itself plays a built-in sound.
+     */
     private static Ringtone playFirstAvailable(Context app) {
         Ringtone[] chosen = {null};
         playFirstAvailable(type -> {
