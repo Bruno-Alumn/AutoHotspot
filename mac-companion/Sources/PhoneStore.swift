@@ -299,6 +299,20 @@ final class PhoneStore {
         }
     }
 
+    /// Whether a timer that has run out should turn the hotspot off now; one that is too late is
+    /// dropped. Otherwise it stays saved until `settleOffTimer`, so that a turn-off cut short by
+    /// sleep or by quitting the app is picked up again.
+    func offTimerIsDue(_ address: String, graceMs: Int64 = 0) -> Bool {
+        if offTimerDelayMs(address, graceMs: graceMs) != nil { return true }
+        setOffTimer(nil, for: address)
+        return false
+    }
+
+    /// Drops a timer that has run out, and leaves alone one that is still running.
+    func settleOffTimer(_ address: String) {
+        if let leftMs = offTimerLeftMs(address), leftMs <= 0 { setOffTimer(nil, for: address) }
+    }
+
     /// `offTimerDelayMs` for a timer picked up after a relaunch or a sleep. Saves its end anew,
     /// since the clock may have been changed, or the Mac restarted, in the meantime.
     func resumeOffTimer(_ address: String) -> Int64? {

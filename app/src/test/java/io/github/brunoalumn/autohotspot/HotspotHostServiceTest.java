@@ -200,4 +200,30 @@ public final class HotspotHostServiceTest {
         }
         assertEquals(2, rings.get());
     }
+
+    @Test
+    public void anOverlongRequestIdIsNotKept() throws Exception {
+        String real = WifiCrypto.newId();
+        assertEquals("RING|" + real, RelayWire.eventKey(PhoneRinger.CMD_RING, real));
+        // The longest that fits in a frame; 512 of them would hold on to some 45 MB.
+        String huge = "x".repeat(90_000);
+        byte[] key = WifiCrypto.newKey();
+        String frame = WifiCrypto.seal(key, new WifiCrypto.Envelope("frame-1", 1L,
+                "AA:BB:CC:DD:EE:01", "Mac", PhoneRinger.CMD_RING, huge));
+        assertTrue(frame.length() < WifiPeerTransport.MAX_LINE_BYTES);
+        WifiCrypto.Envelope in = WifiCrypto.open(key, frame);
+        assertNotNull(in);
+        assertEquals("", RelayWire.eventKey(in.payload, in.requestId));
+    }
+
+    @Test
+    public void theSameRequestIdFromTwoMacsIsTwoRequests() {
+        EventDedupe events = new EventDedupe();
+        AtomicInteger rings = new AtomicInteger();
+        for (String mac : List.of("AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:03", "aa:bb:cc:dd:ee:01")) {
+            HotspotHostService.once(events, mac, PhoneRinger.CMD_RING, "tap-1", 1_700_000_000_000L,
+                    () -> "OK:" + rings.incrementAndGet());
+        }
+        assertEquals(2, rings.get());
+    }
 }

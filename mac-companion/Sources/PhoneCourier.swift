@@ -156,6 +156,8 @@ final class PhoneCourier {
         guard !exchanges.contains(where: { $0.address == address && $0.line == line }) else {
             return false
         }
+        // A hotspot that is wanted again must not be turned off by a timer that ended before.
+        if line == HotspotCommand.on.rawValue { store.settleOffTimer(address) }
         let exchange = Exchange(address: address, line: line, completion: completion)
         exchanges.append(exchange)
 
@@ -306,11 +308,16 @@ final class PhoneCourier {
         exchange.cancelWifi = nil
         exchanges.removeAll { $0 === exchange }
         let address = exchange.address
+        let isTurnOff = exchange.line == HotspotCommand.off.rawValue
+        // Now rather than below, where sleep may hide the answer: the phone has dealt with it.
+        if isTurnOff, case .success = result { store.settleOffTimer(address) }
         let sleepGen = sleepGeneration
         let addrGen = addressGeneration[address] ?? 0
         DispatchQueue.main.async { [weak self] in
             guard let self, self.sleepGeneration == sleepGen,
                   (self.addressGeneration[address] ?? 0) == addrGen else { return }
+            // The caller reports a failure, so it isn't tried again behind the user's back.
+            if isTurnOff { self.store.settleOffTimer(address) }
             completion(result)
             // After the caller, which may only now have added this phone to the menu.
             if case .success(let delivery) = result, delivery.route == .bluetooth {

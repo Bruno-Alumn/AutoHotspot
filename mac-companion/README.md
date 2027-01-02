@@ -84,7 +84,7 @@ Phones that were near at the last check get up to ten seconds to answer; the oth
 
 ### Turn-off timers
 
-The timer runs on this Mac, which sends the turn-off request when it ends, so the Mac has to be able to reach the phone then. Timers survive quitting the app and putting the Mac to sleep: one that ended in the meantime is sent as soon as the app is back, unless that is five minutes late or more, in which case it is dropped rather than sent late. Changing the Mac's clock doesn't move a timer.
+The timer runs on this Mac, which sends the turn-off request when it ends, so the Mac has to be able to reach the phone then. Timers survive quitting the app and putting the Mac to sleep: one that ended in the meantime is sent as soon as the app is back, unless that is five minutes late or more, in which case it is dropped rather than sent late. The same goes for a turn-off that the Mac going to sleep cut short, unless you have woken that hotspot from this Mac since. Changing the Mac's clock doesn't move a timer.
 
 ## Out of Bluetooth range: Wi-Fi and Tailscale
 

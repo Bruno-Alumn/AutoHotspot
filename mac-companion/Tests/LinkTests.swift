@@ -95,8 +95,8 @@ private func phoneAnswer(to line: String, phoneKey: String = "", tailscaleIp: St
 }
 
 /// A Mac whose clocks a test moves.
-private final class FakeMac {
-    var wall: Int64 = now
+final class FakeMac {
+    var wall: Int64 = 1_780_000_000_000
     private var elapsed: Int64 = 5_000_000
     private var boot = 1
 

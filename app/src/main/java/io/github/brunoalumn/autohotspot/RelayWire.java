@@ -8,6 +8,8 @@ import org.json.JSONObject;
 final class RelayWire {
     static final int MAX_NAME = 60;
     static final int MAX_NUMBER = 40;
+    /** Room for a UUID. Ids are kept for a while, and a frame could carry one of 90 KB. */
+    static final int MAX_REQUEST_ID = 64;
 
     private RelayWire() {}
 
@@ -43,11 +45,12 @@ final class RelayWire {
     /**
      * As {@link #eventKey(String)}, and for a command that does something but carries no id of its
      * own, the command and the id of the request it came in. That one is empty over Bluetooth and
-     * from older versions.
+     * from older versions, and one that is too long counts as none.
      */
     static String eventKey(String line, String requestId) {
         String event = eventKey(line);
-        if (!event.isEmpty() || requestId == null || requestId.isEmpty()) return event;
+        if (!event.isEmpty() || requestId == null || requestId.isEmpty()
+                || requestId.length() > MAX_REQUEST_ID) return event;
         String cmd = HotspotProtocol.normalizeCommand(line);
         return HotspotProtocol.isAction(cmd) ? cmd + "|" + requestId : "";
     }

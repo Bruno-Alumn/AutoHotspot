@@ -421,4 +421,118 @@ func courierTests() {
             expect(store.link(for: addrA).key.isEmpty)
         }
     }
+
+    /// A 30-minute timer that has just run out, with its turn-off on the way to the phone.
+    /// `answer` is what the phone says over Wi-Fi, once the test has it answer.
+    func withTurnOffUnderWay(
+        _ body: (_ mac: FakeMac, _ store: PhoneStore, _ courier: PhoneCourier,
+                 _ answer: @escaping (String?) -> Void, _ defaults: UserDefaults) -> Void) {
+        withFreshDefaults { defaults in
+            let mac = FakeMac()
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets(), clock: mac.clock)
+            store.pin(Phone(address: addrA, name: "S24"))
+            store.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.lanIp = "192.168.1.30"
+                $0.syncedAtMs = now
+            }
+            var replies: [(WifiTransport.Reply?) -> Void] = []
+            let courier = PhoneCourier(
+                store: store, localName: "Mac", bluetooth: BluetoothLink(),
+                isPairedCheck: { _ in true },
+                wifiRunner: { _, _, _, _, _, _, completion in
+                    replies.append(completion)
+                    return {}
+                })
+            store.startOffTimer(afterMs: 30 * 60_000, for: addrA)
+            mac.pass(30 * 60_000)
+            expect(store.offTimerIsDue(addrA))
+            courier.send("HOTSPOT_OFF", to: addrA, priority: .user) { _ in }
+            expectEqual(replies.count, 1)
+            body(mac, store, courier, { payload in
+                replies[0](payload.map { WifiTransport.Reply(payload: $0, remoteIp: "192.168.1.30") })
+            }, defaults)
+        }
+    }
+
+    test("a turn-off cut short by sleep is sent again on wake-up, until it is five minutes late") {
+        withTurnOffUnderWay { mac, store, courier, _, defaults in
+            courier.willSleep()
+            mac.pass(2 * 60_000)
+            expectEqual(store.resumeOffTimer(addrA), 0)
+            expect(store.offTimerIsDue(addrA, graceMs: 10_000))
+            // Cut short once more, and the app quits this time.
+            courier.send("HOTSPOT_OFF", to: addrA, priority: .user) { _ in }
+            courier.willSleep()
+            mac.pass(2 * 60_000)
+            let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                        clock: mac.clock)
+            expectEqual(relaunched.resumeOffTimer(addrA), 0)
+            mac.pass(60_000)
+            expectNil(relaunched.resumeOffTimer(addrA), "trying again doesn't make it younger")
+            expect(!relaunched.offTimerIsDue(addrA))
+            expectNil(relaunched.offTimers[addrA])
+        }
+    }
+
+    test("a turn-off cut short by a restart of the Mac is sent again") {
+        withTurnOffUnderWay { mac, _, _, _, defaults in
+            mac.restart(afterMs: 60_000)
+            let relaunched = PhoneStore(defaults: defaults, secrets: MemorySecrets(),
+                                        clock: mac.clock)
+            expectEqual(relaunched.resumeOffTimer(addrA), 0)
+        }
+    }
+
+    test("a turn-off the phone answered is not sent again, even if sleep hides the answer") {
+        for reply in ["OK:HOTSPOT_OFF", "ERR:HOST_DISABLED"] {
+            withTurnOffUnderWay { mac, store, courier, answer, _ in
+                answer(reply)
+                // Before the answer has reached the menu.
+                courier.willSleep()
+                mac.pass(60_000)
+                expectNil(store.resumeOffTimer(addrA), reply)
+            }
+        }
+    }
+
+    test("a turn-off that failed while the Mac was awake is reported and not sent again") {
+        withTurnOffUnderWay { mac, store, courier, answer, _ in
+            answer(nil)
+            expect(waitOnMain { store.offTimers[addrA] == nil })
+            courier.willSleep()
+            mac.pass(60_000)
+            expectNil(store.resumeOffTimer(addrA))
+        }
+    }
+
+    test("waking a phone again drops a turn-off that was due, but not a timer still running") {
+        for sleepsFirst in [false, true] {
+            withTurnOffUnderWay { mac, store, courier, _, _ in
+                if sleepsFirst {
+                    courier.willSleep()
+                    mac.pass(60_000)
+                    expectEqual(store.resumeOffTimer(addrA), 0)
+                }
+                courier.send("HOTSPOT_ON", to: addrA, priority: .user) { _ in }
+                courier.willSleep()
+                mac.pass(60_000)
+                expectNil(store.resumeOffTimer(addrA))
+
+                store.startOffTimer(afterMs: 30 * 60_000, for: addrA)
+                courier.send("HOTSPOT_ON", to: addrA, priority: .user) { _ in }
+                expectEqual(store.offTimerLeftMs(addrA), 30 * 60_000)
+            }
+        }
+    }
+
+    test("the answer to an earlier turn-off leaves a timer set since alone") {
+        withTurnOffUnderWay { _, store, courier, answer, _ in
+            store.startOffTimer(afterMs: 30 * 60_000, for: addrA)
+            answer("OK:HOTSPOT_OFF")
+            courier.willSleep()
+            expectEqual(store.offTimerLeftMs(addrA), 30 * 60_000)
+        }
+    }
 }

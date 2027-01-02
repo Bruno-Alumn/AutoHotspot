@@ -572,8 +572,12 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     }
 
     private func cancelOffTimer(for address: String) {
-        offTimers.removeValue(forKey: address)?.invalidate()
         store.setOffTimer(nil, for: address)
+        disarmOffTimer(for: address)
+    }
+
+    private func disarmOffTimer(for address: String) {
+        offTimers.removeValue(forKey: address)?.invalidate()
         if offTimers.isEmpty {
             countdown?.invalidate()
             countdown = nil
@@ -582,9 +586,10 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     private func offTimerFired(_ address: String) {
         let settleGraceMs = Int64(Self.settleAfterWake * 1000) + 5_000
-        let isDue = store.offTimerDelayMs(address, graceMs: settleGraceMs) != nil
-        cancelOffTimer(for: address)
-        if isDue, let phone = store.pinned.first(where: { $0.address == address }) {
+        disarmOffTimer(for: address)
+        // The courier settles the saved timer once the phone has answered or can't be reached.
+        if store.offTimerIsDue(address, graceMs: settleGraceMs),
+           let phone = store.pinned.first(where: { $0.address == address }) {
             send(.off, to: phone, because: "Timer")
         }
         render()
