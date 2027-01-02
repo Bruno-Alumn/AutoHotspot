@@ -167,10 +167,12 @@ final class SmsRelayManager {
 
     static IncomingSms parseIncoming(String line) {
         JSONObject o = RelayWire.body(CMD_IN_PREFIX, line);
-        if (o == null || o.optString("id", "").isEmpty()) return null;
-        IncomingSms sms = new IncomingSms(o.optString("id"), o.optString("num", ""),
-                o.optString("name", ""), o.optString("body", ""), o.optString("host", ""),
-                o.optString("hostMac", ""), o.optLong("ts", 0L), o.optString("code", ""));
+        String id = RelayWire.optString(o, "id");
+        if (o == null || id.isEmpty()) return null;
+        IncomingSms sms = new IncomingSms(id, RelayWire.optString(o, "num"),
+                RelayWire.optString(o, "name"), RelayWire.optString(o, "body"),
+                RelayWire.optString(o, "host"), RelayWire.optString(o, "hostMac"),
+                o.optLong("ts", 0L), RelayWire.optString(o, "code"));
         return sms.num.isEmpty() && sms.body.isEmpty() ? null : sms;
     }
 
@@ -207,8 +209,9 @@ final class SmsRelayManager {
     private static OutgoingSms parseOutgoing(String prefix, String line) {
         JSONObject o = RelayWire.body(prefix, line);
         if (o == null) return null;
-        OutgoingSms sms = new OutgoingSms(o.optString("id", ""), o.optString("to", ""),
-                o.optString("body", ""), o.optString("call", ""));
+        OutgoingSms sms = new OutgoingSms(RelayWire.optString(o, "id"),
+                RelayWire.optString(o, "to"), RelayWire.optString(o, "body"),
+                RelayWire.optString(o, "call"));
         return isTextable(sms.to) && !sms.body.isEmpty() && sms.body.length() <= MAX_REPLY
                 ? sms : null;
     }

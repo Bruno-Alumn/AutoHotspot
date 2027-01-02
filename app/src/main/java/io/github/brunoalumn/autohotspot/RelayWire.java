@@ -23,6 +23,11 @@ final class RelayWire {
         }
     }
 
+    /** Returns the string value of {@code key}, or "" when absent or JSON null. */
+    static String optString(JSONObject o, String key) {
+        return o == null || o.isNull(key) ? "" : o.optString(key, "");
+    }
+
     /** "CALL_RING" and the event's id joined, or "" for a command that carries no id. */
     static String eventKey(String line) {
         if (line == null) return "";
@@ -31,7 +36,7 @@ final class RelayWire {
         String name = line.substring(0, brace).trim();
         if (name.isEmpty()) return "";
         JSONObject o = body(name + ":", line);
-        String id = o == null ? "" : o.optString("id", "");
+        String id = optString(o, "id");
         return id.isEmpty() ? "" : name + "|" + id;
     }
 

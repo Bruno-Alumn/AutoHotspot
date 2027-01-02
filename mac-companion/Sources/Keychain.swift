@@ -45,6 +45,11 @@ struct KeychainSecretStore: SecretStore {
         var new = item
         new[kSecValueData as String] = data
         new[kSecAttrLabel as String] = "AutoHotspot phone keys"
-        return SecItemAdd(new as CFDictionary, nil) == errSecSuccess
+        let addStatus = SecItemAdd(new as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            return SecItemUpdate(item as CFDictionary,
+                                 [kSecValueData as String: data] as CFDictionary) == errSecSuccess
+        }
+        return addStatus == errSecSuccess
     }
 }

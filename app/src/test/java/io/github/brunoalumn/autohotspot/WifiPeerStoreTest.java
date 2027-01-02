@@ -328,4 +328,26 @@ public final class WifiPeerStoreTest {
         assertFalse(WifiPeerStore.finishSync(oppo, SAMSUNG, reply, OPPO_AT, NOW));
         assertNull(WifiPeerStore.find(oppo, SAMSUNG));
     }
+
+    @Test
+    public void jsonNullFieldsDoNotBecomeLiteralNullStrings() {
+        String key = WifiCrypto.encodeKey(new byte[32]);
+        SyncMessage sync = WifiPeerStore.parseSync("WIFI_SYNC:{\"key\":\"" + key
+                + "\",\"mac\":null,\"peerMac\":null,\"name\":null,\"tailscaleIp\":null,\"lanIp\":null}");
+        assertNotNull(sync);
+        assertEquals("", sync.mac);
+        assertEquals("", sync.peerMac);
+        assertEquals("", sync.name);
+        assertEquals("", sync.tailscaleIp);
+        assertEquals("", sync.lanIp);
+
+        assertNull(WifiPeerStore.parseSync("WIFI_SYNC:{\"key\":null}"));
+        assertTrue(WifiPeerStore.parseLinks("[{\"mac\":null}]").isEmpty());
+        List<Link> links = WifiPeerStore.parseLinks(
+                "[{\"mac\":\"" + OPPO + "\",\"name\":null,\"customHost\":null,\"lanIp\":null}]");
+        assertEquals(1, links.size());
+        assertEquals("", links.get(0).name);
+        assertEquals("", links.get(0).customHost);
+        assertEquals("", links.get(0).lanIp);
+    }
 }

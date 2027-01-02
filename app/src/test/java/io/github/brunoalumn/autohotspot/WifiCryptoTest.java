@@ -148,4 +148,56 @@ public final class WifiCryptoTest {
         assertTrue(guard.accept("clean-id", NOW, NOW));
         assertFalse(guard.accept("clean-id", NOW, NOW));
     }
+
+    @Test
+    public void isFreshHandlesExtremeTimestampsAndReplayGuardCapsPersistedEntries() {
+        assertTrue(WifiCrypto.isFresh(Long.MAX_VALUE, Long.MAX_VALUE));
+        assertFalse(WifiCrypto.isFresh(0L, Long.MAX_VALUE));
+        assertTrue(WifiCrypto.isFresh(Long.MIN_VALUE, Long.MIN_VALUE));
+        assertFalse(WifiCrypto.isFresh(0L, Long.MIN_VALUE));
+
+        StringBuilder bloated = new StringBuilder();
+        for (int i = 0; i < 4200; i++) {
+            bloated.append(NOW + 120_000L).append(" id-").append(i).append('\n');
+        }
+        bloated.append(NOW + 120_000L).append(" \n");
+        bloated.append(NOW + 120_000L).append(" bad\rid\n");
+        WifiCrypto.ReplayGuard guard = new WifiCrypto.ReplayGuard(bloated.toString(), s -> {});
+        assertFalse("newest persisted ids stay blocked", guard.accept("id-4199", NOW, NOW));
+        assertTrue("entries beyond 4096 were trimmed on load", guard.accept("id-0", NOW, NOW));
+
+        WifiCrypto.ReplayGuard maxGuard = new WifiCrypto.ReplayGuard();
+        assertTrue(maxGuard.accept("edge-max", Long.MAX_VALUE, Long.MAX_VALUE));
+        assertFalse("saturated expiry must not wrap negative",
+                maxGuard.accept("edge-max", Long.MAX_VALUE, Long.MAX_VALUE));
+    }
+
+    @Test
+    public void openHandlesJsonNullFieldsSafely() throws Exception {
+        byte[] iv = new byte[12];
+        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(KEY, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+        byte[] sealed = c.doFinal(("{\"id\":\"i1\",\"ts\":" + NOW
+                + ",\"fromMac\":null,\"fromName\":null,\"payload\":\"PING\"}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] raw = java.util.Arrays.copyOf(iv, iv.length + sealed.length);
+        System.arraycopy(sealed, 0, raw, iv.length, sealed.length);
+        Envelope out = WifiCrypto.open(KEY, "AHW1:" + Base64.getEncoder().encodeToString(raw));
+        assertEquals("i1", out.id);
+        assertEquals("", out.fromMac);
+        assertEquals("", out.fromName);
+        assertEquals("PING", out.payload);
+
+        // JSON null id or payload must be rejected.
+        byte[] iv2 = new byte[12];
+        iv2[0] = 1;
+        c.init(javax.crypto.Cipher.ENCRYPT_MODE, new javax.crypto.spec.SecretKeySpec(KEY, "AES"),
+                new javax.crypto.spec.GCMParameterSpec(128, iv2));
+        byte[] nullId = c.doFinal(("{\"id\":null,\"ts\":" + NOW + ",\"payload\":\"PING\"}")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] rawNullId = java.util.Arrays.copyOf(iv2, iv2.length + nullId.length);
+        System.arraycopy(nullId, 0, rawNullId, iv2.length, nullId.length);
+        assertNull(WifiCrypto.open(KEY, "AHW1:" + Base64.getEncoder().encodeToString(rawNullId)));
+    }
 }

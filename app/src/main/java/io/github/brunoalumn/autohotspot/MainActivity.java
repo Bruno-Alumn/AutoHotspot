@@ -353,7 +353,9 @@ public final class MainActivity extends KitActivity
         if (isReceiver()) {
             bar.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
                 if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
-                    v.animate().rotationBy(360f).setDuration(500).start();
+                    v.animate().cancel();
+                    v.setRotation(0f);
+                    v.animate().rotation(360f).setDuration(500).start();
                 }
                 pollPeers();
             }), kit.square(48, 4));

@@ -280,7 +280,8 @@ final class WifiPeerTransport {
     static Reply exchange(List<String> hosts, int port, PeerKey peer, String localName,
                           String payload, int connectTimeoutMs, int readTimeoutMs,
                           AtomicBoolean cancelled, AtomicReference<Closeable> active) {
-        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) return null;
+        if (hosts == null || hosts.isEmpty() || port <= 0 || port > 65535
+                || peer == null || peer.key == null) return null;
         if (cancelled != null && cancelled.get()) return null;
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         AtomicReference<Socket> currentSocket = new AtomicReference<>();
@@ -332,7 +333,8 @@ final class WifiPeerTransport {
     /** {@code clock} is this phone's, which only a test sets wrong. */
     static Probe probe(List<String> hosts, int port, PeerKey peer, String localName,
                        int connectTimeoutMs, int readTimeoutMs, LongSupplier clock) {
-        if (hosts == null || hosts.isEmpty() || peer == null || peer.key == null) {
+        if (hosts == null || hosts.isEmpty() || port <= 0 || port > 65535
+                || peer == null || peer.key == null) {
             return Probe.silent(null);
         }
         Dial dial = new Dial(hosts, port, connectTimeoutMs);

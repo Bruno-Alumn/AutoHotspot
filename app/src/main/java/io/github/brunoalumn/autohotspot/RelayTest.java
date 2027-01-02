@@ -104,8 +104,8 @@ final class RelayTest {
     static Ping parse(String line) {
         JSONObject o = RelayWire.body(CMD_PREFIX, line);
         if (o == null) return null;
-        Ping ping = new Ping(o.optString("id", ""), o.optString("kind", ""),
-                o.optBoolean("echo", false), o.optString("re", ""), o.optLong("ts", 0L));
+        Ping ping = new Ping(RelayWire.optString(o, "id"), RelayWire.optString(o, "kind"),
+                o.optBoolean("echo", false), RelayWire.optString(o, "re"), o.optLong("ts", 0L));
         if (ping.id.isEmpty() || ping.id.length() > MAX_ID || ping.re.length() > MAX_ID) return null;
         return ping;
     }

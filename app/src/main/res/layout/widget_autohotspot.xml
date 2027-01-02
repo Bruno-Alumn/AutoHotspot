@@ -108,7 +108,7 @@
             <TextView
                 android:id="@+id/widget_slot1_connect"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="44dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/widget_connect_bg"
                 android:ellipsize="end"
@@ -163,7 +163,7 @@
             <TextView
                 android:id="@+id/widget_slot2_connect"
                 android:layout_width="match_parent"
-                android:layout_height="40dp"
+                android:layout_height="44dp"
                 android:layout_marginTop="4dp"
                 android:background="@drawable/widget_connect_bg"
                 android:ellipsize="end"

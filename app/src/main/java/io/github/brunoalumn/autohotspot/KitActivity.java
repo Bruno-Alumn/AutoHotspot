@@ -727,6 +727,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                         if (!isSelected) selectRole(role);
                     });
             row.setSelected(isSelected);
+            row.setStateDescription(isSelected ? "Selected" : null);
             list.addView(row, kit.fullWidth(0));
         }
         showSheet(sheet, list);
@@ -858,6 +859,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
                         if (index != selected) onPick.accept(index);
                     });
             row.setSelected(i == selected);
+            row.setStateDescription(i == selected ? "Selected" : null);
             list.addView(row, kit.fullWidth(0));
         }
         showSheet(sheet, list);

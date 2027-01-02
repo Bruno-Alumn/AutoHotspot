@@ -7,6 +7,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.PersistableBundle;
 import android.widget.Toast;
 
@@ -50,6 +51,11 @@ public final class OtpCopyReceiver extends BroadcastReceiver {
         if (intent.getBooleanExtra(EXTRA_CANCEL_OTP, true)) {
             OtpForwarder.cancelOtpNotification(context);
         }
-        Toast.makeText(context.getApplicationContext(), "Copied " + code, Toast.LENGTH_SHORT).show();
+        // Android 13+ already shows its own masked clipboard confirmation; on older versions show
+        // a generic confirmation without echoing the secret digits on screen.
+        if (Build.VERSION.SDK_INT < 33) {
+            Toast.makeText(context.getApplicationContext(), "Code copied",
+                    Toast.LENGTH_SHORT).show();
+        }
     }
 }

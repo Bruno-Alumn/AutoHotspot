@@ -195,18 +195,19 @@ final class WifiPeerStore {
             JSONArray arr = new JSONArray(raw);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.optJSONObject(i);
-                if (o == null || o.optString("mac", "").isEmpty()) continue;
-                Link link = new Link(o.optString("mac"));
-                link.name = o.optString("name", "");
-                link.key = o.optString("key", "");
-                link.selfMac = o.optString("selfMac", "");
-                link.tailscaleIp = o.optString("tailscaleIp", "");
-                link.lanIp = o.optString("lanIp", "");
-                link.customHost = o.optString("customHost", "");
+                String mac = RelayWire.optString(o, "mac");
+                if (o == null || mac.isEmpty()) continue;
+                Link link = new Link(mac);
+                link.name = RelayWire.optString(o, "name");
+                link.key = RelayWire.optString(o, "key");
+                link.selfMac = RelayWire.optString(o, "selfMac");
+                link.tailscaleIp = RelayWire.optString(o, "tailscaleIp");
+                link.lanIp = RelayWire.optString(o, "lanIp");
+                link.customHost = RelayWire.optString(o, "customHost");
                 int port = o.optInt("port", WifiPeerTransport.PORT);
                 link.port = port > 0 && port <= 65535 ? port : WifiPeerTransport.PORT;
                 link.syncedAtMs = o.optLong("syncedAt", 0L);
-                link.sentAddresses = o.optString("sent", "");
+                link.sentAddresses = RelayWire.optString(o, "sent");
                 link.relayPaused = o.optBoolean("paused", false);
                 link.relayApproved = o.optBoolean("approved", false);
                 link.clientOnly = o.optBoolean("clientOnly", false);
@@ -486,10 +487,11 @@ final class WifiPeerStore {
     /** Null unless it is a sync message with a valid key. Odd addresses are dropped, not fatal. */
     static SyncMessage parseSync(String line) {
         JSONObject o = RelayWire.body(CMD_WIFI_SYNC_PREFIX, line);
-        if (o == null || WifiCrypto.decodeKey(o.optString("key", "")) == null) return null;
-        return new SyncMessage(o.optString("key").trim(), o.optString("mac", ""),
-                o.optString("peerMac", ""), o.optString("name", ""),
-                o.optString("tailscaleIp", ""), o.optString("lanIp", ""),
+        String key = RelayWire.optString(o, "key");
+        if (o == null || WifiCrypto.decodeKey(key) == null) return null;
+        return new SyncMessage(key.trim(), RelayWire.optString(o, "mac"),
+                RelayWire.optString(o, "peerMac"), RelayWire.optString(o, "name"),
+                RelayWire.optString(o, "tailscaleIp"), RelayWire.optString(o, "lanIp"),
                 o.optInt("port", WifiPeerTransport.PORT), o.optBoolean("clientOnly", false));
     }
 

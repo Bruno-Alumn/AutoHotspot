@@ -147,7 +147,9 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!,
                            data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
-        guard completion != nil, let dataPointer, dataLength > 0 else { return }
+        guard completion != nil,
+              (channel == nil && isOpeningChannel) || rfcommChannel === channel,
+              let dataPointer, dataLength > 0 else { return }
         received.append(dataPointer.assumingMemoryBound(to: UInt8.self), count: dataLength)
         if let newline = received.firstIndex(of: UInt8(ascii: "\n")) {
             let line = received[..<newline]
@@ -163,7 +165,8 @@ private final class LinkSession: NSObject, IOBluetoothRFCOMMChannelDelegate {
 
     func rfcommChannelWriteComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!,
                                     refcon: UnsafeMutableRawPointer!, status error: IOReturn) {
-        guard completion != nil else { return }
+        guard completion != nil,
+              (channel == nil && isOpeningChannel) || rfcommChannel === channel else { return }
         if error != kIOReturnSuccess {
             finish(.failure(.unreachable))
         } else {

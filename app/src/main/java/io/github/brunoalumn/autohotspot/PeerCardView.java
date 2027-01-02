@@ -144,6 +144,7 @@ final class PeerCardView extends LinearLayout {
         dataRow.addView(gb, kit.wrap(0));
         gbLabel = kit.text("", kit.compact ? 14f : 16f, R.color.on_surface_variant, UiKit.MEDIUM);
         gbLabel.setMaxLines(2);
+        gbLabel.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         dataRow.addView(gbLabel, kit.weighted(1f, 6));
 
         days = kit.number("", 14f, R.color.on_surface_variant, UiKit.MEDIUM);
@@ -222,7 +223,7 @@ final class PeerCardView extends LinearLayout {
                 v -> SessionUsageTracker.openWifiDetails(getContext()));
         fix.setContentDescription("Fix: set this Wi-Fi as metered in Wi-Fi settings");
         buttons.addView(fix, kit.wrap(0));
-        meteredDismiss = kit.iconButton(R.drawable.ic_close, "Dismiss",
+        meteredDismiss = kit.iconButton(R.drawable.ic_close, "Dismiss unmetered Wi-Fi warning",
                 v -> actions.onDismissMetered(address));
         buttons.addView(meteredDismiss, kit.square(48, 0));
         if (kit.largeText) {
@@ -405,6 +406,7 @@ final class PeerCardView extends LinearLayout {
         dataRow.setVisibility(m.hasData ? VISIBLE : GONE);
         gb.setText(m.gbValue);
         gb.setTextColor(kit.c(toneText(m.tone)));
+        gb.setContentDescription(m.hasData ? m.gbValue + " " + m.gbLabel : null);
         gbLabel.setText(m.gbLabel);
         days.setText(m.daysText);
         if (stackedMeta != null) {
@@ -416,6 +418,7 @@ final class PeerCardView extends LinearLayout {
         offButton.setEnabled(m.actionsEnabled);
         offButton.setContentDescription("Turn off hotspot on " + m.name);
         timer.setEnabled(m.actionsEnabled);
+        timer.setAlpha(m.actionsEnabled ? 1f : 0.45f);
     }
 
     /** Full cards only: the live line, the nudge under it and the buttons. */

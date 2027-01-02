@@ -49,9 +49,18 @@ public final class CallRelayManagerTest {
     @Test
     public void rejectsMalformedCalls() {
         for (String line : new String[] {null, "", "CALL_RING", "CALL_RING:", "CALL_RING:{",
-                "CALL_RING:{}", "CALL_RING:{\"num\":\"1\"}", "CALL_ANSWER"}) {
+                "CALL_RING:{}", "CALL_RING:{\"id\":null}", "CALL_RING:{\"num\":\"1\"}",
+                "CALL_ANSWER"}) {
             assertNull(line, CallRelayManager.parseRing(line));
         }
+        CallEvent nulls = CallRelayManager.parseRing(
+                "CALL_RING:{\"id\":\"c1\",\"num\":null,\"name\":null,\"host\":null}");
+        assertNotNull(nulls);
+        assertEquals("", nulls.num);
+        assertEquals("", nulls.name);
+        assertEquals("Hidden number", nulls.caller());
+        assertEquals("", CallRelayManager.callIdOf("CALL_ANSWER:{\"call\":null}"));
+        assertEquals("", RelayWire.eventKey("CALL_RING:{\"id\":null}"));
     }
 
     @Test
@@ -294,5 +303,21 @@ public final class CallRelayManagerTest {
         assertFalse(CallRelayManager.sharesFromThisPhone(context));
         HotspotPeerStore.setDeviceRole(context, HotspotPeerStore.ROLE_HOST);
         assertTrue(CallRelayManager.sharesFromThisPhone(context));
+    }
+
+    @Test
+    public void callLogBackfillRespectsCallerIdPresentationAndSentinels() {
+        assertEquals("+34600111222", CallRelayManager.allowedCallLogNumber(
+                " +34600111222 ", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "+34600111222", android.provider.CallLog.Calls.PRESENTATION_RESTRICTED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "+34600111222", android.provider.CallLog.Calls.PRESENTATION_UNKNOWN));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "-2", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                "-1", android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
+        assertEquals("", CallRelayManager.allowedCallLogNumber(
+                null, android.provider.CallLog.Calls.PRESENTATION_ALLOWED));
     }
 }

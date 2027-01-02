@@ -50,5 +50,22 @@ public class HotspotProtocolTest {
         assertNull(HotspotProtocol.parseStatusResponse(null, now));
         assertNull(HotspotProtocol.parseStatusResponse("OK:HOTSPOT_ON", now));
         assertNull(HotspotProtocol.parseStatusResponse("STATUS:not-json", now));
+
+        HotspotProtocol.HostStatus withNulls = HotspotProtocol.parseStatusResponse(
+                "STATUS:{\"host\":null,\"net\":null,\"bat\":50}", now);
+        assertNotNull(withNulls);
+        assertEquals("", withNulls.hostName);
+        assertEquals("", withNulls.netType);
+        assertEquals(50, withNulls.batteryPct);
+    }
+
+    @Test public void rfcommListenerBackoffScalesExponentiallyAndCaps() {
+        assertEquals(3_000L, HotspotHostService.nextBackoffMs(0));
+        assertEquals(3_000L, HotspotHostService.nextBackoffMs(1));
+        assertEquals(6_000L, HotspotHostService.nextBackoffMs(2));
+        assertEquals(12_000L, HotspotHostService.nextBackoffMs(3));
+        assertEquals(24_000L, HotspotHostService.nextBackoffMs(4));
+        assertEquals(30_000L, HotspotHostService.nextBackoffMs(5));
+        assertEquals(30_000L, HotspotHostService.nextBackoffMs(20));
     }
 }

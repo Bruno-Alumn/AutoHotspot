@@ -112,8 +112,11 @@ final class WifiCrypto {
             byte[] plain = cipher(Cipher.DECRYPT_MODE, key, Arrays.copyOf(raw, IV_BYTES))
                     .doFinal(raw, IV_BYTES, raw.length - IV_BYTES);
             JSONObject o = new JSONObject(new String(plain, StandardCharsets.UTF_8));
-            return new Envelope(o.getString("id"), o.getLong("ts"), o.optString("fromMac", ""),
-                    o.optString("fromName", ""), o.getString("payload"));
+            if (o.isNull("id") || o.isNull("payload")) return null;
+            return new Envelope(o.getString("id"), o.getLong("ts"),
+                    RelayWire.optString(o, "fromMac"),
+                    RelayWire.optString(o, "fromName"),
+                    o.getString("payload"));
         } catch (GeneralSecurityException | IllegalArgumentException | org.json.JSONException e) {
             return null;
         }
@@ -126,7 +129,9 @@ final class WifiCrypto {
     }
 
     static boolean isFresh(long ts, long nowMs) {
-        return ts >= nowMs - MAX_SKEW_MS && ts <= nowMs + MAX_SKEW_MS;
+        long min = nowMs < Long.MIN_VALUE + MAX_SKEW_MS ? Long.MIN_VALUE : nowMs - MAX_SKEW_MS;
+        long max = nowMs > Long.MAX_VALUE - MAX_SKEW_MS ? Long.MAX_VALUE : nowMs + MAX_SKEW_MS;
+        return ts >= min && ts <= max;
     }
 
     /** Lets every id through once, and nothing outside the allowed clock difference. */
@@ -149,9 +154,17 @@ final class WifiCrypto {
             if (saved == null || saved.isEmpty()) return;
             for (String line : saved.split("\n")) {
                 int space = line.indexOf(' ');
-                if (space <= 0) continue;
+                if (space <= 0 || space >= line.length() - 1) continue;
+                String id = line.substring(space + 1);
+                if (id.isEmpty() || id.indexOf('\r') >= 0) continue;
                 try {
-                    seen.put(line.substring(space + 1), Long.parseLong(line.substring(0, space)));
+                    long until = Long.parseLong(line.substring(0, space));
+                    if (!seen.containsKey(id) && seen.size() >= MAX_IDS) {
+                        Iterator<Map.Entry<String, Long>> oldest = seen.entrySet().iterator();
+                        oldest.next();
+                        oldest.remove();
+                    }
+                    seen.put(id, until);
                 } catch (NumberFormatException ignored) {}
             }
         }
@@ -166,7 +179,8 @@ final class WifiCrypto {
                 oldest.next();
                 oldest.remove();
             }
-            seen.put(id, ts + MAX_SKEW_MS);
+            long expiresAt = ts > Long.MAX_VALUE - MAX_SKEW_MS ? Long.MAX_VALUE : ts + MAX_SKEW_MS;
+            seen.put(id, expiresAt);
             StringBuilder state = new StringBuilder();
             seen.forEach((k, until) -> state.append(until).append(' ').append(k).append('\n'));
             save.accept(state.toString());

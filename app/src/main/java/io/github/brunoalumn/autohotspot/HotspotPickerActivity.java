@@ -31,6 +31,7 @@ import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -189,6 +190,7 @@ public final class HotspotPickerActivity extends Activity
         // text into one "Close" item.
         View scrim = new View(this);
         scrim.setContentDescription("Close");
+        UiKit.setRole(scrim, Button.class);
         scrim.setOnClickListener(v -> dismissSheet());
         backdrop.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -283,7 +285,9 @@ public final class HotspotPickerActivity extends Activity
         row.addView(copy, kit.weighted(1f, 0));
         row.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {
             if (ValueAnimator.areAnimatorsEnabled()) {
-                v.animate().rotationBy(360f).setDuration(500).start();
+                v.animate().cancel();
+                v.setRotation(0f);
+                v.animate().rotation(360f).setDuration(500).start();
             }
             PeerSession.poll(this);
         }), kit.square(48, 4));

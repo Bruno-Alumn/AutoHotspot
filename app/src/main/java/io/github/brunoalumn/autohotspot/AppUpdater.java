@@ -230,11 +230,11 @@ final class AppUpdater {
         try {
             JSONObject obj = new JSONObject(rawJson);
             if (obj.optBoolean("draft", false) || obj.optBoolean("prerelease", false)) return null;
-            String tag = obj.optString("tag_name", "").trim();
+            String tag = RelayWire.optString(obj, "tag_name").trim();
             if (tag.isEmpty()) return null;
             String version = normalizeVersion(tag);
-            String notes = obj.optString("body", "").trim();
-            String rawHtmlUrl = obj.optString("html_url", RELEASES_PAGE).trim();
+            String notes = RelayWire.optString(obj, "body").trim();
+            String rawHtmlUrl = RelayWire.optString(obj, "html_url").trim();
             String htmlUrl = isTrustedReleaseUrl(rawHtmlUrl) ? rawHtmlUrl : RELEASES_PAGE;
 
             JSONArray assets = obj.optJSONArray("assets");
@@ -242,8 +242,8 @@ final class AppUpdater {
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.optJSONObject(i);
                 if (asset == null) continue;
-                String name = asset.optString("name", "").trim();
-                String url = asset.optString("browser_download_url", "").trim();
+                String name = RelayWire.optString(asset, "name").trim();
+                String url = RelayWire.optString(asset, "browser_download_url").trim();
                 if (name.toLowerCase(Locale.ROOT).endsWith(".apk") && isTrustedReleaseUrl(url)) {
                     return new ReleaseInfo(tag, version, name, url, notes, htmlUrl);
                 }

@@ -53,6 +53,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
     private static final int REQUEST_REFRESH = 201;
     private static final int REQUEST_CONNECT_1 = 202;
     private static final int REQUEST_CONNECT_2 = 203;
+    private static final int REQUEST_ADD_PHONE = 204;
 
     /** Created on first use, so the pure helpers here still run in plain JVM tests. */
     private static final class Main {
@@ -183,7 +184,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
         List<HotspotPeerStore.Peer> peers = HotspotPeerStore.loadPeers(app);
         clearMessage();
         String blocker = peers.isEmpty() ? null : bluetoothBlocker(app);
-        if (blocker != null) {
+        if (blocker != null && !hasSyncedWifiPeer(app, peers)) {
             showMessage(app, blocker, null);
             return;
         }
@@ -249,6 +250,7 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
 
         views.setViewVisibility(R.id.widget_slots, peers.isEmpty() ? View.GONE : View.VISIBLE);
         views.setViewVisibility(R.id.widget_empty, peers.isEmpty() ? View.VISIBLE : View.GONE);
+        views.setOnClickPendingIntent(R.id.widget_empty, openAddPhone(context));
         if (!telemetry) {
             int px = Math.round(4f * context.getResources().getDisplayMetrics().density);
             views.setViewPadding(android.R.id.background, px, px, px, px);
@@ -299,7 +301,10 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 broadcast(context, requestCode, ACTION_WIDGET_CONNECT, peer.btAddress);
         views.setOnClickPendingIntent(connectId, connectIntent);
         // At compact heights, tapping anywhere on the slot card connects instead of falling through.
-        if (!telemetry) views.setOnClickPendingIntent(slotId, connectIntent);
+        if (!telemetry) {
+            views.setOnClickPendingIntent(slotId, connectIntent);
+            views.setContentDescription(slotId, label + ", " + name);
+        }
     }
 
     /** Clock times rather than ages: nothing redraws the widget as minutes pass. */
@@ -391,10 +396,26 @@ public final class AutoHotspotWidgetProvider extends AppWidgetProvider {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
+    private static boolean hasSyncedWifiPeer(Context context, List<HotspotPeerStore.Peer> peers) {
+        for (HotspotPeerStore.Peer peer : peers) {
+            WifiPeerStore.Link link = WifiPeerStore.find(context, peer.btAddress);
+            if (link != null && link.isSynced() && !link.hosts().isEmpty()) return true;
+        }
+        return false;
+    }
+
     private static PendingIntent openApp(Context context) {
         Intent intent = new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         return PendingIntent.getActivity(context, REQUEST_OPEN, intent,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private static PendingIntent openAddPhone(Context context) {
+        Intent intent = new Intent(context, MainActivity.class)
+                .putExtra(MainActivity.EXTRA_ADD_PHONE, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        return PendingIntent.getActivity(context, REQUEST_ADD_PHONE, intent,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 }

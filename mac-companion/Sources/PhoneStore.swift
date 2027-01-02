@@ -86,6 +86,31 @@ final class PhoneStore {
 
     // MARK: Wi-Fi and Tailscale links
 
+    /// Retries loading from the secret store if an earlier launch read found it unavailable
+    /// (for example while the login keychain was still locked). Merges any pending in-memory
+    /// changes on success. Returns true if keys were newly loaded.
+    @discardableResult
+    func reloadKeysIfUnavailable() -> Bool {
+        guard cachedKeys == nil, keysUnavailable else { return false }
+        switch secrets.loadKeys() {
+        case .loaded(let original):
+            var merged = original
+            for (k, change) in pendingKeyChanges {
+                switch change {
+                case .set(let value): merged[k] = value
+                case .remove: merged[k] = nil
+                }
+            }
+            pendingKeyChanges.removeAll()
+            keysUnavailable = false
+            cachedKeys = merged
+            if merged != original { secrets.saveKeys(merged) }
+            return true
+        case .unavailable:
+            return false
+        }
+    }
+
     private func currentKeys() -> [String: String] {
         if let cachedKeys { return cachedKeys }
         if keysUnavailable { return ephemeralSnapshot() }

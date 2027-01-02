@@ -83,4 +83,26 @@ public final class AppUpdaterTest {
         assertEquals("0.0.0", AppUpdater.normalizeVersion(null));
         assertEquals("2.1.1", AppUpdater.normalizeVersion(" V2.1.1 "));
     }
+
+    @Test
+    public void handlesJsonNullFieldsSafely() {
+        String nullBody = "{"
+                + "\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":false,"
+                + "\"body\":null,\"html_url\":null,"
+                + "\"assets\":["
+                + "  {\"name\":null,\"browser_download_url\":null},"
+                + "  {\"name\":\"AutoHotspot-v2.2.0.apk\","
+                + "   \"browser_download_url\":\"https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.2.0/AutoHotspot-v2.2.0.apk\"}"
+                + "]}";
+        AppUpdater.ReleaseInfo info = AppUpdater.parseLatestRelease(nullBody);
+        assertNotNull(info);
+        assertEquals("", info.releaseNotes);
+        assertEquals(AppUpdater.RELEASES_PAGE, info.htmlUrl);
+
+        String nullTag = "{"
+                + "\"tag_name\":null,"
+                + "\"assets\":[{\"name\":\"AutoHotspot-v2.2.0.apk\","
+                + "\"browser_download_url\":\"https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.2.0/AutoHotspot-v2.2.0.apk\"}]}";
+        assertNull(AppUpdater.parseLatestRelease(nullTag));
+    }
 }

@@ -507,4 +507,43 @@ func linkTests() {
             expectEqual(store.link(for: phoneAddress).port, WifiLink.defaultPort)
         }
     }
+
+    test("recovers saved keys on reloadKeysIfUnavailable once keychain unlocks and merges pending edits") {
+        withFreshDefaults { defaults in
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyC = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let secrets = MemorySecrets()
+            secrets.keys = [phoneAddress: keyA, "aa-bb-cc-dd-ee-03": keyB]
+            secrets.unavailable = true
+
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            store.pin(Phone(address: phoneAddress, name: "S24"))
+            store.updateLink(phoneAddress) { $0.syncedAtMs = now; $0.lanIp = "192.168.1.30" }
+            // Launch read sees locked keychain.
+            expect(!store.link(for: phoneAddress).isSynced)
+            expect(!store.reloadKeysIfUnavailable(), "still locked")
+
+            // Perform both a deletion and an addition while locked.
+            store.unpin("aa-bb-cc-dd-ee-03")
+            store.updateLink("aa-bb-cc-dd-ee-04") { $0.key = keyC; $0.syncedAtMs = now }
+            expectEqual(secrets.saves, 0)
+
+            // Keychain unlocks; reloadKeysIfUnavailable recovers keyA and flushes pending edits.
+            secrets.unavailable = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(store.link(for: phoneAddress).isSynced)
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+            expectEqual(store.link(for: "aa-bb-cc-dd-ee-04").key, keyC)
+            expectNil(secrets.keys["aa-bb-cc-dd-ee-03"])
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-04"], keyC)
+            expectEqual(secrets.saves, 1)
+
+            // Subsequent reload is a no-op once keys are cached.
+            let loadsAfter = secrets.loads
+            expect(!store.reloadKeysIfUnavailable())
+            expectEqual(secrets.loads, loadsAfter)
+        }
+    }
 }

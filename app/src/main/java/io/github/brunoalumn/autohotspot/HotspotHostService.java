@@ -56,6 +56,8 @@ public final class HotspotHostService extends Service {
 
     private volatile boolean running;
     private volatile BluetoothServerSocket serverSocket;
+    private final Object acceptWakeLock = new Object();
+    private boolean acceptWakeSignaled;
     private Thread acceptThread;
     private final Handler main = new Handler(Looper.getMainLooper());
     /** A phone that connects and stays silent must not keep others waiting. */
@@ -74,10 +76,24 @@ public final class HotspotHostService extends Service {
     private static WifiCrypto.ReplayGuard replays;
     private static final long NETWORK_SETTLE_MS = 2_000L;
     private static final long TRIGGER_TIMEOUT_MS = 3_500L;
+    private static final long RFCOMM_BACKOFF_INITIAL_MS = 3_000L;
+    private static final long RFCOMM_BACKOFF_MAX_MS = 30_000L;
     /** Between asking Android for this service and Android delivering the start. */
     private static final AtomicInteger PENDING_STARTS = new AtomicInteger();
-    private static Handler triggerHandler;
+    private static Handler mainHandler;
     private static Runnable cancelTrigger;
+
+    private static synchronized Handler sharedMain() {
+        if (mainHandler == null) mainHandler = new Handler(Looper.getMainLooper());
+        return mainHandler;
+    }
+
+    /** Exponential backoff for consecutive RFCOMM listener failures, capped at 30 s. */
+    static long nextBackoffMs(int consecutiveFailures) {
+        if (consecutiveFailures <= 1) return RFCOMM_BACKOFF_INITIAL_MS;
+        int shift = Math.min(4, consecutiveFailures - 1);
+        return Math.min(RFCOMM_BACKOFF_MAX_MS, RFCOMM_BACKOFF_INITIAL_MS << shift);
+    }
 
     static boolean shouldListen(Context context) {
         return HotspotPeerStore.isHostEnabled(context) || OtpForwarder.isOtpForwardEnabled(context)
@@ -124,13 +140,13 @@ public final class HotspotHostService extends Service {
                 .setTimeoutAfter(TRIGGER_TIMEOUT_MS)
                 .setAutoCancel(true)
                 .build();
-        if (triggerHandler == null) triggerHandler = new Handler(Looper.getMainLooper());
-        if (cancelTrigger != null) triggerHandler.removeCallbacks(cancelTrigger);
+        Handler main = sharedMain();
+        if (cancelTrigger != null) main.removeCallbacks(cancelTrigger);
         nm.notify(NOTIF_TRIGGER_ID, n);
         cancelTrigger = () -> {
             try { nm.cancel(NOTIF_TRIGGER_ID); } catch (Throwable ignored) {}
         };
-        triggerHandler.postDelayed(cancelTrigger, TRIGGER_TIMEOUT_MS);
+        main.postDelayed(cancelTrigger, TRIGGER_TIMEOUT_MS);
     }
 
     private static void ensureChannels(Context context) {
@@ -191,14 +207,15 @@ public final class HotspotHostService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!wanted && remainingStarts == 0) {
-            // Switched off while this start was on its way. Only now may the service stop: Android
-            // ends the app if a service it was asked to bring to the foreground never gets there.
+        if ((!wanted || !hasBluetoothConnect(this)) && remainingStarts == 0) {
+            // Switched off or Bluetooth permission revoked while this start was on its way. Only
+            // now may the service stop: Android ends the app if a service it was asked to bring to
+            // the foreground never gets there.
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (!wanted) return START_NOT_STICKY;
+        if (!wanted || !hasBluetoothConnect(this)) return START_NOT_STICKY;
         startAcceptLoop();
         startWifi();
         return START_STICKY;
@@ -228,7 +245,17 @@ public final class HotspotHostService extends Service {
         bondReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                BluetoothDevice unpaired = unpairedDevice(intent);
+                if (intent != null
+                        && BluetoothAdapter.ACTION_STATE_CHANGED.equals(intent.getAction())) {
+                    int state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1);
+                    if (state == BluetoothAdapter.STATE_ON) {
+                        wakeAcceptLoop();
+                    } else if (state == BluetoothAdapter.STATE_TURNING_OFF
+                            || state == BluetoothAdapter.STATE_OFF) {
+                        closeServerSocket();
+                    }
+                }
+                BluetoothDevice unpaired = intent == null ? null : unpairedDevice(intent);
                 PeerRelayClient.execute(() -> {
                     // Android naming the phone is certain. Everything else is a look at the list
                     // of pairings, which is empty for a moment while Bluetooth starts.
@@ -350,22 +377,26 @@ public final class HotspotHostService extends Service {
     }
 
     private void acceptLoop() {
+        int consecutiveFailures = 0;
         while (running) {
             if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
                     != PackageManager.PERMISSION_GRANTED) {
-                sleepQuietly(5000L);
+                waitForAcceptRetry(5000L);
                 continue;
             }
             BluetoothManager bm = getSystemService(BluetoothManager.class);
             BluetoothAdapter adapter = bm != null ? bm.getAdapter() : null;
             if (adapter == null || !adapter.isEnabled()) {
-                sleepQuietly(4000L);
+                consecutiveFailures = 0;
+                waitForAcceptRetry(4000L);
                 continue;
             }
+            long retryDelayMs = 0L;
             try {
                 BluetoothServerSocket ss = adapter.listenUsingRfcommWithServiceRecord(
                         HotspotProtocol.SERVICE_NAME, HotspotProtocol.SERVICE_UUID);
                 serverSocket = ss;
+                consecutiveFailures = 0;
                 Log.i(TAG, "RFCOMM server socket listening");
                 while (running) {
                     BluetoothSocket client = ss.accept();
@@ -378,12 +409,37 @@ public final class HotspotHostService extends Service {
                 }
             } catch (Exception e) {
                 if (running) {
-                    Log.w(TAG, "RFCOMM listener restarting", e);
-                    sleepQuietly(3000L);
+                    consecutiveFailures++;
+                    retryDelayMs = nextBackoffMs(consecutiveFailures);
+                    Log.w(TAG, "RFCOMM listener restarting in " + retryDelayMs + "ms", e);
                 }
             } finally {
                 closeServerSocket();
             }
+            if (retryDelayMs > 0L && running) {
+                waitForAcceptRetry(retryDelayMs);
+            }
+        }
+    }
+
+    private void wakeAcceptLoop() {
+        synchronized (acceptWakeLock) {
+            acceptWakeSignaled = true;
+            acceptWakeLock.notifyAll();
+        }
+    }
+
+    private void waitForAcceptRetry(long ms) {
+        synchronized (acceptWakeLock) {
+            if (!running) return;
+            if (acceptWakeSignaled) {
+                acceptWakeSignaled = false;
+                return;
+            }
+            try {
+                acceptWakeLock.wait(ms);
+            } catch (InterruptedException ignored) {}
+            acceptWakeSignaled = false;
         }
     }
 
@@ -495,7 +551,7 @@ public final class HotspotHostService extends Service {
                 return HotspotProtocol.RESP_ERR_PREFIX + guard.reason;
             }
         }
-        Handler main = new Handler(Looper.getMainLooper());
+        Handler main = sharedMain();
         if (HotspotProtocol.CMD_ON.equals(cmd) || HotspotProtocol.CMD_OFF.equals(cmd)) {
             main.post(() -> postTriggerNotification(app, cmd, senderName));
             Log.i(TAG, "Triggered " + cmd + " from a paired phone");
@@ -562,14 +618,11 @@ public final class HotspotHostService extends Service {
         }
     }
 
-    private static void sleepQuietly(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
-    }
-
     @Override
     public void onDestroy() {
         running = false;
         closeServerSocket();
+        wakeAcceptLoop();
         if (acceptThread != null) acceptThread.interrupt();
         stopWifi();
         main.removeCallbacksAndMessages(null);

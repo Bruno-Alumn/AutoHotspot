@@ -89,13 +89,18 @@ public final class RelayTestTest {
     @Test
     public void rejectsMalformedTests() {
         for (String line : new String[] {null, "", "RELAY_TEST", "RELAY_TEST:", "RELAY_TEST:{",
-                "RELAY_TEST:{}", "RELAY_TEST:{\"id\":\"\"}", "RELAY_TEST:{\"id\":\"  \"}",
+                "RELAY_TEST:{}", "RELAY_TEST:{\"id\":null}", "RELAY_TEST:{\"id\":\"\"}",
+                "RELAY_TEST:{\"id\":\"  \"}",
                 "RELAY_TEST:[1]", "RELAY_TEST:hello", "SMS_IN:{\"id\":\"t1\"}",
                 "CALL_RING:{\"id\":\"t1\"}", "relay_test:{\"id\":\"t1\"}",
                 "RELAY_TEST:{\"id\":\"" + "x".repeat(65) + "\"}",
                 "RELAY_TEST:{\"id\":\"t1\",\"re\":\"" + "x".repeat(65) + "\"}"}) {
             assertNull(line, RelayTest.parse(line));
         }
+        Ping nullRe = RelayTest.parse("RELAY_TEST:{\"id\":\"t1\",\"kind\":null,\"re\":null}");
+        assertNotNull(nullRe);
+        assertEquals(RelayTest.KIND_CALL, nullRe.kind);
+        assertEquals("", nullRe.re);
         assertNotNull(RelayTest.parse("RELAY_TEST:{\"id\":\"" + "x".repeat(64) + "\"}"));
     }
 

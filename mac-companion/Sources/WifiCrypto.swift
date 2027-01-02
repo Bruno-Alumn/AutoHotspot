@@ -71,7 +71,9 @@ enum WifiCrypto {
     }
 
     static func isFresh(ts: Int64, nowMs: Int64) -> Bool {
-        ts >= nowMs - maxSkewMs && ts <= nowMs + maxSkewMs
+        let minTs = nowMs < Int64.min + maxSkewMs ? Int64.min : nowMs - maxSkewMs
+        let maxTs = nowMs > Int64.max - maxSkewMs ? Int64.max : nowMs + maxSkewMs
+        return ts >= minTs && ts <= maxTs
     }
 
     /// The same keys in the same order as Android writes them.
@@ -122,7 +124,12 @@ enum WifiCrypto {
                 guard let space = line.firstIndex(of: " "), space > line.startIndex,
                       let until = Int64(line[..<space]) else { continue }
                 let id = String(line[line.index(after: space)...])
-                if seen.updateValue(until, forKey: id) == nil { order.append(id) }
+                guard !id.isEmpty, !id.contains("\r") else { continue }
+                if seen[id] == nil {
+                    if order.count >= Self.maxIds { seen[order.removeFirst()] = nil }
+                    order.append(id)
+                }
+                seen[id] = until
             }
         }
 
@@ -138,7 +145,9 @@ enum WifiCrypto {
             }
             if seen[id] != nil { return false }
             if order.count >= Self.maxIds { seen[order.removeFirst()] = nil }
-            seen[id] = ts + WifiCrypto.maxSkewMs
+            let until = ts > Int64.max - WifiCrypto.maxSkewMs
+                ? Int64.max : ts + WifiCrypto.maxSkewMs
+            seen[id] = until
             order.append(id)
             save(order.map { "\(seen[$0] ?? 0) \($0)\n" }.joined())
             return true

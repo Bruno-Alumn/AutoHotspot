@@ -50,6 +50,8 @@ public final class AutoHotspotTileService extends TileService {
         }
         tile.setLabel("Auto Hotspot");
         tile.setSubtitle(subtitle);
+        tile.setContentDescription("Auto Hotspot, " + subtitle);
+        tile.setStateDescription(active ? "Wake sent" : null);
         // Lit only while a wake is recent. This phone can't see whether the hotspot is really on,
         // so merely having phones saved must not look like an active connection.
         tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);

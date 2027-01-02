@@ -53,7 +53,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private let store: PhoneStore
     private let courier: PhoneCourier
     private let updater: UpdateChecker
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private var statusItem: NSStatusItem?
     /// Used only for the permission prompt and on/off state; IOBluetooth does the talking.
     private var central: CBCentralManager?
@@ -91,9 +91,11 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
                                             keyEquivalent: "")
 
     init(store: PhoneStore = PhoneStore(secrets: KeychainSecretStore()),
-         updater: UpdateChecker = UpdateChecker()) {
+         updater: UpdateChecker = UpdateChecker(),
+         defaults: UserDefaults = .standard) {
         self.store = store
         self.updater = updater
+        self.defaults = defaults
         courier = PhoneCourier(store: store, localName: Host.current().localizedName ?? "Mac")
         super.init()
         menu.delegate = self
@@ -137,6 +139,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         restoreOffTimers()
         armReadoutTimer()
         updater.start()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification,
+            object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         central = CBCentralManager(delegate: self, queue: .main,
@@ -194,6 +199,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
 
     /// Checks pinned phones and looks for AutoHotspot on other paired phones.
     @objc private func refreshAll() {
+        store.reloadKeysIfUnavailable()
         let pinned = store.pinned
         pinned.forEach(checkStatus)
         for device in pairedDevices()
@@ -212,11 +218,14 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             self?.statusFinished(phone, result)
         }
         guard started else { return }
-        states[phone.address, default: PhoneState()].isChecking = true
-        states[phone.address]?.lastCheck = Date()
+        if store.isPinned(phone.address) {
+            states[phone.address, default: PhoneState()].isChecking = true
+            states[phone.address]?.lastCheck = Date()
+        }
     }
 
     private func statusFinished(_ phone: Phone, _ result: DeliveryResult) {
+        guard !store.isHidden(phone.address) else { return }
         var state = states[phone.address] ?? PhoneState()
         state.isChecking = false
         state.lastAnsweredAt = Date()
@@ -230,7 +239,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
                 state.isStale = false
                 state.note = nil
                 state.noteIsError = false
-                if !store.isHidden(phone.address), !store.isPinned(phone.address) { store.pin(phone) }
+                if !store.isPinned(phone.address) { store.pin(phone) }
             } else {
                 state.note = HotspotRefusal.describe(delivery.reply, phoneName: phone.name)
                     ?? LinkError.badReply.message
@@ -241,7 +250,11 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             state.note = error == .bluetoothOff ? nil : error.message
             state.noteIsError = true
         }
-        states[phone.address] = state
+        if store.isPinned(phone.address) {
+            states[phone.address] = state
+        } else {
+            states[phone.address] = nil
+        }
         if pick != nil {
             // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely out of
             // range too: it ranks with the phones that didn't answer.
@@ -290,6 +303,10 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
     private func commandFinished(_ command: HotspotCommand, _ phone: Phone,
                                  _ result: DeliveryResult, _ reason: String?) {
         let address = phone.address
+        guard store.isPinned(address) else {
+            clearBusyIfIdle()
+            return
+        }
         var problem: String?
         switch result {
         case .success(let delivery) where command.isSuccess(delivery.reply):
@@ -337,6 +354,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             states[address] = nil
             store.unpin(address)
             courier.lookAround()
+            choosePickIfReady()
             clearBusyIfIdle()
         } else {
             let phone = Phone(address: address, name: sender.title)
@@ -462,16 +480,32 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         render()
     }
 
+    @objc private func willSleep() {
+        courier.willSleep()
+        for address in states.keys {
+            states[address]?.isChecking = false
+            if busyKeys.contains("test:\(address)") {
+                states[address]?.note = nil
+                states[address]?.noteIsError = false
+            }
+        }
+        pick = nil
+        busyKeys = busyKeys.filter { $0 != "pick" && !$0.hasPrefix("test:") }
+        clearBusyIfIdle()
+        render()
+    }
+
     /// A timer's clock stands still while the Mac sleeps, so every timer would come late by as
     /// long as that was. They are set again from the saved times, once Bluetooth and the network
     /// have had a moment to come back.
     @objc private func didWake() {
+        store.reloadKeysIfUnavailable()
         // Drop timers that went stale during sleep immediately, and hold slightly overdue ones
         // until Bluetooth and Wi-Fi have had a moment to come back.
         restoreOffTimers(minDelay: Self.settleAfterWake)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleAfterWake) { [weak self] in
             guard let self else { return }
-            self.courier.lookAround(again: true)
+            self.courier.lookAround(again: true, restart: true)
             self.refreshForReadout()
             self.updater.checkIfDue()
         }
@@ -537,6 +571,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
             ] as [String?]).compactMap { $0 }.joined(separator: "\n\n")
             let field = NSTextField(string: typed)
             field.placeholderString = "phone.tailnet.ts.net or 100.x.y.z"
+            field.setAccessibilityLabel("Host name or IP address")
             field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
             alert.accessoryView = field
             alert.addButton(withTitle: "Save")
@@ -559,8 +594,13 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         setNote("Syncing over Bluetooth…", for: phone.address)
         beginBusy(busyKey, "Syncing with \(phone.name)")
         courier.sync(phone.address, priority: .user) { [weak self] synced in
-            self?.busyKeys.remove(busyKey)
-            self?.report(synced
+            guard let self else { return }
+            self.busyKeys.remove(busyKey)
+            guard self.store.isPinned(phone.address) else {
+                self.clearBusyIfIdle()
+                return
+            }
+            self.report(synced
                 ? "Linked. It can now be reached over Wi-Fi or Tailscale."
                 : "Couldn't sync. Keep it near, with AutoHotspot 1.9 or later.",
                 isError: !synced, for: phone)
@@ -836,6 +876,9 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         messageItem.target = canOpenSettings ? self : nil
         messageItem.action = canOpenSettings ? #selector(openBluetoothSettings) : nil
         messageItem.isEnabled = canOpenSettings
+        messageItem.image = canOpenSettings ? MenuStyle.menuImage("gearshape") : nil
+        messageItem.toolTip = canOpenSettings ? "Click to open Bluetooth settings" : nil
+        messageItem.setAccessibilityHelp(canOpenSettings ? "Opens Bluetooth settings" : nil)
         let anyChecking = phones.contains { states[$0.address]?.isChecking == true }
         refreshItem.title = anyChecking ? "Refreshing…" : "Refresh All"
         refreshItem.isEnabled = bluetoothProblem == nil || anyReachable
@@ -849,6 +892,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         } else {
             bestItem.toolTip = hint
         }
+        bestItem.setAccessibilityHelp(hint)
 
         for phone in phones {
             guard let row = items[phone.address] else { continue }
@@ -867,8 +911,10 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
                 ?? "Turn Off In"
             row.cancelTimer.isEnabled = remaining != nil
             let link = store.link(for: phone.address)
+            let linkSummary = PhoneText.link(link, nowMs: nowMs)
             row.linkInfo.attributedTitle = MenuStyle.line(
-                [.text(MenuStyle.wrap(PhoneText.link(link, nowMs: nowMs), limit: 46))])
+                [.text(MenuStyle.wrap(linkSummary, limit: 46))])
+            row.linkInfo.setAccessibilityLabel(linkSummary)
             row.testLink.isEnabled = link.isUsable
             row.sync.isEnabled = courier.bluetoothIsOn
         }

@@ -224,10 +224,10 @@ final class OtpForwarder {
         if (!t.startsWith(CMD_OTP_PREFIX)) return null;
         try {
             JSONObject o = new JSONObject(t.substring(CMD_OTP_PREFIX.length()).trim());
-            String code = o.optString("code", "");
+            String code = RelayWire.optString(o, "code");
             if (!CODE.matcher(code).matches()) return null;
             long ts = o.optLong("ts", 0L);
-            return new OtpPayload(code, o.optString("from", ""),
+            return new OtpPayload(code, RelayWire.optString(o, "from"),
                     ts > 0L && ts <= nowMs ? ts : nowMs);
         } catch (Throwable ignored) {
             return null;

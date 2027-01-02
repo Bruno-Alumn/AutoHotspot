@@ -379,10 +379,16 @@ public final class WifiPeerTransportTest {
     public void nullHostsOrPeerAreHandledSafely() {
         assertNull(WifiPeerTransport.exchange(null, port, samsung, "Find N5", "PING", 100, 100));
         assertNull(WifiPeerTransport.exchange(LOOPBACK, port, null, "Find N5", "PING", 100, 100));
+        assertNull(WifiPeerTransport.exchange(LOOPBACK, 0, samsung, "Find N5", "PING", 100, 100));
+        assertNull(WifiPeerTransport.exchange(LOOPBACK, 70_000, samsung, "Find N5", "PING", 100, 100));
         assertEquals(Probe.Outcome.UNREACHABLE,
                 WifiPeerTransport.probe(null, port, samsung, "Find N5", 100, 100).outcome);
         assertEquals(Probe.Outcome.UNREACHABLE,
                 WifiPeerTransport.probe(LOOPBACK, port, null, "Find N5", 100, 100).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(LOOPBACK, -1, samsung, "Find N5", 100, 100).outcome);
+        assertEquals(Probe.Outcome.UNREACHABLE,
+                WifiPeerTransport.probe(LOOPBACK, 65_536, samsung, "Find N5", 100, 100).outcome);
     }
 
     private static ByteArrayInputStream stream(String s) {

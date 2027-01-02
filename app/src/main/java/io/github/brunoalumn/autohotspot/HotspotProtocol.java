@@ -152,7 +152,7 @@ final class HotspotProtocol {
         try {
             JSONObject o = new JSONObject(t.substring(RESP_STATUS_PREFIX.length()).trim());
             return new HostStatus(
-                    o.optString("host", ""),
+                    RelayWire.optString(o, "host"),
                     o.optBoolean("plan", false),
                     o.optBoolean("usage", false),
                     o.optDouble("remGb", 0.0),
@@ -162,7 +162,7 @@ final class HotspotProtocol {
                     o.optBoolean("chg", false),
                     nowMs,
                     o.optInt("cyc", DEFAULT_CYCLE_DAYS),
-                    o.optString("net", ""),
+                    RelayWire.optString(o, "net"),
                     o.optInt("sig", -1));
         } catch (Throwable ignored) {
             return null;

@@ -174,10 +174,12 @@ final class CallRelayManager {
 
     private static CallEvent parse(String prefix, String line) {
         JSONObject o = RelayWire.body(prefix, line);
-        if (o == null || o.optString("id", "").isEmpty()) return null;
-        return new CallEvent(o.optString("id"), o.optBoolean("missed", false),
-                o.optString("num", ""), o.optString("name", ""), o.optString("host", ""),
-                o.optString("hostMac", ""), o.optLong("ts", 0L));
+        String id = RelayWire.optString(o, "id");
+        if (o == null || id.isEmpty()) return null;
+        return new CallEvent(id, o.optBoolean("missed", false),
+                RelayWire.optString(o, "num"), RelayWire.optString(o, "name"),
+                RelayWire.optString(o, "host"), RelayWire.optString(o, "hostMac"),
+                o.optLong("ts", 0L));
     }
 
     /**
@@ -209,7 +211,7 @@ final class CallRelayManager {
     static String callIdOf(String line) {
         int colon = line == null ? -1 : line.indexOf(':');
         JSONObject o = colon < 0 ? null : RelayWire.body(line.substring(0, colon + 1), line);
-        return o == null ? "" : o.optString("call", "");
+        return RelayWire.optString(o, "call");
     }
 
     // ── Following this phone's calls ──
@@ -341,15 +343,27 @@ final class CallRelayManager {
         if (onDone != null) main().postDelayed(done, PeerRelayClient.PUSH_BUDGET_MS);
         PeerRelayClient.execute(() -> {
             try {
-                boolean missed = unsure
-                        ? wasMissed(app, since, baselineId, end.num, end.missed) : end.missed;
-                CallEvent told = new CallEvent(end.id, missed, end.num, "", "", "", end.ts);
+                CallLogVerdict verdict = unsure
+                        ? resolveCallLog(app, since, baselineId, end.num, end.missed)
+                        : new CallLogVerdict(end.missed, end.num);
+                String num = end.num.isEmpty() && baselineId >= 0L ? verdict.number : end.num;
+                CallEvent told = new CallEvent(end.id, verdict.missed, num, "", "", "", end.ts);
                 PeerRelayClient.broadcast(app, formatEnd(describe(app, told)), done);
             } catch (RuntimeException e) {
                 done.run();
                 throw e;
             }
         });
+    }
+
+    private static final class CallLogVerdict {
+        final boolean missed;
+        final String number;
+
+        CallLogVerdict(boolean missed, String number) {
+            this.missed = missed;
+            this.number = number == null ? "" : number;
+        }
     }
 
     private static long latestCallLogId(Context app) {
@@ -362,13 +376,23 @@ final class CallRelayManager {
         }
     }
 
+    /** Only returns a CallLog number when the carrier allowed caller-ID presentation. */
+    static String allowedCallLogNumber(String raw, int presentation) {
+        if (presentation != CallLog.Calls.PRESENTATION_ALLOWED || raw == null) return "";
+        String trimmed = raw.trim();
+        // Android / Samsung sometimes write "-1", "-2", "-3" for unknown/private/payphone.
+        return trimmed.isEmpty() || trimmed.startsWith("-") ? "" : trimmed;
+    }
+
     /**
      * Android's phone states don't tell a missed call from a rejected one, but the kind of the
      * newest call log entry does. It is written moments after the call. Reads nothing else.
      */
-    private static boolean wasMissed(Context app, long sinceMs, long baselineId, String number,
-                                     boolean otherwise) {
-        if (!granted(app, Manifest.permission.READ_CALL_LOG)) return otherwise;
+    private static CallLogVerdict resolveCallLog(Context app, long sinceMs, long baselineId,
+                                                 String number, boolean otherwise) {
+        if (!granted(app, Manifest.permission.READ_CALL_LOG)) {
+            return new CallLogVerdict(otherwise, number);
+        }
         String wantedNum = SmsRelayManager.dialable(number);
         String selection = CallLog.Calls.DATE + " >= ? AND "
                 + CallLog.Calls.TYPE + " != " + CallLog.Calls.OUTGOING_TYPE
@@ -381,29 +405,34 @@ final class CallRelayManager {
                 Thread.sleep(LOG_PAUSE_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return otherwise;
+                return new CallLogVerdict(otherwise, number);
             }
             try (Cursor c = app.getContentResolver().query(CallLog.Calls.CONTENT_URI,
-                    new String[] {CallLog.Calls.TYPE, CallLog.Calls.NUMBER}, selection, args,
+                    new String[] {CallLog.Calls.TYPE, CallLog.Calls.NUMBER,
+                            CallLog.Calls.NUMBER_PRESENTATION}, selection, args,
                     CallLog.Calls._ID + " DESC")) {
                 if (c == null || !c.moveToFirst()) continue;
                 int fallbackType = c.getInt(0);
+                String fallbackNum = allowedCallLogNumber(c.getString(1), c.getInt(2));
                 if (!wantedNum.isEmpty()) {
                     do {
-                        String rowNum = SmsRelayManager.dialable(c.getString(1));
+                        String rawNum = c.getString(1);
+                        String rowNum = SmsRelayManager.dialable(rawNum);
                         if (!rowNum.isEmpty()
                                 && (rowNum.equals(wantedNum) || rowNum.endsWith(wantedNum)
                                         || wantedNum.endsWith(rowNum))) {
-                            return c.getInt(0) == CallLog.Calls.MISSED_TYPE;
+                            return new CallLogVerdict(
+                                    c.getInt(0) == CallLog.Calls.MISSED_TYPE, number);
                         }
                     } while (c.moveToNext());
                 }
-                return fallbackType == CallLog.Calls.MISSED_TYPE;
+                return new CallLogVerdict(fallbackType == CallLog.Calls.MISSED_TYPE,
+                        number.isEmpty() ? fallbackNum : number);
             } catch (RuntimeException e) {
-                return otherwise;
+                return new CallLogVerdict(otherwise, number);
             }
         }
-        return otherwise;
+        return new CallLogVerdict(otherwise, number);
     }
 
     private static void pushRing(Context app, String number, Runnable onDone) {

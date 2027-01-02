@@ -212,6 +212,13 @@ final class WifiExchange {
             default:
                 break
             }
+        } else if asking === connection {
+            switch state {
+            case .failed, .cancelled:
+                gaveNoAnswer(connection)
+            default:
+                break
+            }
         }
     }
 
@@ -399,6 +406,11 @@ final class LanBrowser {
         }
         browser.start(queue: .main)
         self.browser = browser
+    }
+
+    func restart() {
+        stop()
+        start()
     }
 
     func stop() {

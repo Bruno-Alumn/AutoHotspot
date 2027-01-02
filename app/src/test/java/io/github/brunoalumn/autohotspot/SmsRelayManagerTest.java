@@ -43,9 +43,14 @@ public final class SmsRelayManagerTest {
     @Test
     public void rejectsMalformedIncoming() {
         for (String line : new String[] {null, "", "SMS_IN:", "SMS_IN:{", "SMS_IN:{}",
+                "SMS_IN:{\"id\":null,\"num\":\"600\",\"body\":\"x\"}",
                 "SMS_IN:{\"num\":\"1\",\"body\":\"x\"}", "SMS_IN:{\"id\":\"1\"}", "SMS_SEND:{}"}) {
             assertNull(line, SmsRelayManager.parseIncoming(line));
         }
+        IncomingSms nulls = SmsRelayManager.parseIncoming(
+                "SMS_IN:{\"id\":\"1\",\"num\":\"600\",\"name\":null,\"body\":\"hi\",\"code\":null}");
+        assertEquals("", nulls.name);
+        assertEquals("", nulls.code);
     }
 
     @Test

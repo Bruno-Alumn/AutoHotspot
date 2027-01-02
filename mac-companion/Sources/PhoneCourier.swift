@@ -63,6 +63,7 @@ final class PhoneCourier {
     private let bluetooth = BluetoothLink()
     private let browser = LanBrowser()
     private var exchanges: [Exchange] = []
+    private var testExchanges: [String: WifiExchange] = [:]
     private var syncTickets: [String: BluetoothLink.Ticket] = [:]
     private var syncCompletions: [String: [(Bool) -> Void]] = [:]
     private var lastSyncTry: [String: Date] = [:]
@@ -70,6 +71,8 @@ final class PhoneCourier {
     private var recheckQueued: Set<String> = []
     private var probed: [NWEndpoint: Date] = [:]
     private var isProbing = false
+    private var probeExchange: WifiExchange?
+    private var probeGeneration = 0
 
     init(store: PhoneStore, localName: String) {
         self.store = store
@@ -292,11 +295,39 @@ final class PhoneCourier {
             exchange.wifi = nil
         }
         exchanges.removeAll { $0.address == address }
+        testExchanges.removeValue(forKey: address)?.cancel()
         if let ticket = syncTickets.removeValue(forKey: address) {
             bluetooth.cancel(ticket)
         }
         syncCompletions.removeValue(forKey: address)
         lastSyncTry[address] = nil
+    }
+
+    /// Cancels stale in-flight background polls and discovery before the Mac goes to sleep so
+    /// sockets never linger across sleep/wake.
+    func willSleep() {
+        for exchange in exchanges where exchange.line == HotspotCommand.status.rawValue {
+            exchange.completion = nil
+            exchange.timers.forEach { $0.cancel() }
+            exchange.timers.removeAll()
+            if let ticket = exchange.ticket { bluetooth.cancel(ticket) }
+            exchange.ticket = nil
+            exchange.wifi?.cancel()
+            exchange.wifi = nil
+        }
+        exchanges.removeAll { $0.line == HotspotCommand.status.rawValue }
+        testExchanges.values.forEach { $0.cancel() }
+        testExchanges.removeAll()
+        browser.stop()
+        cancelDiscoveryProbes()
+    }
+
+    private func cancelDiscoveryProbes() {
+        probeGeneration &+= 1
+        probeExchange?.cancel()
+        probeExchange = nil
+        probed.removeAll()
+        isProbing = false
     }
 
     /// Swaps keys and addresses over Bluetooth, and only over Bluetooth. `completion` gets false
@@ -345,33 +376,48 @@ final class PhoneCourier {
     /// a line what it found. `completion` runs later, never from inside this call.
     func testLink(_ address: String,
                   completion: @escaping (_ ok: Bool, _ text: String) -> Void) {
+        testExchanges.removeValue(forKey: address)?.cancel()
         let link = store.link(for: address)
         guard link.isUsable, let peer = peer(address, link) else {
             let nothing = PhoneText.linkTest(nil, synced: link.isSynced)
             DispatchQueue.main.async { completion(nothing.ok, nothing.text) }
             return
         }
-        WifiExchange.probe(targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
-                           localName: localName, connectTimeout: Self.wifiConnectTimeout,
-                           readTimeout: Self.linkTestReadTimeout) { [weak self] probe in
+        weak var active: WifiExchange?
+        let probeExchange = WifiExchange.probe(
+            targets: link.hosts.map { .host($0, port: link.port) }, peer: peer,
+            localName: localName, connectTimeout: Self.wifiConnectTimeout,
+            readTimeout: Self.linkTestReadTimeout) { [weak self] probe in
+            if let self, let active, self.testExchanges[address] === active {
+                self.testExchanges[address] = nil
+            }
             // Where it answered from is where the next request can go.
             if probe.outcome == .answered { self?.noteAddress(address, probe.remoteIp) }
             let found = PhoneText.linkTest(probe)
             completion(found.ok, found.text)
         }
+        active = probeExchange
+        testExchanges[address] = probeExchange
     }
 
     // MARK: Finding phones on this network
 
     /// Searches this network for phones, once there is a key to ask them with. `again` asks the
-    /// ones already found once more, since there may be a new key they answer to.
-    func lookAround(again: Bool = false) {
+    /// ones already found once more, since there may be a new key they answer to. `restart`
+    /// bounces the Bonjour browser after sleep/wake or network transitions.
+    func lookAround(again: Bool = false, restart: Bool = false) {
         guard !store.syncedPhones.isEmpty else {
             browser.stop()
+            cancelDiscoveryProbes()
             return
         }
-        browser.start()
-        if again { probed.removeAll() }
+        if restart {
+            cancelDiscoveryProbes()
+            browser.restart()
+        } else {
+            browser.start()
+            if again { cancelDiscoveryProbes() }
+        }
         probeNext()
     }
 
@@ -386,26 +432,30 @@ final class PhoneCourier {
         }) else { return }
         probed[service] = now
         isProbing = true
-        identify(service, among: store.syncedPhones)
+        identify(service, among: store.syncedPhones, generation: probeGeneration)
     }
 
-    private func identify(_ service: NWEndpoint, among phones: [Phone]) {
+    private func identify(_ service: NWEndpoint, among phones: [Phone], generation: Int) {
+        guard generation == probeGeneration else { return }
         guard let phone = phones.first else {
+            probeExchange = nil
             isProbing = false
             probeNext()
             return
         }
         guard let peer = peer(phone.address, store.link(for: phone.address)) else {
-            identify(service, among: Array(phones.dropFirst()))
+            identify(service, among: Array(phones.dropFirst()), generation: generation)
             return
         }
-        WifiExchange.start(targets: [.service(service)], peer: peer, localName: localName,
-                           payload: HotspotCommand.ping.rawValue,
-                           connectTimeout: Self.probeTimeout, readTimeout: Self.probeTimeout) {
+        probeExchange = WifiExchange.start(
+            targets: [.service(service)], peer: peer, localName: localName,
+            payload: HotspotCommand.ping.rawValue,
+            connectTimeout: Self.probeTimeout, readTimeout: Self.probeTimeout) {
             [weak self] reply in
-            guard let self else { return }
+            guard let self, self.probeGeneration == generation else { return }
+            self.probeExchange = nil
             guard let reply else {
-                self.identify(service, among: Array(phones.dropFirst()))
+                self.identify(service, among: Array(phones.dropFirst()), generation: generation)
                 return
             }
             self.noteAddress(phone.address, reply.remoteIp)
