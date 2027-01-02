@@ -31,6 +31,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -206,7 +207,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final TextView barTitle(String text) {
-        TextView title = kit.heading(text, kit.compact ? 20f : 24f, UiKit.BOLD);
+        TextView title = kit.heading(text, kit.compact || kit.largeText ? 18f : 24f, UiKit.BOLD);
         title.setLetterSpacing(-0.015f);
         return UiKit.singleLine(title);
     }
@@ -316,6 +317,9 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         strip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         strip.setPadding(kit.dp(pagePadDp()), 0, kit.dp(pagePadDp()), 0);
         strip.addView(button, kit.fullWidth(0));
+        button.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if ((b - t) != (ob - ot)) layoutBottom();
+        });
         column.addView(strip, kit.fullWidth(0));
         return column;
     }
@@ -330,10 +334,13 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     /** Keeps the last card, the dock and the feedback clear of each other and the system bar. */
     private void layoutBottom() {
         int above = insetBottom + kit.dp(DOCK_GAP_DP);
-        int overDock = above + (dockShown ? kit.dp(DOCK_BUTTON_DP + DOCK_GAP_DP) : 0);
+        int dockH = dockAction != null && dockAction.getHeight() > 0
+                ? Math.max(kit.dp(DOCK_BUTTON_DP), dockAction.getHeight())
+                : kit.dp(DOCK_BUTTON_DP);
+        int overDock = above + (dockShown ? dockH + kit.dp(DOCK_GAP_DP) : 0);
         pageBody.setPadding(pageBody.getPaddingLeft(), pageBody.getPaddingTop(),
                 pageBody.getPaddingRight(), dockShown
-                        ? above + kit.dp(DOCK_BUTTON_DP + DOCK_FADE_DP) : insetBottom + kit.dp(24));
+                        ? above + dockH + kit.dp(DOCK_FADE_DP) : insetBottom + kit.dp(24));
         if (dockAction != null) {
             View strip = (View) dockAction.getParent();
             if (strip != null) {
@@ -359,7 +366,12 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         // Kept so a fold or a role change, which rebuild the page, don't swallow it.
         showCurrentFeedback = () -> buildFeedback(message, error, action, onAction);
         showCurrentFeedback.run();
-        handler.postDelayed(hideFeedback, action == null ? FEEDBACK_MS : FEEDBACK_ACTION_MS);
+        int baseMs = (int) (action == null ? FEEDBACK_MS : FEEDBACK_ACTION_MS);
+        int flags = AccessibilityManager.FLAG_CONTENT_TEXT
+                | (action != null ? AccessibilityManager.FLAG_CONTENT_CONTROLS : 0);
+        AccessibilityManager am = getSystemService(AccessibilityManager.class);
+        long delayMs = am != null ? am.getRecommendedTimeoutMillis(baseMs, flags) : baseMs;
+        handler.postDelayed(hideFeedback, delayMs);
     }
 
     private void buildFeedback(String message, boolean error, String action, Runnable onAction) {
@@ -476,7 +488,7 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
     }
 
     final boolean promptBlocked() {
-        return isPromptBlocked(missingPermissions(), blockedPermissions,
+        return isPromptBlocked(blockingPermissions(), blockedPermissions,
                 isSender() && notificationsMissing());
     }
 
@@ -494,6 +506,20 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
         return out;
     }
 
+    /** Permissions whose absence actually blocks this role from working. */
+    final List<String> blockingPermissions() {
+        List<String> needed = new ArrayList<>();
+        for (String p : new String[] {
+                Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN}) {
+            if (!granted(p)) needed.add(p);
+        }
+        if (Build.VERSION.SDK_INT >= 33 && isSender()
+                && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        return needed;
+    }
+
     final List<String> missingPermissions() {
         List<String> needed = new ArrayList<>();
         for (String p : new String[] {
@@ -509,6 +535,16 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
             needed.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         return needed;
+    }
+
+    /** Requests only the permissions blocking this role, or opens Settings when blocked. */
+    final void requestBlockingPermissions() {
+        List<String> needed = blockingPermissions();
+        if (!needed.isEmpty()) {
+            request(REQ_PERMS, needed);
+        } else if (isSender() && notificationsMissing()) {
+            openNotificationSettings();
+        }
     }
 
     /** Asks for whatever this role is missing, or opens the settings screen that can grant it. */
@@ -992,8 +1028,14 @@ abstract class KitActivity extends AppCompatActivity implements UpdateFlow.Liste
 
     static boolean focusFirstError(TextInputLayout... fields) {
         for (TextInputLayout f : fields) {
-            if (f.getError() != null) {
-                f.requestFocus();
+            CharSequence err = f.getError();
+            if (err != null) {
+                EditText edit = f.getEditText();
+                View target = edit != null ? edit : f;
+                target.requestFocus();
+                // Re-setting error re-triggers TextInputLayout's polite live-region announcement.
+                f.setError(null);
+                f.setError(err);
                 return true;
             }
         }

@@ -415,11 +415,15 @@ final class WifiPeerStore {
             Enumeration<NetworkInterface> nics = NetworkInterface.getNetworkInterfaces();
             if (nics != null) {
                 for (NetworkInterface nic : Collections.list(nics)) {
-                    if (!nic.isUp()) continue;
-                    for (InetAddress a : Collections.list(nic.getInetAddresses())) {
-                        if (a instanceof Inet4Address) {
-                            found.add(new String[] {nic.getName(), a.getHostAddress()});
+                    try {
+                        if (!nic.isUp()) continue;
+                        for (InetAddress a : Collections.list(nic.getInetAddresses())) {
+                            if (a instanceof Inet4Address) {
+                                found.add(new String[] {nic.getName(), a.getHostAddress()});
+                            }
                         }
+                    } catch (Exception ignored) {
+                        // One transient/tearing-down interface must not abort scanning wlan0/tun0.
                     }
                 }
             }

@@ -90,6 +90,15 @@ final class PhoneStore {
     /// has not been loaded yet.
     var areKeysUnavailable: Bool { cachedKeys == nil && keysUnavailable }
 
+    /// Ensures the secret store has been queried at least once, retrying if previously unavailable.
+    @discardableResult
+    func ensureKeysLoaded() -> Bool {
+        if cachedKeys != nil { return true }
+        if keysUnavailable { return reloadKeysIfUnavailable() }
+        _ = currentKeys()
+        return cachedKeys != nil
+    }
+
     /// Retries loading from the secret store if an earlier launch read found it unavailable
     /// (for example while the login keychain was still locked). Merges any pending in-memory
     /// changes on success. Returns true if keys were newly loaded.
@@ -105,10 +114,13 @@ final class PhoneStore {
                 case .remove: merged[k] = nil
                 }
             }
+            if merged != original, !secrets.saveKeys(merged) {
+                // Keep pendingKeyChanges intact and stay unavailable so the next reload retries.
+                return false
+            }
             pendingKeyChanges.removeAll()
             keysUnavailable = false
             cachedKeys = merged
-            if merged != original { secrets.saveKeys(merged) }
             return true
         case .unavailable:
             return false
@@ -147,11 +159,15 @@ final class PhoneStore {
                     case .remove: merged[k] = nil
                     }
                 }
+                merged[address] = key
+                if merged != original, !secrets.saveKeys(merged) {
+                    keysUnavailable = true
+                    pendingKeyChanges[address] = key.map { .set($0) } ?? .remove
+                    return
+                }
                 pendingKeyChanges.removeAll()
                 keysUnavailable = false
-                merged[address] = key
                 cachedKeys = merged
-                if merged != original { secrets.saveKeys(merged) }
                 return
             case .unavailable:
                 keysUnavailable = true
@@ -162,8 +178,14 @@ final class PhoneStore {
         var updated = cachedKeys ?? [:]
         guard updated[address] != key else { return }
         updated[address] = key
-        cachedKeys = updated
-        secrets.saveKeys(updated)
+        if secrets.saveKeys(updated) {
+            cachedKeys = updated
+        } else {
+            // Keychain locked or write denied mid-session: hold pending change until next reload.
+            cachedKeys = nil
+            keysUnavailable = true
+            pendingKeyChanges[address] = key.map { .set($0) } ?? .remove
+        }
     }
 
     func link(for address: String) -> WifiLink {

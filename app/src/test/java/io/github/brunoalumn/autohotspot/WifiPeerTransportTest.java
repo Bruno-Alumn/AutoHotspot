@@ -433,6 +433,38 @@ public final class WifiPeerTransportTest {
         }
     }
 
+    @Test
+    public void perHostCapExceedsSmsWaitAndDeadSiblingDoesNotCapLiveHost() throws Exception {
+        assertTrue("per-host cap must exceed SmsRelayManager.SENT_WAIT_MS",
+                WifiPeerTransport.PER_HOST_READ_CAP_MS > SmsRelayManager.SENT_WAIT_MS);
+        java.net.InetAddress v4 = java.net.InetAddress.getByName("127.0.0.1");
+        try (ServerSocket slow = new ServerSocket(0, 5, v4)) {
+            Thread responder = new Thread(() -> {
+                try (Socket s = slow.accept()) {
+                    Envelope in = WifiCrypto.open(KEY, WifiPeerTransport.readLine(
+                            s.getInputStream(), 100_000, 3_000L));
+                    Thread.sleep(350L);
+                    if (in != null) {
+                        s.getOutputStream().write((WifiCrypto.seal(KEY, new Envelope(
+                                "re:" + in.id, System.currentTimeMillis(), SAMSUNG, "S24",
+                                "OK:SMS_SEND")) + "\n").getBytes(StandardCharsets.UTF_8));
+                        s.getOutputStream().flush();
+                    }
+                } catch (Exception ignored) {}
+            });
+            responder.start();
+            // ::1 is not listening on slow.getLocalPort() and fails immediately; once it fails,
+            // Dial.hasMore() becomes false so 127.0.0.1 gets the full readTimeoutMs (2000ms)
+            // rather than the 150ms perHostReadCapMs.
+            Reply reply = WifiPeerTransport.exchange(
+                    java.util.Arrays.asList("127.0.0.1", "::1"), slow.getLocalPort(), samsung,
+                    "Find N5", "SMS_SEND:{}", 1_000, 2_000, null, null, 150L);
+            responder.join(2_000L);
+            assertNotNull("sole surviving host must not be cut short by perHostReadCapMs", reply);
+            assertEquals("OK:SMS_SEND", reply.payload);
+        }
+    }
+
     private static ByteArrayInputStream stream(String s) {
         return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
     }

@@ -47,6 +47,10 @@ final class HotspotClient {
         void onStatus(HotspotProtocol.HostStatus status, boolean live);
     }
 
+    interface RouteStatusCallback {
+        void onStatus(HotspotProtocol.HostStatus status, boolean live, PeerRelayClient.Route route);
+    }
+
     private HotspotClient() {}
 
     /** How each phone last answered, so the screens can tell "here" from "reachable". */
@@ -57,17 +61,18 @@ final class HotspotClient {
     }
 
     static void queryStatus(Context context, HotspotPeerStore.Peer peer, StatusCallback callback) {
-        queryStatus(context, peer, PeerRelayClient.COMMAND_BUDGET_MS, STATUS_POOL, callback);
+        queryStatus(context, peer, PeerRelayClient.COMMAND_BUDGET_MS, STATUS_POOL,
+                callback == null ? null : (status, live, route) -> callback.onStatus(status, live));
     }
 
     /** Bounded, dedicated-pool poll for latency-sensitive Smart Pick so background polls can't starve it. */
     static void queryStatusForPick(Context context, HotspotPeerStore.Peer peer, long budgetMs,
-                                   StatusCallback callback) {
+                                   RouteStatusCallback callback) {
         queryStatus(context, peer, budgetMs, PICK_POOL, callback);
     }
 
     private static void queryStatus(Context context, HotspotPeerStore.Peer peer, long budgetMs,
-                                    ExecutorService pool, StatusCallback callback) {
+                                    ExecutorService pool, RouteStatusCallback callback) {
         Context app = context.getApplicationContext();
         pool.execute(() -> {
             PeerRelayClient.Result r = exchange(app, peer, HotspotProtocol.CMD_STATUS, budgetMs);
@@ -75,9 +80,10 @@ final class HotspotClient {
                     HotspotProtocol.parseStatusResponse(r.reply, System.currentTimeMillis());
             if (parsed != null) {
                 HotspotPeerStore.savePeerStatus(app, peer.btAddress, parsed);
-                deliverStatus(callback, parsed, true);
+                deliverStatus(callback, parsed, true, r.route);
             } else {
-                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress), false);
+                deliverStatus(callback, HotspotPeerStore.loadPeerStatus(app, peer.btAddress),
+                        false, r.route);
             }
         });
     }
@@ -95,8 +101,9 @@ final class HotspotClient {
         return r;
     }
 
-    private static void deliverStatus(StatusCallback cb, HotspotProtocol.HostStatus status, boolean live) {
-        if (cb != null) Main.HANDLER.post(() -> cb.onStatus(status, live));
+    private static void deliverStatus(RouteStatusCallback cb, HotspotProtocol.HostStatus status,
+                                      boolean live, PeerRelayClient.Route route) {
+        if (cb != null) Main.HANDLER.post(() -> cb.onStatus(status, live, route));
     }
 
     static void sendCommand(Context context, HotspotPeerStore.Peer peer, String command, Callback callback) {
@@ -179,7 +186,9 @@ final class HotspotClient {
                     seenSsids.add(peer.ssid);
                     for (HotspotPeerStore.Peer other : HotspotPeerStore.loadPeers(app)) {
                         if (!other.ssid.isEmpty() && seenSsids.add(other.ssid)) {
-                            refreshed.add(buildSuggestion(other));
+                            try {
+                                refreshed.add(buildSuggestion(other));
+                            } catch (RuntimeException ignored) {}
                         }
                     }
                     wm.addNetworkSuggestions(refreshed);

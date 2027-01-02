@@ -304,6 +304,7 @@ final class WifiPeerTransport {
                 return null;
             }
         }
+        boolean deadlineSet = false;
         long readDeadline = 0L;
         try {
             Socket s;
@@ -311,7 +312,8 @@ final class WifiPeerTransport {
                 try (Socket open = s) {
                     currentSocket.set(open);
                     if (cancelled != null && cancelled.get()) return null;
-                    if (readDeadline == 0L) {
+                    if (!deadlineSet) {
+                        deadlineSet = true;
                         readDeadline = System.nanoTime()
                                 + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
                     }
@@ -337,7 +339,8 @@ final class WifiPeerTransport {
         }
     }
 
-    static final long PER_HOST_READ_CAP_MS = 4_500L;
+    /** Above SmsRelayManager.SENT_WAIT_MS (6 s) while leaving room for 2-host failover in 18 s. */
+    static final long PER_HOST_READ_CAP_MS = 7_500L;
 
     /**
      * Tests the link with one encrypted PING, over these addresses and nothing else, and says how
@@ -358,6 +361,7 @@ final class WifiPeerTransport {
         }
         Dial dial = new Dial(hosts, port, connectTimeoutMs);
         String connected = null;
+        boolean deadlineSet = false;
         long readDeadline = 0L;
         long probeCapMs = Math.min(PER_HOST_READ_CAP_MS, Math.max(1_000L, readTimeoutMs / 2L));
         try {
@@ -366,7 +370,8 @@ final class WifiPeerTransport {
                 try (Socket open = s) {
                     String ip = ip(open.getInetAddress());
                     if (connected == null) connected = ip;
-                    if (readDeadline == 0L) {
+                    if (!deadlineSet) {
+                        deadlineSet = true;
                         readDeadline = System.nanoTime()
                                 + TimeUnit.MILLISECONDS.toNanos(readTimeoutMs);
                     }
@@ -418,12 +423,14 @@ final class WifiPeerTransport {
         private final Socket failed = new Socket();
         private final long deadline;
         private int left;
+        private int pendingAlive;
         private boolean closed;
 
         Dial(List<String> hosts, int port, int timeoutMs) {
             // Looking up a host name isn't covered by the connect timeout.
             deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs + 250L);
             left = hosts.size();
+            pendingAlive = hosts.size();
             for (String host : hosts) {
                 DIALERS.execute(() -> {
                     Socket raw = new Socket();
@@ -452,13 +459,14 @@ final class WifiPeerTransport {
 
         private synchronized void deliver(Socket raw, Socket s) {
             connecting.remove(raw);
+            if (s == failed) pendingAlive = Math.max(0, pendingAlive - 1);
             if (closed) closeQuietly(s);
             else opened.add(s);
         }
 
         boolean hasMore() {
             synchronized (this) {
-                return !closed && left > 0;
+                return !closed && pendingAlive > 0;
             }
         }
 
@@ -477,7 +485,12 @@ final class WifiPeerTransport {
                 }
                 if (s == null) return null;
                 left--;
-                if (s != failed) return s;
+                if (s != failed) {
+                    synchronized (this) {
+                        pendingAlive = Math.max(0, pendingAlive - 1);
+                    }
+                    return s;
+                }
             }
             return null;
         }

@@ -1,28 +1,78 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.brunoalumn.autohotspot;
 
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
  * Turns one phone's hotspot off after a chosen time. Only one timer exists at a time; a new one
- * replaces it. The countdown lives in this process and pauses while the phone is in deep sleep, so
- * call {@link #restoreIfPending} whenever the app comes to the front to catch up with the clock.
+ * replaces it. Uses an AlarmManager wakeup alarm alongside an in-process timer so Doze and deep
+ * sleep do not pause the countdown past {@link #STALE_AFTER_MS}.
  */
-final class HotspotSleepTimer {
+public final class HotspotSleepTimer {
     static final int[] PRESET_MINUTES = new int[] {15, 30, 60, 90};
     /** After a restart, a timer missed by this much or more is dropped instead of sent late. */
     static final long STALE_AFTER_MS = 5L * 60_000L;
     static final long STALE = -1L;
 
+    private static final String ACTION_SLEEP_ALARM =
+            "io.github.brunoalumn.autohotspot.action.SLEEP_TIMER_ALARM";
+    private static final int ALARM_REQUEST_CODE = 1091;
     private static final String PREFS = "autohotspot_sleep_timer";
     private static final String KEY_ADDRESS = "peerAddress";
     private static final String KEY_NAME = "peerName";
     private static final String KEY_FIRE_AT = "fireAtMs";
     private static final long MINUTE_MS = 60_000L;
+    static final long MAX_DELAY_MS = PRESET_MINUTES[PRESET_MINUTES.length - 1] * MINUTE_MS;
+
+    /** Receives the Doze-safe wakeup alarm and fires the pending turn-off with goAsync(). */
+    public static final class AlarmReceiver extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !ACTION_SLEEP_ALARM.equals(intent.getAction())) return;
+            Context app = context.getApplicationContext();
+            PendingResult pending = goAsync();
+            Runnable finish = PeerRelayClient.once(pending::finish);
+            PeerRelayClient.execute(() -> {
+                HotspotPeerStore.Peer peer;
+                int armed;
+                synchronized (HotspotSleepTimer.class) {
+                    SharedPreferences p = prefs(app);
+                    String address = p.getString(KEY_ADDRESS, "");
+                    long fireAtMs = p.getLong(KEY_FIRE_AT, 0L);
+                    if (address.isEmpty() || fireAtMs <= 0L) {
+                        finish.run();
+                        return;
+                    }
+                    long delayMs = restoreDelayMs(fireAtMs, System.currentTimeMillis());
+                    if (delayMs == STALE) {
+                        cancel(app);
+                        finish.run();
+                        return;
+                    }
+                    if (delayMs > 0L) {
+                        // Alarm fired slightly early; re-arm and let the exact trigger handle it.
+                        arm(app, new HotspotPeerStore.Peer(p.getString(KEY_NAME, address),
+                                address, "", ""), delayMs, PeerSession::onSleepTimerFired);
+                        finish.run();
+                        return;
+                    }
+                    peer = new HotspotPeerStore.Peer(p.getString(KEY_NAME, address),
+                            address, "", "");
+                    armed = generation;
+                }
+                fire(app, peer, armed, PeerSession::onSleepTimerFired, finish);
+            });
+        }
+    }
 
     interface Listener {
         /** Called on the main thread once the host answered or couldn't be reached. */
@@ -62,6 +112,7 @@ final class HotspotSleepTimer {
 
     static synchronized void cancel(Context context) {
         disarm();
+        cancelAlarm(context);
         prefs(context).edit().clear().apply();
     }
 
@@ -104,7 +155,7 @@ final class HotspotSleepTimer {
     }
 
     static long remainingMs(long fireAtMs, long nowMs) {
-        return Math.max(0L, fireAtMs - nowMs);
+        return Math.min(MAX_DELAY_MS, Math.max(0L, fireAtMs - nowMs));
     }
 
     /** Delay for a timer found after a restart: 0 when slightly overdue, STALE when too late. */
@@ -137,8 +188,41 @@ final class HotspotSleepTimer {
             executor.setRemoveOnCancelPolicy(true);
         }
         int armed = generation;
-        pending = executor.schedule(() -> fire(app, peer, armed, listener),
+        pending = executor.schedule(() -> fire(app, peer, armed, listener, null),
                 delayMs, TimeUnit.MILLISECONDS);
+        scheduleAlarm(app, delayMs);
+    }
+
+    private static void scheduleAlarm(Context app, long delayMs) {
+        try {
+            AlarmManager am = app.getSystemService(AlarmManager.class);
+            if (am == null) return;
+            PendingIntent pi = alarmIntent(app, PendingIntent.FLAG_UPDATE_CURRENT);
+            if (pi != null) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        SystemClock.elapsedRealtime() + Math.max(0L, delayMs), pi);
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    private static void cancelAlarm(Context context) {
+        try {
+            Context app = context.getApplicationContext();
+            if (app == null) return;
+            AlarmManager am = app.getSystemService(AlarmManager.class);
+            if (am == null) return;
+            PendingIntent pi = alarmIntent(app, PendingIntent.FLAG_NO_CREATE);
+            if (pi != null) {
+                am.cancel(pi);
+                pi.cancel();
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
+    private static PendingIntent alarmIntent(Context app, int flags) {
+        Intent i = new Intent(app, AlarmReceiver.class).setAction(ACTION_SLEEP_ALARM);
+        return PendingIntent.getBroadcast(app, ALARM_REQUEST_CODE, i,
+                flags | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private static void disarm() {
@@ -147,19 +231,28 @@ final class HotspotSleepTimer {
         pending = null;
     }
 
-    private static void fire(Context app, HotspotPeerStore.Peer peer, int armed, Listener listener) {
+    private static void fire(Context app, HotspotPeerStore.Peer peer, int armed, Listener listener,
+                             Runnable onComplete) {
         synchronized (HotspotSleepTimer.class) {
-            if (armed != generation) return;
+            if (armed != generation) {
+                if (onComplete != null) onComplete.run();
+                return;
+            }
             long fireAtMs = prefs(app).getLong(KEY_FIRE_AT, 0L);
             cancel(app);
             if (fireAtMs > 0L && restoreDelayMs(fireAtMs, System.currentTimeMillis()) == STALE) {
+                if (onComplete != null) onComplete.run();
                 return;
             }
         }
         // HotspotClient reports back on the main thread.
         HotspotClient.sendCommand(app, peer, HotspotProtocol.CMD_OFF, (ok, message) -> {
-            if (ok) PeerSession.onTurnedOff(app, peer.btAddress);
-            if (listener != null) listener.onSleepTimerFired(peer, ok, message);
+            try {
+                if (ok) PeerSession.onTurnedOff(app, peer.btAddress);
+                if (listener != null) listener.onSleepTimerFired(peer, ok, message);
+            } finally {
+                if (onComplete != null) onComplete.run();
+            }
         });
     }
 

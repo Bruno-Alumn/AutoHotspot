@@ -102,4 +102,20 @@ public final class UiHelpersTest {
         assertNull(UiKit.ssidError(""));
         assertNotNull(UiKit.passwordError("short"));
     }
+
+    @Test
+    public void receiverPromptBlockedChecksOnlyBlockingBluetoothPermissions() {
+        // Receiver-only has Bluetooth permanently blocked while Notifications is still askable:
+        // checking only blocking permissions (Bluetooth) must report promptBlocked == true.
+        java.util.List<String> btMissing = java.util.Arrays.asList(
+                android.Manifest.permission.BLUETOOTH_CONNECT,
+                android.Manifest.permission.BLUETOOTH_SCAN);
+        java.util.Set<String> blocked = new java.util.HashSet<>(btMissing);
+        assertTrue(KitActivity.isPromptBlocked(btMissing, blocked, false));
+        // Role display metadata covers all roles safely.
+        assertEquals("Receiver", KitActivity.roleName(HotspotPeerStore.ROLE_CLIENT));
+        assertEquals("Sender", KitActivity.roleName(HotspotPeerStore.ROLE_HOST));
+        assertEquals("Both", KitActivity.roleName(HotspotPeerStore.ROLE_BOTH));
+        assertNotNull(KitActivity.roleSummary(HotspotPeerStore.ROLE_UNSET));
+    }
 }

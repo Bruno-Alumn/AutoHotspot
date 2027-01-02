@@ -362,4 +362,23 @@ public final class CallRelayManagerTest {
         failed.completeExceptionally(new RuntimeException("boom"));
         assertEquals(-1L, CallRelayManager.awaitBaseline(failed, 50L));
     }
+
+    @Test
+    public void declineWithSmsChecksSmsPermissionBeforeHangingUpAndActionReceiverGuardsLength() {
+        FakeContext ctx = new FakeContext();
+        String line = SmsRelayManager.formatDeclineSms(new SmsRelayManager.OutgoingSms(
+                "m1", "+34600111222", "Calling back", "c1"));
+        assertEquals(SmsRelayManager.ERR_NO_SMS_PERM, CallRelayManager.declineWithSms(ctx, line));
+
+        assertEquals("", CallActionReceiver.validateDeclineText(""));
+        assertEquals("Too long for a text", CallActionReceiver.validateDeclineText(
+                "x".repeat(SmsRelayManager.MAX_REPLY + 1)));
+        assertNull(CallActionReceiver.validateDeclineText("On my way"));
+
+        assertTrue(CallActionReceiver.isStillRingingReply(null));
+        assertTrue(CallActionReceiver.isStillRingingReply(CallRelayManager.ERR_BAD_REQUEST));
+        assertTrue(CallActionReceiver.isStillRingingReply(SmsRelayManager.ERR_NO_SMS_PERM));
+        assertFalse(CallActionReceiver.isStillRingingReply(CallRelayManager.ERR_NOT_RINGING));
+        assertTrue(CallActionReceiver.ACTION_BROADCAST_BUDGET_MS > PeerRelayClient.ACTION_BUDGET_MS);
+    }
 }

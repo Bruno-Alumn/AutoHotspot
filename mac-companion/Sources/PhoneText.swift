@@ -232,4 +232,9 @@ enum OffTimer {
         if hours == 0 { return "\(minutes)m" }
         return minutes == 0 ? "\(hours)h" : "\(hours)h \(minutes)m"
     }
+
+    /// Never empty for an armed timer (including overdue timers held briefly during wake settle).
+    static func activeShort(remainingMs: Int64) -> String {
+        remainingMs < 60_000 ? "<1m" : short(remainingMs: remainingMs)
+    }
 }

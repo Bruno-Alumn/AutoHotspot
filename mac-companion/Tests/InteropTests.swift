@@ -192,6 +192,8 @@ func interopTests() {
             expectEqual(told.payload, WifiTransport.clockSkewReply)
             expectEqual(told.id, "re:test:skew-1")
             expectEqual(told.fromMac.uppercased(), testPhoneMac)
+            // Replaying the exact stale test frame is dropped after the single skew notice.
+            expectNil(try send(id: "test:skew-1", ts: late, payload: "PING"))
             expectNil(try send(id: "skew-2", ts: late, payload: "PING"))
         }
     } else {
@@ -226,5 +228,38 @@ func interopTests() {
         let other = try WifiCrypto.seal(key: WifiCrypto.newKey(), envelope: .init(
             id: "id-1", ts: ts, fromMac: testMacMac, fromName: "Mac", payload: "STATUS"))
         expectEqual(phone.command("open", other), "null")
+    }
+
+    test("WIFI_SYNC round-trips between Swift and Android's WifiPeerStore with agreeOnKey parity") {
+        var link = WifiLink()
+        let beginLine = WifiSync.begin(&link, phoneAddress: "11-22-33-44-55-66",
+                                       localName: "Bruno's Mac")
+        let resp = try unwrap(phone.command("sync", beginLine, ""))
+        let parts = resp.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        expectEqual(parts.count, 3)
+        expectEqual(parts[0], "true", "Android must see clientOnly=true from Mac WIFI_SYNC")
+        expectEqual(parts[1], link.key)
+        expect(WifiSync.finish(&link, reply: parts[2], nowMs: Clock.nowMs()))
+        expect(link.isSynced && link.isUsable)
+        expectEqual(link.selfMac, testMacMac)
+        expectEqual(link.hosts, ["192.168.1.30", "100.101.1.2"])
+
+        // Tie-break parity on Java UTF-16 order (+ < / < 0 < A < a).
+        let baseKey = WifiCrypto.encodeKey(WifiCrypto.newKey())
+        let plusKey = "+" + baseKey.dropFirst()
+        let slashKey = "/" + baseKey.dropFirst()
+        let zKey = "z" + baseKey.dropFirst()
+        for (macKey, phoneKey) in [(zKey, plusKey), (plusKey, slashKey), (slashKey, zKey)] {
+            var tieLink = WifiLink()
+            tieLink.key = macKey
+            let line = WifiSync.begin(&tieLink, phoneAddress: "11-22-33-44-55-66", localName: "Mac")
+            let tieResp = try unwrap(phone.command("sync", line, phoneKey))
+            let tieParts = tieResp.split(separator: "\t", omittingEmptySubsequences: false)
+                .map(String.init)
+            let expected = WifiSync.agreeOnKey(mine: macKey, theirs: phoneKey)
+            expectEqual(tieParts[1], expected, "Swift and Java agreeOnKey must pick identical key")
+            expect(WifiSync.finish(&tieLink, reply: tieParts[2], nowMs: Clock.nowMs()))
+            expectEqual(tieLink.key, expected)
+        }
     }
 }

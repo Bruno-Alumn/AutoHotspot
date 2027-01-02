@@ -535,6 +535,10 @@ final class CallRelayManager {
     static String declineWithSms(Context context, String line) {
         SmsRelayManager.OutgoingSms sms = SmsRelayManager.parseDeclineSms(line);
         if (sms == null) return ERR_BAD_REQUEST;
+        // Check SEND_SMS before hanging up so a missing SMS permission never disconnects the caller.
+        if (!granted(context, Manifest.permission.SEND_SMS)) {
+            return SmsRelayManager.ERR_NO_SMS_PERM;
+        }
         String error = checkRinging(context, sms.call);
         if (error != null) return error;
         if (!decline(context)) return ERR_CALL_FAILED;
@@ -904,7 +908,6 @@ final class CallRelayManager {
         Intent i = new Intent(context, CallActionReceiver.class)
                 .setAction(action)
                 .setIdentifier(call.hostMac + "|" + call.id)
-                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
                 .putExtra(CallActionReceiver.EXTRA_CALL, formatRing(call));
         // Android writes the typed text into the intent, which only a mutable one allows.
         return PendingIntent.getBroadcast(context, NOTIF_CALL_RING_ID, i,

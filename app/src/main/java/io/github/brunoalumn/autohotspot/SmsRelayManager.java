@@ -14,6 +14,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.service.notification.StatusBarNotification;
 import android.telephony.SmsManager;
+import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
@@ -22,8 +23,11 @@ import androidx.core.app.RemoteInput;
 import androidx.core.content.ContextCompat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,7 +58,7 @@ final class SmsRelayManager {
     private static final String CHANNEL_SMS = "relayed_sms";
     private static final String ACTION_SENT = "io.github.brunoalumn.autohotspot.action.SMS_SENT";
     /** How long to wait for the network's verdict before trusting Android to keep trying. */
-    private static final long SENT_WAIT_MS = 6_000L;
+    static final long SENT_WAIT_MS = 6_000L;
     private static final Pattern TEXTABLE = Pattern.compile("\\+?[0-9]{3,15}");
 
     /** One received text, as it travels in SMS_IN. */
@@ -123,16 +127,55 @@ final class SmsRelayManager {
      * for mobile data. Pure, so it is unit-tested.
      */
     static int pickSim(Integer known, int defaultSms, int defaultVoice, int defaultData) {
-        if (known != null && known >= 0) return known;
+        return pickSim(known, null, defaultSms, defaultVoice, defaultData);
+    }
+
+    /**
+     * Same as {@link #pickSim(Integer, int, int, int)}, ignoring {@code known} when
+     * {@code activeSubIds} is provided and no longer contains it (e.g. disabled/removed eSIM).
+     */
+    static int pickSim(Integer known, Set<Integer> activeSubIds, int defaultSms,
+                       int defaultVoice, int defaultData) {
+        if (known != null && known >= 0
+                && (activeSubIds == null || activeSubIds.contains(known))) {
+            return known;
+        }
         if (defaultSms >= 0) return NO_SIM;
         if (defaultVoice >= 0) return defaultVoice;
         return defaultData >= 0 ? defaultData : NO_SIM;
     }
 
-    private static int simFor(String number) {
-        Integer known = SIM_OF.get(dialable(number));
+    @SuppressLint("MissingPermission")
+    private static Set<Integer> activeSubIds(Context app) {
+        if (app == null || app.checkSelfPermission(Manifest.permission.READ_PHONE_STATE)
+                != PackageManager.PERMISSION_GRANTED) {
+            return null;
+        }
+        SubscriptionManager sm = app.getSystemService(SubscriptionManager.class);
+        if (sm == null) return null;
         try {
-            return pickSim(known, SmsManager.getDefaultSmsSubscriptionId(),
+            List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
+            if (list == null) return null;
+            Set<Integer> ids = new HashSet<>();
+            for (SubscriptionInfo info : list) {
+                if (info != null) ids.add(info.getSubscriptionId());
+            }
+            return ids;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private static int simFor(Context app, String number) {
+        String key = dialable(number);
+        Integer known = SIM_OF.get(key);
+        Set<Integer> active = activeSubIds(app);
+        if (known != null && active != null && !active.contains(known)) {
+            SIM_OF.remove(key, known);
+            known = null;
+        }
+        try {
+            return pickSim(known, active, SmsManager.getDefaultSmsSubscriptionId(),
                     SubscriptionManager.getDefaultVoiceSubscriptionId(),
                     SubscriptionManager.getDefaultDataSubscriptionId());
         } catch (RuntimeException e) {
@@ -222,7 +265,7 @@ final class SmsRelayManager {
     }
 
     static String dialable(String number) {
-        return number == null ? "" : number.replaceAll("[\\s\\u00A0\\u2007\\u202F().-]+", "");
+        return SmsCompose.normalizeNumber(number);
     }
 
     static int notificationId(String hostMac, String number) {
@@ -300,12 +343,16 @@ final class SmsRelayManager {
                 != PackageManager.PERMISSION_GRANTED) return ERR_NO_SMS_PERM;
         SmsManager manager = app.getSystemService(SmsManager.class);
         if (manager == null) return ERR_SMS_FAILED;
+        String key = dialable(sms.to);
+        Integer knownSim = SIM_OF.get(key);
+        int sim = simFor(app, sms.to);
+        boolean usedKnownSim = knownSim != null && sim == knownSim;
         ArrayList<String> parts;
         try {
-            int sim = simFor(sms.to);
             if (sim != NO_SIM) manager = manager.createForSubscriptionId(sim);
             parts = manager.divideMessage(sms.body);
         } catch (RuntimeException e) {
+            if (usedKnownSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         }
@@ -330,11 +377,12 @@ final class SmsRelayManager {
                         new Intent(action).setPackage(app.getPackageName()),
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT));
             }
-            manager.sendMultipartTextMessage(dialable(sms.to), null, parts, results, null);
+            manager.sendMultipartTextMessage(key, null, parts, results, null);
             pending.await(SENT_WAIT_MS, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (RuntimeException e) {
+            if (usedKnownSim) SIM_OF.remove(key, knownSim);
             Log.w(TAG, "Text not sent: " + e.getClass().getSimpleName());
             return ERR_SMS_FAILED;
         } finally {
@@ -342,7 +390,11 @@ final class SmsRelayManager {
                 app.unregisterReceiver(onSent);
             } catch (IllegalArgumentException ignored) {}
         }
-        return failed.get() ? ERR_SMS_FAILED : null;
+        if (failed.get()) {
+            if (usedKnownSim) SIM_OF.remove(key, knownSim);
+            return ERR_SMS_FAILED;
+        }
+        return null;
     }
 
     // ── The phone that shows it ──

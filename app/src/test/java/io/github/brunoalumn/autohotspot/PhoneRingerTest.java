@@ -75,4 +75,37 @@ public final class PhoneRingerTest {
         String expected = "📱".repeat(PhoneRinger.MAX_NAME_CODE_POINTS - 1) + "…";
         assertEquals(expected, PhoneRinger.sanitizeRequesterName(exact + "📱"));
     }
+
+    @Test
+    public void playFirstAvailableKeepsAsyncRemoteRingtoneAndFallsBackOnError() {
+        int[] played = {0};
+        int[] stopped = {0};
+        PhoneRinger.RingtoneLike alarm = new PhoneRinger.RingtoneLike() {
+            @Override public void play() { played[0]++; }
+            @Override public void stop() { stopped[0]++; }
+        };
+        PhoneRinger.RingtoneLike chosen = PhoneRinger.playFirstAvailable(type ->
+                type == android.media.RingtoneManager.TYPE_ALARM ? alarm : null);
+        assertEquals(alarm, chosen);
+        assertEquals(1, played[0]);
+        assertEquals("must not stop async remote player after play()", 0, stopped[0]);
+
+        int[] fallbackPlayed = {0};
+        PhoneRinger.RingtoneLike ringtone = new PhoneRinger.RingtoneLike() {
+            @Override public void play() { fallbackPlayed[0]++; }
+            @Override public void stop() {}
+        };
+        PhoneRinger.RingtoneLike second = PhoneRinger.playFirstAvailable(type -> {
+            if (type == android.media.RingtoneManager.TYPE_ALARM) {
+                return new PhoneRinger.RingtoneLike() {
+                    @Override public void play() { throw new IllegalStateException("broken"); }
+                    @Override public void stop() { stopped[0]++; }
+                };
+            }
+            return ringtone;
+        });
+        assertEquals(ringtone, second);
+        assertEquals(1, fallbackPlayed[0]);
+        assertEquals(1, stopped[0]);
+    }
 }

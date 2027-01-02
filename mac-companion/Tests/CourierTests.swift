@@ -273,5 +273,96 @@ func courierTests() {
         expectEqual(MenuStyle.wrap(host, limit: 46), host)
         expectEqual(MenuStyle.wrap("First line\n\nSecond line", limit: 46),
                     "First line\n\nSecond line")
+        let noBat = HostStatus(response: "STATUS:{\"host\":\"S24\",\"plan\":true,\"usage\":true,\"remGb\":10,\"totGb\":100,\"days\":5,\"bat\":-1}",
+                               nowMs: now)!
+        let vitals = MenuStyle.vitals(noBat, fresh: false, asOf: "10:15 AM")
+        expectEqual(vitals?.string, "As of 10:15 AM")
+    }
+
+    test("PhoneCourier suppresses already-enqueued finish callbacks on willSleep and cancelAll") {
+        withFreshDefaults { defaults in
+            let store = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            store.pin(Phone(address: addrA, name: "S24"))
+            var btSessions: [MockBluetoothSession] = []
+            let bt = BluetoothLink { address, line, completion in
+                let s = MockBluetoothSession(address: address, line: line, completion: completion)
+                btSessions.append(s)
+                return s
+            }
+            let courier = PhoneCourier(store: store, localName: "Mac", bluetooth: bt,
+                                       isPairedCheck: { _ in true })
+            courier.bluetoothChanged(isOn: true)
+
+            var called = false
+            courier.send("STATUS", to: addrA, priority: .background) { _ in called = true }
+            // Complete synchronously on main, then immediately call willSleep() before pumping RunLoop
+            // so finish()'s enqueued DispatchQueue.main.async block is still pending.
+            btSessions.first?.complete(.success("STATUS:{}"))
+            _ = waitOnMain(timeout: 0.02) { btSessions.first?.cancelled == false }
+            courier.willSleep()
+            _ = waitOnMain(timeout: 0.06) { false }
+            expect(!called, "willSleep must suppress already-enqueued finish callbacks")
+            expectEqual(btSessions.count, 1, "willSleep must not spawn post-sleep WIFI_SYNC")
+        }
+    }
+
+    test("PhoneCourier manual sync respects locked keychain and testLink checks pairing & updates IP") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            secrets.unavailable = true
+            let coldStore = PhoneStore(defaults: defaults, secrets: secrets)
+            coldStore.pin(Phone(address: addrA, name: "S24"))
+            var btCount = 0
+            let bt = BluetoothLink { address, line, completion in
+                btCount += 1
+                return MockBluetoothSession(address: address, line: line, completion: completion)
+            }
+            let lockedCourier = PhoneCourier(store: coldStore, localName: "Mac", bluetooth: bt,
+                                             isPairedCheck: { _ in true })
+            lockedCourier.bluetoothChanged(isOn: true)
+            var syncResult: Bool?
+            lockedCourier.sync(addrA, priority: .user) { syncResult = $0 }
+            expect(waitOnMain { syncResult != nil })
+            expectEqual(syncResult, false)
+            expectEqual(btCount, 0, "cold locked keychain must not start manual WIFI_SYNC")
+
+            // testLink: unpaired phone with BT on does not dial; paired phone updates lanIp.
+            secrets.unavailable = false
+            let openStore = PhoneStore(defaults: defaults, secrets: MemorySecrets())
+            openStore.pin(Phone(address: addrA, name: "S24"))
+            openStore.updateLink(addrA) {
+                $0.key = WifiCrypto.encodeKey(WifiCrypto.newKey())
+                $0.selfMac = "11:22:33:44:55:66"
+                $0.tailscaleIp = "100.101.1.2"
+                $0.syncedAtMs = now
+            }
+            var paired = false
+            var probeCalls = 0
+            let courier = PhoneCourier(
+                store: openStore, localName: "Mac", bluetooth: BluetoothLink(),
+                isPairedCheck: { _ in paired },
+                probeRunner: { _, _, _, _, _, completion in
+                    probeCalls += 1
+                    DispatchQueue.main.async {
+                        completion(WifiTransport.Probe(outcome: .answered, payload: "PONG:S24",
+                                                       remoteIp: "192.168.1.44", roundTripMs: 9))
+                    }
+                    return {}
+                })
+            courier.bluetoothChanged(isOn: true)
+            var testRes: (Bool, String)?
+            courier.testLink(addrA) { testRes = ($0, $1) }
+            expect(waitOnMain { testRes != nil })
+            expectEqual(testRes?.0, false)
+            expectEqual(probeCalls, 0, "unpaired phone must not be probed")
+
+            paired = true
+            testRes = nil
+            courier.testLink(addrA) { testRes = ($0, $1) }
+            expect(waitOnMain { testRes != nil })
+            expectEqual(testRes?.0, true)
+            expectEqual(probeCalls, 1)
+            expectEqual(openStore.link(for: addrA).lanIp, "192.168.1.44")
+        }
     }
 }

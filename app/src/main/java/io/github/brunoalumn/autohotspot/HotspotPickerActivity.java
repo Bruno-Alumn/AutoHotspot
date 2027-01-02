@@ -280,7 +280,8 @@ public final class HotspotPickerActivity extends Activity
                 kit.fullWidth(0));
         statusLine = kit.text("", 13f, R.color.on_surface_variant, UiKit.REGULAR);
         statusLine.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        statusLine.setMaxLines(3);
+        statusLine.setMaxLines(4);
+        statusLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
         copy.addView(statusLine, kit.fullWidth(1));
         row.addView(copy, kit.weighted(1f, 0));
         row.addView(kit.iconButton(R.drawable.ic_refresh, "Refresh phones", v -> {

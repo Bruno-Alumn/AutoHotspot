@@ -471,4 +471,63 @@ func transportTests() {
         expect(drained.wait(timeout: .now() + 2) == .success)
         expect(!called, "cancelled exchange must not deliver a stale queued callback")
     }
+
+    test("blackholed first host fails over within perHostReadCap and total read stays bounded") {
+        let phone = PretendPhone(key: key)
+        let blackhole1 = LineServer { _ in
+            Thread.sleep(forTimeInterval: 4)
+            return nil
+        }
+        let blackhole2 = LineServer { _ in
+            Thread.sleep(forTimeInterval: 4)
+            return nil
+        }
+        defer { [phone.server, blackhole1, blackhole2].forEach { $0.stop() } }
+
+        let done = DispatchSemaphore(value: 0)
+        var got: WifiTransport.Reply?
+        let t0 = Date()
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: blackhole1.port), phone.target],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 2, readTimeout: 10, perHostReadCap: 0.35,
+            callbackQueue: .global()
+        ) {
+            got = $0
+            done.signal()
+        }
+        expect(done.wait(timeout: .now() + 3) == .success)
+        let elapsed = Date().timeIntervalSince(t0)
+        expectEqual(got?.payload, "PONG:S24")
+        expect(elapsed < 2.0, "blackhole failover should finish well below 10s, took \(elapsed)s")
+
+        // Two silent hosts must stay bounded by readTimeout (0.6s), never 2 x readTimeout.
+        let done2 = DispatchSemaphore(value: 0)
+        var got2: WifiTransport.Reply?
+        let t1 = Date()
+        WifiExchange.start(
+            targets: [.host("127.0.0.1", port: blackhole1.port),
+                      .host("127.0.0.1", port: blackhole2.port)],
+            peer: peer, localName: "Mac", payload: "PING",
+            connectTimeout: 1, readTimeout: 0.6, perHostReadCap: 0.35,
+            callbackQueue: .global()
+        ) {
+            got2 = $0
+            done2.signal()
+        }
+        expect(done2.wait(timeout: .now() + 3) == .success)
+        let elapsed2 = Date().timeIntervalSince(t1)
+        expectNil(got2)
+        expect(elapsed2 < 1.3, "two blackholes must obey shared readDeadline, took \(elapsed2)s")
+    }
+
+    test("PathChangeFilter triggers only on transitions to a new satisfied interface set") {
+        var filter = PathChangeFilter()
+        expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "initial snapshot ignored")
+        expect(!filter.accept(satisfied: true, interfaces: ["en0"]), "identical snapshot ignored")
+        expect(!filter.accept(satisfied: false, interfaces: []), "unsatisfied transition ignored")
+        expect(filter.accept(satisfied: true, interfaces: ["en0"]), "re-satisfied triggers")
+        expect(filter.accept(satisfied: true, interfaces: ["utun3", "en0"]), "new VPN triggers")
+        expect(!filter.accept(satisfied: true, interfaces: ["en0", "utun3"]), "order-insensitive")
+    }
 }

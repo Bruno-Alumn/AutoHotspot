@@ -219,7 +219,7 @@ final class PeerCardView extends LinearLayout {
         live.addView(timer, kit.wrap(0));
 
         openWifi = kit.button("Open Wi-Fi", UiKit.Style.TEXT, v -> actions.onOpenWifi());
-        openWifi.setMaxLines(1);
+        if (!kit.largeText) openWifi.setMaxLines(1);
         live.addView(openWifi, kit.wrap(0));
         return live;
     }

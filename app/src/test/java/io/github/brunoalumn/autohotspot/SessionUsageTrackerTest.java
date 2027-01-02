@@ -69,4 +69,23 @@ public final class SessionUsageTrackerTest {
         assertFalse(SessionUsageTracker.isHighBurnRate(500L * MB - 1L, 60L * MIN));
         assertTrue(SessionUsageTracker.isHighBurnRate(500L * MB, 600L * MIN));
     }
+
+    @Test
+    public void endSessionByPeerIsCaseInsensitiveAndPreservesOtherPeers() {
+        FakeContext ctx = new FakeContext();
+        ctx.getSharedPreferences("autohotspot_session", 0).edit()
+                .putString("peerAddress", "AA:BB:CC:DD:EE:01")
+                .putLong("startTimeMs", 1_700_000_000_000L)
+                .apply();
+        // Null/mismatched peer preserves active session.
+        SessionUsageTracker.endSession(ctx, null);
+        SessionUsageTracker.endSession(ctx, "AA:BB:CC:DD:EE:02");
+        assertEquals("AA:BB:CC:DD:EE:01",
+                ctx.getSharedPreferences("autohotspot_session", 0).getString("peerAddress", ""));
+
+        // Case-insensitive match clears the session.
+        SessionUsageTracker.endSession(ctx, "aa:bb:cc:dd:ee:01");
+        assertEquals("",
+                ctx.getSharedPreferences("autohotspot_session", 0).getString("peerAddress", ""));
+    }
 }

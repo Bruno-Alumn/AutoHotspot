@@ -230,15 +230,14 @@ public final class HotspotHostService extends Service {
                 : PENDING_STARTS.get();
         if (!inForeground) {
             // Without foreground promotion, keeping START_STICKY causes repeated background kills.
-            stopSelf();
+            stopSelfResult(startId);
             return START_NOT_STICKY;
         }
         if ((!wanted || !hasBluetoothConnect(this)) && remainingStarts == 0) {
             // Switched off or Bluetooth permission revoked while this start was on its way. Only
             // now may the service stop: Android ends the app if a service it was asked to bring to
             // the foreground never gets there.
-            stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE);
             return START_NOT_STICKY;
         }
         if (!wanted || !hasBluetoothConnect(this)) return START_NOT_STICKY;
@@ -649,7 +648,6 @@ public final class HotspotHostService extends Service {
     @Override
     public void onDestroy() {
         running = false;
-        PENDING_STARTS.set(0);
         closeServerSocket();
         wakeAcceptLoop();
         if (acceptThread != null) acceptThread.interrupt();

@@ -174,4 +174,19 @@ public final class SmsRelayManagerTest {
                 SmsRelayManager.describeError("S24", SmsRelayManager.ERR_SMS_FAILED + "\r\n"));
         assertEquals("S24 couldn't do that", SmsRelayManager.describeError("S24", "ERR:X"));
     }
+
+    @Test
+    public void pickSimIgnoresRemovedKnownSubscriptionAndDialableNormalizesUnicode() {
+        java.util.Set<Integer> active = java.util.Collections.singleton(1);
+        assertEquals("active known SIM is kept", 1, SmsRelayManager.pickSim(1, active, NONE, 2, 2));
+        assertEquals("disabled eSIM falls back to default voice", 2,
+                SmsRelayManager.pickSim(3, active, NONE, 2, 1));
+        assertEquals("disabled eSIM defers to Android when default SMS SIM exists", NONE,
+                SmsRelayManager.pickSim(3, active, 1, 2, 2));
+
+        assertEquals("+34600111222", SmsRelayManager.dialable("\u202A+34 600\u2011111\u2013222\u202C"));
+        assertEquals("+4930123456", SmsRelayManager.dialable("+49 30/123456"));
+        assertTrue(SmsRelayManager.isTextable("+49 30/123456"));
+        assertTrue(SmsRelayManager.isTextable("+34 600\u2011111\u2011222"));
+    }
 }

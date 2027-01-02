@@ -332,7 +332,7 @@ public final class MainActivity extends KitActivity
             body.addView(bestButton, lp);
         }
 
-        if (both && kit.wide) {
+        if (both && kit.wide && !kit.largeText) {
             LinearLayout columns = kit.row();
             columns.setBaselineAligned(false);
             columns.setGravity(Gravity.TOP);
@@ -483,8 +483,10 @@ public final class MainActivity extends KitActivity
         copy.addView(kit.number(a.title, blocker ? 15f : 17f, titleColor, UiKit.SEMIBOLD),
                 kit.fullWidth(a.overline.isEmpty() ? 0 : 2));
         TextView body = kit.body(a.body, bodyColor);
-        body.setMaxLines(blocker ? 6 : 3);
-        body.setEllipsize(TextUtils.TruncateAt.END);
+        if (update) {
+            body.setMaxLines(6);
+            body.setEllipsize(TextUtils.TruncateAt.END);
+        }
         copy.addView(body, kit.fullWidth(2));
 
         // Receivers already have a filled Connect on screen, and one is enough.
@@ -495,7 +497,7 @@ public final class MainActivity extends KitActivity
                 : kit.button(a.secondary, UiKit.Style.TEXT, v -> onAttentionSecondary());
         if (later != null && update) later.setTextColor(kit.c(R.color.on_primary_container));
 
-        boolean inline = blocker && !kit.largeText;
+        boolean inline = blocker && !kit.largeText && !kit.compact;
         LinearLayout card = inline ? kit.row() : kit.column();
         int pad = kit.dp(kit.cardPadDp());
         card.setPaddingRelative(pad, inline ? kit.dp(12) : pad, inline ? kit.dp(12) : pad,
@@ -518,7 +520,7 @@ public final class MainActivity extends KitActivity
     private void onAttentionPrimary() {
         switch (attention.kind) {
             case PERMISSION:
-                requestMissingPermissions();
+                requestBlockingPermissions();
                 break;
             case BLUETOOTH:
                 openBluetoothSettings();
@@ -577,7 +579,7 @@ public final class MainActivity extends KitActivity
         boolean suggestSender = isSamsungDevice();
         View receiver = roleCard(HotspotPeerStore.ROLE_CLIENT, !suggestSender, false);
         View sender = roleCard(HotspotPeerStore.ROLE_HOST, suggestSender, false);
-        if (kit.wide) {
+        if (kit.wide && !kit.largeText) {
             LinearLayout pair = kit.row();
             pair.setBaselineAligned(false);
             LinearLayout.LayoutParams left = kit.weighted(1f, 0);
@@ -743,7 +745,7 @@ public final class MainActivity extends KitActivity
             LinearLayout.LayoutParams lp = kit.fullWidth(0);
             lp.gravity = Gravity.CENTER_HORIZONTAL;
             peersContainer.addView(single, lp);
-        } else if (kit.wide && HotspotPeerStore.ROLE_CLIENT.equals(role())) {
+        } else if (kit.wide && !kit.largeText && HotspotPeerStore.ROLE_CLIENT.equals(role())) {
             for (int i = 0; i < cells.size(); i += 2) {
                 LinearLayout row = kit.row();
                 row.setBaselineAligned(false);
@@ -1039,6 +1041,7 @@ public final class MainActivity extends KitActivity
             showFeedback((adding ? "Added " : "Saved ") + newName, false);
             return true;
         });
+        submitOnDone(dialog, password, false);
     }
 
     // ── This phone ──

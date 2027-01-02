@@ -90,7 +90,9 @@ enum MenuStyle {
             if status.charging { pieces += [.text(" "), .symbol("bolt.fill")] }
             groups.append(line(pieces, color: low ? .systemOrange : .secondaryLabelColor))
         }
-        if let asOf, !groups.isEmpty { groups.append(line([.text("as of " + asOf)])) }
+        if let asOf {
+            groups.append(line([.text((groups.isEmpty ? "As of " : "as of ") + asOf)]))
+        }
         guard !groups.isEmpty else { return nil }
         let text = NSMutableAttributedString()
         for (index, group) in groups.enumerated() {

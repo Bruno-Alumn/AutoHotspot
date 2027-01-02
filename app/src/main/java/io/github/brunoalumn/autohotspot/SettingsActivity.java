@@ -72,6 +72,11 @@ public final class SettingsActivity extends KitActivity {
     private UiKit.Row activityRow;
     private AlertDialog shareQuestion;
     private boolean activityLogSubscribed;
+    private UiKit.Row tileModeRow;
+    private UiKit.Row batteryLimitRow;
+    private UiKit.Row dataLimitRow;
+    private UiKit.Row chargeTargetRow;
+    private UiKit.Row lowBatteryRow;
     private UiKit.Row updateRow;
     private LinearLayout accessSlot;
     private String accessKey;
@@ -114,11 +119,16 @@ public final class SettingsActivity extends KitActivity {
         newKit();
         tileSlot = null;
         tileShown = null;
+        tileModeRow = null;
         widgetSlot = null;
         widgetShown = null;
         routineRow = null;
         planRow = null;
         vodafoneRow = null;
+        batteryLimitRow = null;
+        dataLimitRow = null;
+        chargeTargetRow = null;
+        lowBatteryRow = null;
         otpRow = null;
         relayRow = null;
         quickRow = null;
@@ -130,7 +140,8 @@ public final class SettingsActivity extends KitActivity {
         accessKey = null;
         routineResult = null;
 
-        String title = routinePage ? "Samsung Routine" : "Settings";
+        String title = routinePage
+                ? (hasRoutines() ? "Samsung Routine" : "Hotspot automation") : "Settings";
         setTitle(title); // Spoken when the screen opens.
         LinearLayout bar = topBar(true, false);
         bar.addView(kit.iconButton(R.drawable.ic_back, "Back", v -> finish()), kit.square(48, 0));
@@ -160,7 +171,8 @@ public final class SettingsActivity extends KitActivity {
             addGroup(body, "Connecting", connectingRows());
         }
         if (sender) {
-            routineRow = kit.valueRow("Samsung Routine", "Switches the hotspot on when a wake arrives",
+            routineRow = kit.valueRow(hasRoutines() ? "Samsung Routine" : "Hotspot automation",
+                    "Switches the hotspot on when a wake arrives",
                     "", this::openRoutinePage);
             addGroup(body, "Sharing", routineRow.root);
 
@@ -202,6 +214,10 @@ public final class SettingsActivity extends KitActivity {
     void refresh() {
         if (routinePage || accessSlot == null) return;
         if (tileSlot != null) refreshTile();
+        if (tileModeRow != null) {
+            tileModeRow.setValue(TileActionMode.isInstantSmartWake(this)
+                    ? "Connect best phone" : "Choose a phone");
+        }
         if (widgetSlot != null) refreshWidget();
         if (routineRow != null) {
             routineRow.setValue(UiPrefs.isRoutineVerified(this) ? "Working" : "Set up");
@@ -212,6 +228,14 @@ public final class SettingsActivity extends KitActivity {
             planRow.setValue(tracked ? PeerUiModel.trimZero(plan.totalGb) + " GB · "
                     + plan.cycleDays + (plan.cycleDays == 1 ? " day" : " days") : "Set up");
             refreshVodafone(tracked);
+        }
+        if (batteryLimitRow != null) batteryLimitRow.setValue(batteryLimitValue());
+        if (dataLimitRow != null) dataLimitRow.setValue(dataLimitValue());
+        if (chargeTargetRow != null) {
+            chargeTargetRow.setValue(BatteryAlertManager.getChargeTargetPct(this) + "%");
+        }
+        if (lowBatteryRow != null) {
+            lowBatteryRow.setValue(BatteryAlertManager.getLowBatteryPct(this) + "%");
         }
         refreshOtp();
         refreshRelay();
@@ -244,16 +268,15 @@ public final class SettingsActivity extends KitActivity {
                 }).root);
 
         List<String> modes = List.of("Choose a phone", "Connect best phone");
-        UiKit.Row[] mode = new UiKit.Row[1];
-        mode[0] = kit.valueRow("When you tap the tile", null,
+        tileModeRow = kit.valueRow("When you tap the tile", null,
                 modes.get(TileActionMode.isInstantSmartWake(this) ? 1 : 0),
                 () -> showPicker("When you tap the tile", null, modes,
                         TileActionMode.isInstantSmartWake(this) ? 1 : 0, i -> {
                             TileActionMode.setMode(this, i == 1
                                     ? TileActionMode.MODE_SMART_WAKE : TileActionMode.MODE_PICKER);
-                            mode[0].setValue(modes.get(i));
+                            refresh();
                         }));
-        rows.add(mode[0].root);
+        rows.add(tileModeRow.root);
 
         tileSlot = kit.column();
         rows.add(tileSlot);
@@ -323,8 +346,7 @@ public final class SettingsActivity extends KitActivity {
 
     private View batteryLimitRow() {
         String subtitle = limitSubtitle("battery") + ", unless it's charging";
-        UiKit.Row[] row = new UiKit.Row[1];
-        row[0] = kit.valueRow("Battery limit", subtitle, batteryLimitValue(), () -> {
+        batteryLimitRow = kit.valueRow("Battery limit", subtitle, batteryLimitValue(), () -> {
             int saved = HostGuardrailManager.getMinBatteryPct(this);
             boolean enabled = HostGuardrailManager.isBatteryGuardEnabled(this);
             List<Integer> levels = withSaved(BATTERY_LIMITS, saved);
@@ -335,10 +357,10 @@ public final class SettingsActivity extends KitActivity {
                         // Off keeps the level, so turning the limit back on can offer it again.
                         HostGuardrailManager.setBatteryGuard(this, i > 0,
                                 i > 0 ? levels.get(i - 1) : saved);
-                        row[0].setValue(batteryLimitValue());
+                        refresh();
                     });
         });
-        return row[0].root;
+        return batteryLimitRow.root;
     }
 
     private String batteryLimitValue() {
@@ -348,8 +370,7 @@ public final class SettingsActivity extends KitActivity {
 
     private View dataLimitRow() {
         String subtitle = limitSubtitle("data");
-        UiKit.Row[] row = new UiKit.Row[1];
-        row[0] = kit.valueRow("Data limit", subtitle, dataLimitValue(), () -> {
+        dataLimitRow = kit.valueRow("Data limit", subtitle, dataLimitValue(), () -> {
             double saved = HostGuardrailManager.getMinRemainingGb(this);
             boolean enabled = HostGuardrailManager.isDataGuardEnabled(this);
             List<Double> levels = new ArrayList<>();
@@ -365,10 +386,10 @@ public final class SettingsActivity extends KitActivity {
                     enabled ? levels.indexOf(saved) + 1 : 0, i -> {
                         HostGuardrailManager.setDataGuard(this, i > 0,
                                 i > 0 ? levels.get(i - 1) : saved);
-                        row[0].setValue(dataLimitValue());
+                        refresh();
                     });
         });
-        return row[0].root;
+        return dataLimitRow.root;
     }
 
     private String dataLimitValue() {
@@ -406,29 +427,27 @@ public final class SettingsActivity extends KitActivity {
         rows.addView(levels, kit.fullWidth(0));
         levels.setVisibility(enabled ? View.VISIBLE : View.GONE);
 
-        UiKit.Row[] charge = new UiKit.Row[1];
-        charge[0] = kit.valueRow("When charged to", null,
+        chargeTargetRow = kit.valueRow("When charged to", null,
                 BatteryAlertManager.getChargeTargetPct(this) + "%", () -> {
                     int saved = BatteryAlertManager.getChargeTargetPct(this);
                     List<Integer> choices = withSaved(CHARGE_TARGETS, saved);
                     showPicker("When charged to", null, percentLabels(choices),
                             choices.indexOf(saved), i -> {
                                 BatteryAlertManager.setChargeTargetPct(this, choices.get(i));
-                                charge[0].setValue(choices.get(i) + "%");
+                                refresh();
                             });
                 });
-        UiKit.Row[] low = new UiKit.Row[1];
-        low[0] = kit.valueRow("When it drops below", null,
+        lowBatteryRow = kit.valueRow("When it drops below", null,
                 BatteryAlertManager.getLowBatteryPct(this) + "%", () -> {
                     int saved = BatteryAlertManager.getLowBatteryPct(this);
                     List<Integer> choices = withSaved(LOW_LEVELS, saved);
                     showPicker("When it drops below", null, percentLabels(choices),
                             choices.indexOf(saved), i -> {
                                 BatteryAlertManager.setLowBatteryPct(this, choices.get(i));
-                                low[0].setValue(choices.get(i) + "%");
+                                refresh();
                             });
                 });
-        for (UiKit.Row row : new UiKit.Row[] {charge[0], low[0]}) {
+        for (UiKit.Row row : new UiKit.Row[] {chargeTargetRow, lowBatteryRow}) {
             levels.addView(kit.hairline(), kit.insetHairlineLp());
             levels.addView(row.root, kit.fullWidth(0));
         }
@@ -641,7 +660,8 @@ public final class SettingsActivity extends KitActivity {
                 refresh();
             });
         }
-        showValidated(builder.create(), () -> {
+        AlertDialog dialog = builder.create();
+        showValidated(dialog, () -> {
             String typed = fieldText(field);
             field.setError(QuickReplies.error(typed, replies, editing));
             if (focusFirstError(field)) return false;
@@ -650,6 +670,7 @@ public final class SettingsActivity extends KitActivity {
             refresh();
             return true;
         });
+        submitOnDone(dialog, field, true);
     }
 
     // ── Wi-Fi / Tailscale link ──
@@ -697,15 +718,22 @@ public final class SettingsActivity extends KitActivity {
                 return;
             }
             if (!isBluetoothOn()) {
+                result.setTextColor(kit.c(R.color.error));
                 UiKit.setTextOrGone(result, "Turn on Bluetooth to sync your phones.");
+                showFeedback("Turn on Bluetooth to sync your phones.", true, "Turn on",
+                        this::openBluetoothSettings);
                 return;
             }
             sync.setEnabled(false);
             sync.setText(R.string.wifi_syncing);
+            result.setTextColor(kit.c(R.color.on_surface_variant));
             syncPhones(summary -> {
                 if (!sheet.isShowing()) return;
                 sync.setEnabled(!linkablePhones().isEmpty());
                 sync.setText(R.string.wifi_sync_bluetooth);
+                boolean failed = summary != null && (summary.startsWith("Couldn't")
+                        || summary.startsWith("No phones") || summary.contains("need"));
+                result.setTextColor(kit.c(failed ? R.color.error : R.color.success));
                 UiKit.setTextOrGone(result, summary);
                 fillWifiRows(sheet, rows);
             });
@@ -728,12 +756,15 @@ public final class SettingsActivity extends KitActivity {
         for (Map.Entry<String, String> phone : phones.entrySet()) {
             String mac = phone.getKey();
             WifiPeerStore.Link link = WifiPeerStore.find(this, mac);
-            rows.addView(sheetRow(R.drawable.ic_phone, phone.getValue(), linkSummary(
+            View phoneRow = sheetRow(R.drawable.ic_phone, phone.getValue(), linkSummary(
                     link, WifiPeerStore.mayRelay(this, mac)),
                     R.drawable.ic_edit, 72, () -> {
                         sheet.dismiss();
                         showLinkEditor(mac, phone.getValue());
-                    }), kit.fullWidth(0));
+                    });
+            phoneRow.setContentDescription("Edit link for " + phone.getValue() + ". "
+                    + linkSummary(link, WifiPeerStore.mayRelay(this, mac)));
+            rows.addView(phoneRow, kit.fullWidth(0));
             if (link != null && link.isSynced()) {
                 rows.addView(linkTestRow(mac, phone.getValue()), kit.fullWidth(0));
             }
@@ -825,10 +856,18 @@ public final class SettingsActivity extends KitActivity {
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Save", null);
         if (link != null) {
-            builder.setNeutralButton("Forget link", (d, w) -> {
-                WifiPeerStore.remove(this, mac);
-                refresh();
-            });
+            builder.setNeutralButton("Forget link", (d, w) -> show(
+                    new MaterialAlertDialogBuilder(this)
+                            .setTitle("Forget link for " + name + "?")
+                            .setMessage("This removes the shared Wi-Fi/Tailscale key and addresses "
+                                    + "for " + name + ". Sync again over Bluetooth to restore it.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Forget", (d2, w2) -> {
+                                WifiPeerStore.remove(this, mac);
+                                refresh();
+                                showFeedback("Forgot link for " + name, false);
+                            })
+                            .create()));
         }
         AlertDialog dialog = builder.create();
         showValidated(dialog, () -> {
@@ -840,6 +879,7 @@ public final class SettingsActivity extends KitActivity {
             refresh();
             return true;
         });
+        submitOnDone(dialog, host, false);
     }
 
     /** Syncs every phone, then reports in one sentence. {@code onDone} may be null. */
@@ -1201,32 +1241,41 @@ public final class SettingsActivity extends KitActivity {
     private void buildRoutinePage(LinearLayout body) {
         LinearLayout card = kit.card();
         body.addView(card, kit.fullWidth(4));
-        if (!hasRoutines()) {
-            card.addView(kit.body("Turning the hotspot on needs an automation that reacts to "
-                    + "AutoHotspot's HOTSPOT_ON notification. Samsung phones have one built in: "
-                    + "Modes and Routines.", R.color.on_surface), kit.fullWidth(0));
+        boolean samsungRoutines = hasRoutines();
+        if (!samsungRoutines) {
+            card.addView(kit.body("Turning the hotspot on needs an automation app (such as "
+                    + "MacroDroid or Tasker) that reacts to AutoHotspot's notification with this "
+                    + "keyword.", R.color.on_surface), kit.fullWidth(0));
             card.addView(copyRow(HotspotProtocol.CMD_ON), kit.fullWidth(12));
-            return;
+        } else {
+            card.addView(kit.body("A Routine turns Mobile Hotspot on when AutoHotspot posts a notification.",
+                    R.color.on_surface_variant), kit.fullWidth(0));
+            card.addView(step(1, "In Modes and Routines, open Routines and tap +"), kit.fullWidth(16));
+            card.addView(step(2, "If: Notification received from AutoHotspot, with this keyword"),
+                    kit.fullWidth(12));
+            card.addView(copyRow(HotspotProtocol.CMD_ON), kit.fullWidth(8));
+            card.addView(step(3, "Then: Connections, Mobile Hotspot, On"), kit.fullWidth(12));
         }
-        card.addView(kit.body("A Routine turns Mobile Hotspot on when AutoHotspot posts a notification.",
-                R.color.on_surface_variant), kit.fullWidth(0));
-        card.addView(step(1, "In Modes and Routines, open Routines and tap +"), kit.fullWidth(16));
-        card.addView(step(2, "If: Notification received from AutoHotspot, with this keyword"),
-                kit.fullWidth(12));
-        card.addView(copyRow(HotspotProtocol.CMD_ON), kit.fullWidth(8));
-        card.addView(step(3, "Then: Connections, Mobile Hotspot, On"), kit.fullWidth(12));
 
         LinearLayout off = kit.column();
-        off.addView(kit.body("Add a second Routine with this keyword that sets Mobile Hotspot to Off.",
+        off.addView(kit.body(samsungRoutines
+                ? "Add a second Routine with this keyword that sets Mobile Hotspot to Off."
+                : "Add a second automation with this keyword that turns Mobile Hotspot off.",
                 R.color.on_surface_variant), kit.fullWidth(0));
         off.addView(copyRow(HotspotProtocol.CMD_OFF), kit.fullWidth(8));
         card.addView(disclosure("Turn off remotely too (optional)", 0, offKeywordOpen, off,
                 open -> offKeywordOpen = open), kit.fullWidth(8));
         card.addView(off, kit.fullWidth(0));
 
-        MaterialButton openRoutines = kit.button("Open Routines", UiKit.Style.TONAL, v -> openRoutines());
-        MaterialButton test = kit.button("Test hotspot", UiKit.Style.NEUTRAL, v -> testHotspot());
-        card.addView(kit.buttonPair(openRoutines, 1f, test, 1f), kit.fullWidth(16));
+        MaterialButton test = kit.button("Test hotspot",
+                samsungRoutines ? UiKit.Style.NEUTRAL : UiKit.Style.TONAL, v -> testHotspot());
+        if (samsungRoutines) {
+            MaterialButton openRoutines = kit.button("Open Routines", UiKit.Style.TONAL,
+                    v -> openRoutines());
+            card.addView(kit.buttonPair(openRoutines, 1f, test, 1f), kit.fullWidth(16));
+        } else {
+            card.addView(test, kit.fullWidth(16));
+        }
         routineResult = kit.column();
         card.addView(routineResult, kit.fullWidth(0));
         showRoutineResult();
@@ -1317,7 +1366,7 @@ public final class SettingsActivity extends KitActivity {
     private View copyRow(String keyword) {
         LinearLayout row = kit.row();
         row.setMinimumHeight(kit.dp(48));
-        row.setPaddingRelative(kit.dp(14), 0, kit.dp(14), 0);
+        row.setPaddingRelative(kit.dp(14), kit.dp(10), kit.dp(14), kit.dp(10));
         row.setBackground(kit.ripple(kit.shape(R.color.surface_high, 14), 14));
         TextView code = kit.text(keyword, 15f, R.color.on_surface, UiKit.SEMIBOLD);
         code.setTypeface(android.graphics.Typeface.MONOSPACE);

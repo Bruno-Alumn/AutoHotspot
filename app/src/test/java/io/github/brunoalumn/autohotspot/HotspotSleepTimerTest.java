@@ -72,4 +72,17 @@ public final class HotspotSleepTimerTest {
         assertEquals(HotspotSleepTimer.STALE,
                 HotspotSleepTimer.restoreDelayMs(NOW - 5 * MINUTE, NOW));
     }
+
+    @Test
+    public void backwardClockJumpIsClampedAndBootReceiverRestoresBothActions() {
+        assertEquals(HotspotSleepTimer.MAX_DELAY_MS,
+                HotspotSleepTimer.remainingMs(NOW + 500 * MINUTE, NOW));
+        assertEquals(HotspotSleepTimer.MAX_DELAY_MS,
+                HotspotSleepTimer.restoreDelayMs(NOW + 500 * MINUTE, NOW));
+        org.junit.Assert.assertTrue(
+                BootReceiver.shouldRestoreTimer(android.content.Intent.ACTION_BOOT_COMPLETED));
+        org.junit.Assert.assertTrue(
+                BootReceiver.shouldRestoreTimer(android.content.Intent.ACTION_MY_PACKAGE_REPLACED));
+        org.junit.Assert.assertFalse(BootReceiver.shouldRestoreTimer("other"));
+    }
 }

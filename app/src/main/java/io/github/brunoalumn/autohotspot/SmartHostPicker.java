@@ -215,6 +215,20 @@ final class SmartHostPicker {
         return true;
     }
 
+    /**
+     * True only when a cached status was received over Bluetooth, has a non-zero timestamp not in
+     * the future, and is within {@link #PICK_REUSE_MS} of {@code startedAtMs}.
+     */
+    static boolean isFreshBluetoothStatus(HotspotProtocol.HostStatus cached,
+                                          PeerRelayClient.Route route,
+                                          long startedAtMs, long nowMs) {
+        return cached != null
+                && route == PeerRelayClient.Route.BLUETOOTH
+                && cached.updatedAtMs > 0L
+                && cached.updatedAtMs <= nowMs
+                && startedAtMs - cached.updatedAtMs < PICK_REUSE_MS;
+    }
+
     /** Polls in parallel, waits at most the gather window, and delivers on the main thread. */
     private static void gather(Context app, List<HotspotPeerStore.Peer> peers,
                                PickCallback callback) {
@@ -230,22 +244,21 @@ final class SmartHostPicker {
                     HotspotPeerStore.Peer peer = peers.get(i);
                     HotspotProtocol.HostStatus cached =
                             HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
-                    if (cached != null && cached.updatedAtMs > 0L
-                            && startedAt - cached.updatedAtMs >= 0L
-                            && startedAt - cached.updatedAtMs < PICK_REUSE_MS
-                            && HotspotClient.routeOf(peer.btAddress)
-                                    == PeerRelayClient.Route.BLUETOOTH) {
+                    if (isFreshBluetoothStatus(cached, HotspotClient.routeOf(peer.btAddress),
+                            startedAt, startedAt)) {
                         answers.set(slot, new Candidate(peer, cached, true));
                         pending.countDown();
                         continue;
                     }
-                    HotspotClient.queryStatusForPick(app, peer, GATHER_WINDOW_MS, (status, live) -> {
-                        // Reached over Wi-Fi means out of Bluetooth range, so its hotspot is likely
-                        // out of range too: it ranks with the phones that didn't answer.
-                        answers.set(slot, new Candidate(peer, status,
-                                live && !HotspotClient.routeOf(peer.btAddress).isWifi()));
-                        pending.countDown();
-                    });
+                    HotspotClient.queryStatusForPick(app, peer, GATHER_WINDOW_MS,
+                            (status, live, route) -> {
+                                // Reached over Wi-Fi means out of Bluetooth range, so its hotspot
+                                // is likely out of range too: it ranks with the phones that didn't
+                                // answer.
+                                answers.set(slot, new Candidate(peer, status,
+                                        live && route == PeerRelayClient.Route.BLUETOOTH));
+                                pending.countDown();
+                            });
                 }
                 try {
                     pending.await(GATHER_WINDOW_MS, TimeUnit.MILLISECONDS);
@@ -253,6 +266,7 @@ final class SmartHostPicker {
                     Thread.currentThread().interrupt();
                 }
 
+                long now = System.currentTimeMillis();
                 List<Candidate> candidates = new ArrayList<>(n);
                 for (int i = 0; i < n; i++) {
                     Candidate c = answers.get(i);
@@ -261,14 +275,12 @@ final class SmartHostPicker {
                         HotspotProtocol.HostStatus cached =
                                 HotspotPeerStore.loadPeerStatus(app, peer.btAddress);
                         // Our check may be queued behind another one that this phone just answered.
-                        c = new Candidate(peer, cached,
-                                cached != null && startedAt - cached.updatedAtMs < PICK_REUSE_MS
-                                        && HotspotClient.routeOf(peer.btAddress)
-                                                == PeerRelayClient.Route.BLUETOOTH);
+                        c = new Candidate(peer, cached, isFreshBluetoothStatus(
+                                cached, HotspotClient.routeOf(peer.btAddress), startedAt, now));
                     }
                     candidates.add(c);
                 }
-                best = pickBest(candidates, System.currentTimeMillis());
+                best = pickBest(candidates, now);
             } finally {
                 PickResult result = best;
                 main().post(() -> callback.onPicked(result));

@@ -71,6 +71,21 @@ public final class InteropPhone {
                 case "handled":
                     out.println(String.join("\t", handled));
                     break;
+                case "sync": {
+                    // Runs Android's real WifiPeerStore.parseSync / agreeOnKey / formatSync.
+                    WifiPeerStore.SyncMessage incoming = WifiPeerStore.parseSync(p[1]);
+                    if (incoming == null) {
+                        out.println("null");
+                    } else {
+                        String existingKey = p.length > 2 ? p[2] : "";
+                        String agreed = WifiPeerStore.agreeOnKey(existingKey, incoming.key);
+                        String reply = WifiPeerStore.formatSync(new WifiPeerStore.SyncMessage(
+                                agreed, args[2], args[1], NAME, "100.101.1.2", "192.168.1.30",
+                                WifiPeerTransport.PORT));
+                        out.println(incoming.clientOnly + "\t" + agreed + "\t" + reply);
+                    }
+                    break;
+                }
                 case "has":
                     // Lets a test skip what this version of the Android sources doesn't have yet.
                     try {

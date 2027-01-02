@@ -174,4 +174,29 @@ public final class SmartHostPickerTest {
     private static HotspotProtocol.HostStatus noPlan(int battery, boolean charging) {
         return new HotspotProtocol.HostStatus("", false, false, 0, 0, 0, battery, charging, NOW);
     }
+
+    @Test
+    public void freshBluetoothStatusGuardRejectsFutureZeroStaleAndWifiRoutes() {
+        HotspotProtocol.HostStatus recent = new HotspotProtocol.HostStatus(
+                "", true, true, 10, 100, 5, 80, false, NOW - 2_000L);
+        assertTrue(SmartHostPicker.isFreshBluetoothStatus(
+                recent, PeerRelayClient.Route.BLUETOOTH, NOW, NOW + 1_000L));
+        assertFalse("LAN route is not nearby Bluetooth", SmartHostPicker.isFreshBluetoothStatus(
+                recent, PeerRelayClient.Route.LAN, NOW, NOW + 1_000L));
+        assertFalse("Tailscale route is not nearby Bluetooth",
+                SmartHostPicker.isFreshBluetoothStatus(
+                        recent, PeerRelayClient.Route.TAILSCALE, NOW, NOW + 1_000L));
+        assertFalse("Zero timestamp is rejected", SmartHostPicker.isFreshBluetoothStatus(
+                new HotspotProtocol.HostStatus("", true, true, 10, 100, 5, 80, false, 0L),
+                PeerRelayClient.Route.BLUETOOTH, NOW, NOW));
+        assertFalse("Future timestamp (backward clock jump) is rejected",
+                SmartHostPicker.isFreshBluetoothStatus(
+                        new HotspotProtocol.HostStatus(
+                                "", true, true, 10, 100, 5, 80, false, NOW + 5_000L),
+                        PeerRelayClient.Route.BLUETOOTH, NOW, NOW));
+        assertFalse("Expired reading is rejected", SmartHostPicker.isFreshBluetoothStatus(
+                new HotspotProtocol.HostStatus(
+                        "", true, true, 10, 100, 5, 80, false, NOW - SmartHostPicker.PICK_REUSE_MS),
+                PeerRelayClient.Route.BLUETOOTH, NOW, NOW));
+    }
 }

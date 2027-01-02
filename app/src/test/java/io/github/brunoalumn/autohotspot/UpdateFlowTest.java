@@ -40,4 +40,21 @@ public final class UpdateFlowTest {
             UpdateFlow.removeListener(listener);
         }
     }
+
+    @Test
+    public void pendingReleaseGatesByInstalledVersionAndIgnoresCorruptJson() {
+        FakeContext ctx = new FakeContext();
+        AppUpdater.ReleaseInfo rel = new AppUpdater.ReleaseInfo(
+                "v2.2.0", "2.2.0", "AutoHotspot-v2.2.0.apk",
+                "https://github.com/Bruno-Alumn/AutoHotspot/releases/download/v2.2.0/AutoHotspot-v2.2.0.apk",
+                "Notes", "https://github.com/Bruno-Alumn/AutoHotspot/releases/tag/v2.2.0");
+        UiPrefs.savePendingRelease(ctx, rel);
+        org.junit.Assert.assertNotNull(UiPrefs.pendingRelease(ctx, "2.1.1"));
+        org.junit.Assert.assertNull(UiPrefs.pendingRelease(ctx, "2.2.0"));
+        org.junit.Assert.assertNull(UiPrefs.pendingRelease(ctx, "2.3.0"));
+
+        ctx.getSharedPreferences("autohotspot_ui", 0).edit()
+                .putString("pending_release", "{corrupt").apply();
+        org.junit.Assert.assertNull(UiPrefs.pendingRelease(ctx, "2.1.1"));
+    }
 }

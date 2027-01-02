@@ -50,9 +50,11 @@ func updateTests() {
     test("turns down what isn't a version") {
         for text in ["", "v", "latest", "2.", ".1", "2..1", "2.1.0.4", "2.x.0", "-1.0.0", "2.1.0-",
                      "2.1.0-beta..1", "2.1.0+", "2.1.0 beta", "٢.١.٠", "1.99999999999999999999.0",
-                     "vv2.1.0", "2,1,0"] {
+                     "vv2.1.0", "2,1,0", "1.0.0-01", "1.0.0-beta.01"] {
             expectNil(SemVer(text), "\"\(text)\"")
         }
+        expectEqual(SemVer("1.0.0-0"), SemVer(1, 0, 0, prerelease: ["0"]))
+        expectEqual(SemVer("1.0.0-0a"), SemVer(1, 0, 0, prerelease: ["0a"]))
     }
 
     test("writes itself the way it was read") {
@@ -265,5 +267,22 @@ func updateTests() {
             expect(guarded.available?.isDirectDownload == false)
             expectEqual(guarded.available?.downloadURL.absoluteString, "\(base)/tag/v2.3.0")
         }
+    }
+
+    test("isTrustedAPIURL and outcome enforce HTTPS GitHub hosts and 1 MB response cap") {
+        for ok in ["https://api.github.com/repos/Bruno-Alumn/AutoHotspot/releases/latest",
+                   "https://github.com/Bruno-Alumn/AutoHotspot/releases/latest",
+                   "https://api.github.com:443/repos/Bruno-Alumn/AutoHotspot/releases/latest"] {
+            expect(UpdateCheck.isTrustedAPIURL(URL(string: ok)), ok)
+        }
+        for bad in ["http://api.github.com/repos/x", "https://evil.example/repos/x",
+                    "https://api.github.com.evil.example/repos/x",
+                    "https://user:pass@api.github.com/repos/x",
+                    "https://api.github.com:8443/repos/x"] {
+            expect(!UpdateCheck.isTrustedAPIURL(URL(string: bad)), bad)
+        }
+        let oversized = Data(repeating: UInt8(ascii: " "), count: UpdateCheck.maxResponseBytes + 1)
+        expectEqual(UpdateCheck.outcome(status: 200, body: oversized, current: SemVer(2, 0, 0)),
+                    .failure(.badReply))
     }
 }

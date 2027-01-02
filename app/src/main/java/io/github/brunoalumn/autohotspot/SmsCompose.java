@@ -12,9 +12,9 @@ final class SmsCompose {
     static final int MIN_DIGITS = 3;
     static final int MAX_DIGITS = 15;
 
-    /** What people and address books put between the digits, non-breaking spaces included. */
+    /** What people and address books put between the digits, non-breaking spaces and Unicode dashes included. */
     private static final Pattern SEPARATORS =
-            Pattern.compile("[\\s\\u00A0\\u2007\\u202F().\\-/]+");
+            Pattern.compile("[\\s\\u00A0\\u2007\\u202F().\\-/\\u2010-\\u2014\\u2212]+");
     private static final Pattern NUMBER = Pattern.compile("\\+?[0-9]+");
 
     /** The letters one text holds 160 of. Any other letter makes it a text of 70. */

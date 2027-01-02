@@ -64,7 +64,8 @@ public final class SmsComposeTest {
     public void acceptsNumbersThatCanGetAText() {
         for (String ok : new String[] {"+34600111222", "600 111 222", "+1 (415) 555-0100",
                 "0034 600 111 222", "22500", "112", "+44 7700 900123", "123456789012345",
-                "+123456789012345"}) {
+                "+123456789012345", "+34 600\u2011111\u2011222", "+49 30\u2013123456",
+                "+1 415\u2212555\u20140100"}) {
             assertNull(ok, SmsCompose.numberError(ok));
         }
     }

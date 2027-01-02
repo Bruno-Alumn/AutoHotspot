@@ -123,6 +123,10 @@
             android:name=".SmsReplyReceiver"
             android:exported="false" />
 
+        <receiver
+            android:name=".HotspotSleepTimer$AlarmReceiver"
+            android:exported="false" />
+
         <!-- Exported for the system. PHONE_STATE is a protected broadcast no app can send. -->
         <receiver
             android:name=".CallStateReceiver"

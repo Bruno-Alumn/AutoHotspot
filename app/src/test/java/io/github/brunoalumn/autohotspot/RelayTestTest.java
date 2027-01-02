@@ -310,4 +310,13 @@ public final class RelayTestTest {
         assertEquals("The button works. This was only a test.",
                 CallRelayManager.testButtonText(null));
     }
+
+    @Test
+    public void failWaitingUnblocksEchoFutureImmediately() {
+        java.util.concurrent.CompletableFuture<PeerRelayClient.Route> wait =
+                RelayTest.expect("echo-fail-1");
+        assertFalse(wait.isDone());
+        RelayTest.failWaiting("echo-fail-1");
+        assertTrue(wait.isCompletedExceptionally());
+    }
 }

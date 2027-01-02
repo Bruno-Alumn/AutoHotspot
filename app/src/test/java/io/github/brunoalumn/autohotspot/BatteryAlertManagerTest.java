@@ -87,4 +87,45 @@ public class BatteryAlertManagerTest {
         assertEquals(85, BatteryAlertManager.normalizeChargeTarget(0));
         assertEquals(85, BatteryAlertManager.normalizeChargeTarget(95));
     }
+
+    @Test
+    public void unpluggingLowPhoneFiresLowBatteryAndStatefulCooldownWorks() {
+        assertEquals(AlertType.LOW_BATTERY, eval(15, true, 15, false).type);
+        assertEquals(AlertType.LOW_BATTERY, eval(18, true, 17, false).type);
+        assertNone(15, false, 14, false);
+
+        FakeContext ctx = new FakeContext();
+        String mac = "AA:BB:CC:DD:EE:01";
+        long t = 1_700_000_000_000L;
+        java.util.List<AlertType> fired = new java.util.ArrayList<>();
+        java.util.function.Predicate<AlertEvent> record = e -> {
+            fired.add(e.type);
+            return true;
+        };
+        HotspotProtocol.HostStatus s90Chg = new HotspotProtocol.HostStatus(
+                "S24", false, false, 0, 0, 0, 90, true, t);
+        HotspotProtocol.HostStatus s15Chg = new HotspotProtocol.HostStatus(
+                "S24", false, false, 0, 0, 0, 15, true, t);
+        HotspotProtocol.HostStatus s15Off = new HotspotProtocol.HostStatus(
+                "S24", false, false, 0, 0, 0, 15, false, t);
+
+        // Alerts off: records baseline (15% charging) without notifying.
+        BatteryAlertManager.onLiveStatus(ctx, mac, "S24", s15Chg, t, record);
+        assertEquals(0, fired.size());
+
+        // Turn alerts on, then unplug at 15% -> notifies once.
+        BatteryAlertManager.setAlertsEnabled(ctx, true);
+        BatteryAlertManager.onLiveStatus(ctx, mac, "S24", s15Off, t + 1_000L, record);
+        assertEquals(java.util.Collections.singletonList(AlertType.LOW_BATTERY), fired);
+
+        // Plugging back in and unplugging within cooldown does not duplicate low-battery alert.
+        BatteryAlertManager.onLiveStatus(ctx, mac, "S24", s15Chg, t + 2_000L, record);
+        BatteryAlertManager.onLiveStatus(ctx, mac, "S24", s15Off, t + 3_000L, record);
+        assertEquals(1, fired.size());
+
+        // Reaching charge target fires once per charge session even if level dips and rises.
+        BatteryAlertManager.onLiveStatus(ctx, mac, "S24", s90Chg, t + 4_000L, record);
+        assertEquals(2, fired.size());
+        assertEquals(AlertType.CHARGE_TARGET_REACHED, fired.get(1));
+    }
 }

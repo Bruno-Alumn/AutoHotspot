@@ -13,6 +13,7 @@ private let macMac = "AA:BB:CC:DD:EE:01"
 final class MemorySecrets: SecretStore {
     var keys: [String: String] = [:]
     var unavailable = false
+    var failSaves = false
     var loads = 0
     var saves = 0
     func loadKeys() -> SecretLoadResult {
@@ -21,6 +22,7 @@ final class MemorySecrets: SecretStore {
     }
     func saveKeys(_ keys: [String: String]) -> Bool {
         saves += 1
+        if failSaves { return false }
         self.keys = keys
         return true
     }
@@ -562,6 +564,30 @@ func linkTests() {
             expect(store.reloadKeysIfUnavailable())
             expect(!store.areKeysUnavailable)
             expect(store.link(for: phoneAddress).isUsable)
+        }
+    }
+
+    test("PhoneStore retains pending key changes when saveKeys fails and retries on next reload") {
+        withFreshDefaults { defaults in
+            let secrets = MemorySecrets()
+            let keyA = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            let keyB = WifiCrypto.encodeKey(WifiCrypto.newKey())
+            secrets.keys = [phoneAddress: keyA]
+            let store = PhoneStore(defaults: defaults, secrets: secrets)
+            expectEqual(store.link(for: phoneAddress).key, keyA)
+
+            // Keychain write fails mid-session.
+            secrets.failSaves = true
+            store.updateLink("aa-bb-cc-dd-ee-05") { $0.key = keyB; $0.syncedAtMs = now }
+            expect(store.areKeysUnavailable)
+            expectNil(secrets.keys["aa-bb-cc-dd-ee-05"])
+
+            // Once Keychain accepts writes again, reloadKeysIfUnavailable persists keyB without losing keyA.
+            secrets.failSaves = false
+            expect(store.reloadKeysIfUnavailable())
+            expect(!store.areKeysUnavailable)
+            expectEqual(secrets.keys[phoneAddress], keyA)
+            expectEqual(secrets.keys["aa-bb-cc-dd-ee-05"], keyB)
         }
     }
 }
