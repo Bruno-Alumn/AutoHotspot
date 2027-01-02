@@ -51,6 +51,18 @@ public final class CellularSignalReaderTest {
     }
 
     @Test
+    public void speaksBadgeInWordsForTalkBack() {
+        assertEquals("5G, 4 of 4 bars",
+                CellularSignalReader.spokenBadge(new CellularSignalReader.SignalInfo("5G", 4)));
+        assertEquals("3 of 4 bars",
+                CellularSignalReader.spokenBadge(new CellularSignalReader.SignalInfo("", 3)));
+        assertEquals("LTE",
+                CellularSignalReader.spokenBadge(new CellularSignalReader.SignalInfo("LTE", -1)));
+        assertEquals("", CellularSignalReader.spokenBadge(null));
+        assertEquals("", CellularSignalReader.spokenBadge(CellularSignalReader.SignalInfo.UNKNOWN));
+    }
+
+    @Test
     public void unknownBadgeIsEmpty() {
         assertEquals("", CellularSignalReader.formatBadge(null));
         assertEquals("", CellularSignalReader.formatBadge(CellularSignalReader.SignalInfo.UNKNOWN));

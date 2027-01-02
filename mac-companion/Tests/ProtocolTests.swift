@@ -250,6 +250,12 @@ func wordingTests() {
                     ["0.0", "0.0", "48.2", "99.9", "100", "150"])
         expectEqual(PhoneText.summary(s, fresh: true, nowMs: now),
                     "42.4 GB left · 3.5 GB/day · 12 of 30 days left · 81% battery, charging · 5G · 3/4")
+        expectEqual(PhoneText.spokenSignal(s), "5G, 3 of 4 bars")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status("\"sig\":2"))), "2 of 4 bars")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status("\"net\":\"LTE\""))), "LTE")
+        expectEqual(PhoneText.spokenSignal(try unwrap(status(""))), "")
+        expectEqual(PhoneText.spokenSummary(s, fresh: true, nowMs: now),
+                    "42.4 GB left · 3.5 GB/day · 12 of 30 days left, 81% battery, charging, 5G, 3 of 4 bars")
     }
 
     test("ages and names are shortened the same way as on Android") {

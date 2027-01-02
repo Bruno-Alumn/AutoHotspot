@@ -414,7 +414,7 @@ final class PeerCardView extends LinearLayout {
         kit.setIcon(batteryIcon, m.charging ? R.drawable.ic_battery_charging : R.drawable.ic_battery,
                 m.charging ? R.color.success : R.color.on_surface_variant);
         batteryText.setText(m.batteryText);
-        battery.setContentDescription((hasSignal ? "Signal " + m.signalText + (hasBattery ? ", " : "") : "")
+        battery.setContentDescription((hasSignal ? "Signal " + m.signalDescription + (hasBattery ? ", " : "") : "")
                 + (hasBattery ? "Battery " + m.batteryText + (m.charging ? ", charging" : "") : ""));
         more.setContentDescription("More options for " + m.name);
         more.setEnabled(m.actionsEnabled);

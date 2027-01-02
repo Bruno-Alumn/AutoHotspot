@@ -38,6 +38,22 @@ public final class SessionUsageTrackerTest {
     }
 
     @Test
+    public void speaksBytesAndDurationInWords() {
+        assertEquals("0 MB", SessionUsageTracker.spokenBytes(0L));
+        assertEquals("less than 1 MB", SessionUsageTracker.spokenBytes(MB - 1L));
+        assertEquals("14 MB", SessionUsageTracker.spokenBytes(14L * MB));
+        assertEquals("1.00 GB", SessionUsageTracker.spokenBytes(GB));
+
+        assertEquals("less than a minute", SessionUsageTracker.spokenDuration(-MIN));
+        assertEquals("less than a minute", SessionUsageTracker.spokenDuration(MIN - 1L));
+        assertEquals("1 minute", SessionUsageTracker.spokenDuration(MIN));
+        assertEquals("18 minutes", SessionUsageTracker.spokenDuration(18L * MIN));
+        assertEquals("1 hour", SessionUsageTracker.spokenDuration(60L * MIN));
+        assertEquals("1 hour 1 minute", SessionUsageTracker.spokenDuration(61L * MIN));
+        assertEquals("2 hours 12 minutes", SessionUsageTracker.spokenDuration(132L * MIN));
+    }
+
+    @Test
     public void formatsSummary() {
         assertEquals("This session · 184 MB · 18m", SessionUsageTracker.formatSummary(
                 new SessionUsageTracker.SessionStats(184L * MB, 18L * MIN, true, false)));

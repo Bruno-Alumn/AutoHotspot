@@ -1093,7 +1093,7 @@ final class MenuController: NSObject, NSMenuDelegate, CBCentralManagerDelegate {
         var parts = [phone.name]
         if let badge = state.route.badge { parts.append("reached over " + badge) }
         if let status = state.status {
-            parts.append(PhoneText.summary(status, fresh: !state.isStale, nowMs: nowMs))
+            parts.append(PhoneText.spokenSummary(status, fresh: !state.isStale, nowMs: nowMs))
             if let asOf { parts.append("as of " + asOf) }
         } else if state.isChecking {
             parts.append("checking")

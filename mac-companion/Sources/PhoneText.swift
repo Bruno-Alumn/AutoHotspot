@@ -58,6 +58,13 @@ enum PhoneText {
         return status.netType.isEmpty ? level + " bars" : status.netType + " · " + level
     }
 
+    /// `signal` in words for VoiceOver, which reads "3/4" as three quarters.
+    static func spokenSignal(_ status: HostStatus) -> String {
+        if status.signalBars < 0 { return status.netType }
+        let level = "\(status.signalBars) of \(HostStatus.maxBars) bars"
+        return status.netType.isEmpty ? level : status.netType + ", " + level
+    }
+
     /// "Strong", "Fair", "Weak", or empty when the phone didn't report its signal.
     static func signalQuality(bars: Int) -> String {
         if bars < 0 { return "" }
@@ -165,6 +172,13 @@ enum PhoneText {
     static func summary(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> String {
         [data(status, fresh: fresh, nowMs: nowMs), battery(status), fresh ? signal(status) : ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Same facts as `summary` in words for VoiceOver.
+    static func spokenSummary(_ status: HostStatus, fresh: Bool, nowMs: Int64) -> String {
+        [data(status, fresh: fresh, nowMs: nowMs), battery(status),
+         fresh ? spokenSignal(status) : ""]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 }
 

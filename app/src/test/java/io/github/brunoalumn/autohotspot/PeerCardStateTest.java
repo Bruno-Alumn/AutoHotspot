@@ -161,9 +161,15 @@ public final class PeerCardStateTest {
         PeerCardState s = state();
         assertEquals(Line.SESSION, s.line);
         assertEquals("312 MB · 24m", s.lineText);
-        assertEquals("312 MB used by this phone since waking, 24m", s.lineDescription);
+        assertEquals("312 MB used by this phone since waking, 24 minutes", s.lineDescription);
         assertFalse(s.lineDescription.contains(in.name));
         assertFalse(s.heavyUse);
+
+        session = new SessionStats(512L * 1024L, 20_000L, false, false);
+        s = state();
+        assertEquals("<1 MB · <1m", s.lineText);
+        assertEquals("less than 1 MB used by this phone since waking, less than a minute",
+                s.lineDescription);
     }
 
     @Test

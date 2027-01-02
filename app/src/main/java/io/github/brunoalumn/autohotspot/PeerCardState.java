@@ -84,7 +84,9 @@ final class PeerCardState {
             String used = SessionUsageTracker.formatBytes(session.bytesUsed);
             String duration = SessionUsageTracker.formatDuration(session.durationMs);
             text = used + " · " + duration;
-            description = used + " used by this phone since waking, " + duration;
+            description = SessionUsageTracker.spokenBytes(session.bytesUsed)
+                    + " used by this phone since waking, "
+                    + SessionUsageTracker.spokenDuration(session.durationMs);
         } else if (phase == Phase.WAKING) {
             line = Line.INFO;
             boolean settled = joined && onWifi;

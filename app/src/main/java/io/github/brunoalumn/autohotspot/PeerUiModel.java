@@ -66,6 +66,8 @@ final class PeerUiModel {
     final String batteryText;
     final boolean charging;
     final String signalText;
+    /** {@link #signalText} in words for TalkBack. */
+    final String signalDescription;
     /** "5G", "LTE"… while live, else empty. */
     final String netType;
     /** 0..4 while live, else -1. */
@@ -124,8 +126,10 @@ final class PeerUiModel {
 
         batteryText = s != null && s.batteryPct >= 0 ? s.batteryPct + "%" : "";
         charging = s != null && s.batteryPct >= 0 && s.charging;
-        signalText = live ? CellularSignalReader.formatBadge(
-                new CellularSignalReader.SignalInfo(s.netType, s.signalBars)) : "";
+        CellularSignalReader.SignalInfo sig = live
+                ? new CellularSignalReader.SignalInfo(s.netType, s.signalBars) : null;
+        signalText = live ? CellularSignalReader.formatBadge(sig) : "";
+        signalDescription = live ? CellularSignalReader.spokenBadge(sig) : "";
         netType = live ? s.netType : "";
         signalBars = live ? s.signalBars : CellularSignalReader.BARS_UNKNOWN;
         signalQuality = live ? CellularSignalReader.signalQualityLabel(s.signalBars) : "";
